@@ -5658,7 +5658,7 @@ class _HelpfulParser(argparse.ArgumentParser):
 
 
 # ---------------------------------------------------------------------------
-# Unit tests (my-nimbie --test)
+# Tests (my-nimbie --run-tests [<filter>])
 # ---------------------------------------------------------------------------
 import unittest
 import tempfile
@@ -5960,7 +5960,7 @@ class TestArgvPreprocessing(unittest.TestCase):
         "load", "eject", "reject", "unmount", "status", "next", "batch",
         "reset", "cancel", "monitor", "accept", "retry", "stop", "probe",
         "pause", "unpause", "continue", "config", "create-config",
-        "version", "help", "test",
+        "version", "help", "run-tests",
     }
 
     def _preprocess(self, argv):
@@ -5975,7 +5975,6 @@ class TestArgvPreprocessing(unittest.TestCase):
         # 1b. command-flags before first subcommand
         _flag_to_cmd = {
             "--version": "version", "-v": "version",
-            "--test": "test",
             "--create-config": "create-config",
         }
         new_argv = []
@@ -6036,8 +6035,8 @@ class TestArgvPreprocessing(unittest.TestCase):
     def test_v_flag_becomes_version_command(self):
         self.assertEqual(self._preprocess(["-v"]), ["version"])
 
-    def test_test_flag_becomes_test_command(self):
-        self.assertEqual(self._preprocess(["--test"]), ["test"])
+    def test_run_tests_flag_becomes_run_tests_command(self):
+        self.assertEqual(self._preprocess(["--run-tests", "Format"]), ["run-tests", "Format"])
 
     def test_create_config_flag_becomes_subcommand(self):
         self.assertEqual(self._preprocess(["--create-config"]), ["create-config"])
@@ -6756,38 +6755,87 @@ class TestNoVenvNeeded(unittest.TestCase):
             self.assertIn("the venv ran:", r.stdout, r.stderr[-400:])
 
 
-def _run_tests():
-    """Run unit tests."""
+class TestRunTests(unittest.TestCase):
+    """`--run-tests [<filter>]` runs only the tests whose title holds FILTER
+    and reports TAP: the plan `1..N` first, then `ok K - title` per test."""
+
+    def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-B", os.path.realpath(__file__), *args],
+                              capture_output=True, text=True, timeout=120, check=False)
+
+    def test_filter_runs_only_matching_tests_and_prints_tap(self) -> None:
+        r = self._run("--run-tests", "TestFormatSize")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr[-400:])
+        self.assertEqual(r.stdout.splitlines(), [
+            "1..4",
+            "ok 1 - TestFormatSize.test_bytes",
+            "ok 2 - TestFormatSize.test_gb",
+            "ok 3 - TestFormatSize.test_kb",
+            "ok 4 - TestFormatSize.test_mb",
+        ])
+
+    def test_failing_test_is_not_ok_and_rc_1(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            # the real script with one test made to fail: its TAP must say so
+            with open(os.path.realpath(__file__)) as f:
+                src = f.read()
+            broken = src.replace('_format_size(512), "512 B"', '_format_size(512), "513 B"', 1)
+            self.assertNotEqual(src, broken)
+            path = os.path.join(d, "my-nimbie.py")
+            with open(path, "w") as f:
+                f.write(broken)
+            r = subprocess.run([sys.executable, "-B", path, "--run-tests", "TestFormatSize.test_b"],
+                               capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr[-400:])
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[:2], ["1..1", "not ok 1 - TestFormatSize.test_bytes"])
+        self.assertTrue(all(ln.startswith("# ") for ln in lines[2:]), lines)
+
+    def test_filter_matching_nothing_is_an_error(self) -> None:
+        r = self._run("--run-tests", "no-such-test-xyz")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no test title holds 'no-such-test-xyz'", r.stderr)
+
+
+def _test_titles() -> list[tuple[str, unittest.TestCase]]:
+    """The run list, in the suite's order: every test method of every TestCase
+    defined in this file (class by class, as defined), titled `Class.method`.
+    Derived, never listed by hand, so no test can be left out of it."""
     loader = unittest.TestLoader()
-    suite = unittest.TestSuite()
-    test_classes = [
-        TestExpandNamingVars,
-        TestExpandCommand,
-        TestEnsureDvdbackupFlags,
-        TestFormatSize,
-        TestBatchStatusFmtElapsed,
-        TestBatchStatusRecordDisc,
-        TestOffsetIndex,
-        TestArgvExpansion,
-        TestArgvPreprocessing,
-        TestStripQuotes,
-        TestCrashDiscDetection,
-        TestStalePidDetection,
-        TestTimestampFormat,
-        TestStatusJsonCollector,
-        TestMonitorCommandParser,
-        TestCommandHelpDescriptions,
-        TestLiftDiscAt_S03Recovery,
-        TestCheckExistingDir,
-        TestVerifyDiscRead,
-        TestSiteConf,
-        TestNoVenvNeeded,
-    ]
-    for cls in test_classes:
-        suite.addTests(loader.loadTestsFromTestCase(cls))
-    runner = unittest.TextTestRunner(verbosity=2)
-    result = runner.run(suite)
-    sys.exit(0 if result.wasSuccessful() else 1)
+    cases: list[tuple[str, unittest.TestCase]] = []
+    for cls in list(globals().values()):
+        if isinstance(cls, type) and issubclass(cls, unittest.TestCase) and cls.__module__ == __name__:
+            for t in loader.loadTestsFromTestCase(cls):
+                assert isinstance(t, unittest.TestCase)
+                cases.append((f"{cls.__name__}.{t._testMethodName}", t))
+    return cases
+
+
+def _run_tests(pattern: str | None) -> NoReturn:
+    """Run the tests whose title holds PATTERN (all without one) and report
+    TAP: `1..N`, then `ok K - title` / `not ok K - title` as each ends, a
+    failure's traceback as `# ` lines under it.  rc 0 only when all passed."""
+    run = [(title, t) for title, t in _test_titles() if pattern is None or pattern in title]
+    if not run:
+        err(f"no test title holds '{pattern}' (titles are Class.method, e.g. TestFormatSize.test_kb)")
+    print(f"1..{len(run)}", flush=True)
+    failed = 0
+    for rt_k, (title, t) in enumerate(run, 1):
+        result = unittest.TestResult()
+        t.run(result)
+        problems = result.failures + result.errors
+        if problems or result.unexpectedSuccesses:
+            failed += 1
+            print(f"not ok {rt_k} - {title}")
+            for _, trace in problems:
+                for line in trace.rstrip("\n").splitlines():
+                    print(f"# {line}")
+        elif result.skipped:
+            print(f"ok {rt_k} - {title} # SKIP {result.skipped[0][1]}")
+        else:
+            print(f"ok {rt_k} - {title}")
+        sys.stdout.flush()
+    sys.exit(1 if failed else 0)
 
 
 def _fmt_status_json_line(entry):
@@ -7046,6 +7094,7 @@ COMMANDS: (can also be used as --command)
     create-config Create example config file
     version       Print version and copyleft
     help          Show help (equivalent to --help [command])
+    run-tests     Run the built-in tests [<filter>], TAP output
 
   Batch processing:
     batch         Batch mode: load → process → accept/reject → repeat
@@ -7621,15 +7670,19 @@ Show help for my-nimbie or a specific command.
     _p.add_argument("topic", nargs="?", default=None, metavar="<command>",
                     help="command to show help for")
 
-    # --- test: run unit tests ---
-    sub.add_parser("test",
-                   formatter_class=_NimbieFormatter,
-                   help=argparse.SUPPRESS,
-                   description="""\
-Run the built-in unit tests. No hardware or config file needed.
+    # --- run-tests: run the built-in tests, TAP output ---
+    _p = sub.add_parser("run-tests",
+                        formatter_class=_NimbieFormatter,
+                        help=argparse.SUPPRESS,
+                        description="""\
+Run the built-in tests. No hardware or config file needed.
+Reports TAP: the plan 1..N first, then "ok K - title" or "not ok K - title"
+per test as it ends; rc 0 only when every test passed.
 
-  my-nimbie test
-  my-nimbie --test    (equivalent)""")
+  my-nimbie --run-tests                  all tests
+  my-nimbie --run-tests FormatSize       only the tests whose title holds it""")
+    _p.add_argument("pattern", nargs="?", default=None, metavar="<filter>",
+                    help="run only the tests whose title (Class.method) holds this substring")
 
     return parser
 
@@ -7644,7 +7697,7 @@ def main():
         "load", "eject", "reject", "unmount", "status", "next", "batch",
         "reset", "cancel", "monitor", "accept", "retry", "stop", "probe",
         "pause", "unpause", "continue", "config", "create-config",
-        "version", "help", "test",
+        "version", "help", "run-tests",
     }
 
     # Pre-process argv: normalize command-flags to subcommands, expand -DD → --deepdbg
@@ -7656,10 +7709,9 @@ def main():
         argv = ["help"] + argv[1:]
 
     # 1b. Convert command-style flags that appear before the first subcommand.
-    #     --version/-v → version, --test → test, --create-config → create-config.
+    #     --version/-v → version, --create-config → create-config.
     _flag_to_cmd = {
         "--version": "version", "-v": "version",
-        "--test": "test",
         "--create-config": "create-config",
     }
     new_argv = []
@@ -7742,9 +7794,8 @@ def main():
         _stamp_version()
         return
 
-    if args.command == "test":
-        _run_tests()
-        return
+    if args.command == "run-tests":
+        _run_tests(args.pattern)
 
     if args.command == "help":
         cmd_help(None, None, args)

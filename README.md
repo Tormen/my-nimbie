@@ -138,7 +138,7 @@ my-nimbie batch readdvd --target-dir /Volumes/ext-data/
 | `-d, --dry` | Dry run: print what would be done without executing |
 | `-v, --verbose` | Verbose output |
 | `-D, --debug` | Debug output; `-DD` or `--deepdbg` for deep debug |
-| `--test` | Run unit tests (no hardware needed) |
+| `--run-tests [FILTER]` | Run the built-in tests whose title (`Class.method`) holds FILTER, all without one; TAP output (no hardware needed) |
 
 ### Batch/Next Options
 
