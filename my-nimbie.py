@@ -370,36 +370,52 @@ _my-nimbie "$@"
 '''
 
     os.makedirs(completion_dir, exist_ok=True)
-
-    # Only write if content changed
     try:
-        with open(completion_file, 'r') as f:
-            if f.read() == completion_content:
-                return  # unchanged, nothing to do
+        with open(completion_file) as f:
+            current = f.read()
+        mode = os.stat(completion_file).st_mode & 0o777
     except FileNotFoundError:
-        pass
+        current, mode = None, 0
+    if current != completion_content or mode != 0o644:
+        _replace_file(completion_file, completion_content, 0o644)  # compinit skips a 600 file silently
+        home = os.path.expanduser("~")
+        for name in os.listdir(home):
+            if name.startswith(".zcompdump"):
+                os.remove(os.path.join(home, name))  # a cache: the next shell rebuilds it with the new file
 
-    with open(completion_file, 'w') as f:
-        f.write(completion_content)
-
-    # Patch .zshrc fpath if needed
-    zshrc = os.path.expanduser("~/.zshrc")
-    if os.path.islink(zshrc):
-        zshrc_real = os.path.realpath(zshrc)
-    elif os.path.isfile(zshrc):
-        zshrc_real = zshrc
-    else:
-        return  # no .zshrc to patch
-
+    # ~/.zshrc gets the fpath line once, checked on every run: a current completion
+    # does not prove the line is there
+    zshrc = os.path.realpath(os.path.expanduser("~/.zshrc"))
     try:
-        with open(zshrc_real, 'r') as f:
+        with open(zshrc) as f:
             zshrc_content = f.read()
-    except Exception:
+    except (OSError, UnicodeDecodeError):
+        return  # none, or unreadable: nothing to patch
+    if ".zsh/completions" in zshrc_content:
         return
+    line = f"# my-nimbie zsh completions\nfpath=({completion_dir} $fpath)\n"
+    omz = re.search(r"^[ \t]*source .*oh-my-zsh\.sh", zshrc_content, re.MULTILINE)
+    if omz:  # before oh-my-zsh's source line: it runs compinit itself
+        zshrc_content = zshrc_content[:omz.start()] + line + zshrc_content[omz.start():]
+    else:
+        zshrc_content += f"\n{line}autoload -Uz compinit && compinit\n"
+    _replace_file(zshrc, zshrc_content, os.stat(zshrc).st_mode & 0o7777)
 
-    if '.zsh/completions' in zshrc_content:
-        return  # already configured (by my-plex or earlier run)
 
+def _replace_file(path: str, content: str, mode: int) -> None:
+    """Write PATH as CONTENT at MODE by temp file + rename: an interrupt leaves the old file or the new one."""
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w") as f:
+            f.write(content)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 try:
     _install_zsh_completions()
@@ -6917,6 +6933,71 @@ class TestTypeCheck(unittest.TestCase):
         hits = [f"line {d['range']['start']['line'] + 1}: {d.get('rule', 'error')}: {d['message'].splitlines()[0]}"
                 for d in report.get("generalDiagnostics", []) if d.get("severity") == "error"]
         self.assertEqual(hits, [], f"pyright reports {len(hits)} error(s):\n  " + "\n  ".join(hits))
+
+
+class TestZshCompletionInstall(unittest.TestCase):
+    """The zsh completion lands as compinit will load it, and ~/.zshrc gets its fpath line once."""
+
+    def _run(self, home: str, umask: int = 0o077) -> None:
+        from unittest import mock
+        old = os.umask(umask)  # 077: a plain open() would leave the file 600, which compinit skips silently
+        try:
+            with mock.patch.dict(os.environ, {"HOME": home}):
+                _install_zsh_completions()
+        finally:
+            os.umask(old)
+
+    def test_fresh_install_mode_644_dump_removed_zshrc_patched(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            with open(os.path.join(home, ".zshrc"), "w") as f:
+                f.write("export X=1\n")
+            open(os.path.join(home, ".zcompdump-horse-5.9"), "w").close()
+            self._run(home)
+            comp = os.path.join(home, ".zsh", "completions", "_my-nimbie")
+            self.assertEqual(os.stat(comp).st_mode & 0o777, 0o644)
+            self.assertFalse(os.path.exists(os.path.join(home, ".zcompdump-horse-5.9")))
+            self.assertEqual(os.listdir(os.path.dirname(comp)), ["_my-nimbie"], "no temp file left")
+            zshrc = open(os.path.join(home, ".zshrc")).read()
+            self.assertIn(f"fpath=({home}/.zsh/completions $fpath)", zshrc)
+            self.assertIn("autoload -Uz compinit && compinit", zshrc)
+
+    def test_oh_my_zsh_line_goes_before_its_source(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            with open(os.path.join(home, ".zshrc"), "w") as f:
+                f.write("plugins=(git)\nsource $ZSH/oh-my-zsh.sh\n")
+            self._run(home)
+            zshrc = open(os.path.join(home, ".zshrc")).read()
+            self.assertLess(zshrc.index("fpath=("), zshrc.index("source $ZSH/oh-my-zsh.sh"))
+            self.assertNotIn("compinit", zshrc, "oh-my-zsh runs compinit itself")
+
+    def test_current_completion_still_gets_the_zshrc_line(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            with open(os.path.join(home, ".zshrc"), "w") as f:
+                f.write("export X=1\n")
+            self._run(home)
+            with open(os.path.join(home, ".zshrc"), "w") as f:
+                f.write("export X=1\n")  # the line lost, the completion current
+            self._run(home)
+            self.assertIn(".zsh/completions", open(os.path.join(home, ".zshrc")).read())
+
+    def test_current_content_at_a_wrong_mode_is_made_644(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            self._run(home)
+            comp = os.path.join(home, ".zsh", "completions", "_my-nimbie")
+            os.chmod(comp, 0o640)
+            self._run(home)
+            self.assertEqual(os.stat(comp).st_mode & 0o777, 0o644)
+
+    def test_second_run_changes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            with open(os.path.join(home, ".zshrc"), "w") as f:
+                f.write("export X=1\n")
+            self._run(home)
+            before = open(os.path.join(home, ".zshrc")).read()
+            open(os.path.join(home, ".zcompdump"), "w").close()
+            self._run(home)
+            self.assertEqual(open(os.path.join(home, ".zshrc")).read(), before)
+            self.assertTrue(os.path.exists(os.path.join(home, ".zcompdump")), "unchanged: the dump stays")
 
 
 class TestErrCodes(unittest.TestCase):
