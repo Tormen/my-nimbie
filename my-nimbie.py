@@ -608,8 +608,6 @@ CONFIG_SEARCH_ORDER_HELP = f"""\
   {SITE_CONF}, when there, is read first: it gives CONFIG_SEARCH_DIR
   (not searched without the file). There but unreadable: an error."""
 
-DEFAULT_CONFIG_PATH = os.path.expanduser("~/.my-nimbie.conf")
-
 STATUS_FILE = "/tmp/my-nimbie.status"
 PROGRESS_FILE = "/tmp/my-nimbie.progress"
 COMMAND_FILE = "/tmp/my-nimbie.command"
@@ -1407,9 +1405,13 @@ def generate_example_config():
 """
 
 
-def cmd_create_config(args):
-    """Create an example config file."""
-    path = args.create_config_path or DEFAULT_CONFIG_PATH
+def cmd_create_config(path: str | None) -> None:
+    """Print the example config to stdout, or write it to PATH -- never over
+    an existing file.  It needs no config of its own: it is how one is made."""
+    content = generate_example_config()
+    if not path:
+        sys.stdout.write(content)
+        return
 
     if os.path.exists(path):
         err(f"Config file already exists: {path}\n"
@@ -1420,7 +1422,6 @@ def cmd_create_config(args):
     if parent and not os.path.isdir(parent):
         err(f"Parent directory does not exist: {parent}")
 
-    content = generate_example_config()
     try:
         with open(path, "w") as f:
             f.write(content)
@@ -1428,7 +1429,7 @@ def cmd_create_config(args):
         err(f"Permission denied: {path}\n\n"
             f"  Try one of:\n"
             f"    sudo my-nimbie --create-config {path}\n"
-            f"    my-nimbie --create-config {DEFAULT_CONFIG_PATH}")
+            f"    my-nimbie --create-config {os.path.expanduser('~/.my-nimbie.conf')}")
 
     msg(f"Example config written to: {path}")
     msg(f"  Edit it to match your setup, then run: my-nimbie batch")
@@ -3165,7 +3166,7 @@ def resolve_batch_flavor(config, flavor, cli_target_dir):
             f"  Available flavors:\n"
             f"{_format_flavor_list(config)}\n\n"
             f"  Set it in your config file or create one with:\n"
-            f"    my-nimbie --create-config")
+            f"    my-nimbie --create-config <PATH>")
 
     # target_dir: CLI param overrides config
     if cli_target_dir:
@@ -6754,6 +6755,24 @@ class TestNoVenvNeeded(unittest.TestCase):
             r = self._run(base, home, ["--help"])
             self.assertIn("the venv ran:", r.stdout, r.stderr[-400:])
 
+    def test_create_config_prints_to_stdout_without_a_path(self) -> None:
+        # with no config anywhere in reach: it is how one is made
+        base = getattr(sys, "_base_executable", "") or sys.executable
+        example = generate_example_config()
+        with tempfile.TemporaryDirectory() as home:
+            r = self._run(base, home, ["--create-config"])
+            self.assertEqual(r.returncode, 0, r.stderr[-400:])
+            self.assertEqual(r.stdout, example)
+            self.assertFalse(os.path.exists(os.path.join(home, ".my-nimbie.conf")))
+            path = os.path.join(home, "chosen.conf")
+            r = self._run(base, home, ["--create-config", path])
+            self.assertEqual(r.returncode, 0, r.stderr[-400:])
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), example)
+            r = self._run(base, home, ["--create-config", path])
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(f"Config file already exists: {path}", r.stderr)
+
 
 class TestRunTests(unittest.TestCase):
     """`--run-tests [<filter>]` runs only the tests whose title holds FILTER
@@ -7023,7 +7042,7 @@ Config file locations (searched in order):
 {CONFIG_SEARCH_ORDER_HELP}
 
 Create a template:
-  my-nimbie create-config               → {DEFAULT_CONFIG_PATH}
+  my-nimbie create-config               → stdout
   my-nimbie create-config /custom/path  → /custom/path
 
 Config sections:
@@ -7061,7 +7080,7 @@ def cmd_config(nimbie, config, args):
         msg(f"  Active config: {config_path}\n")
     else:
         msg(f"  Active config: (none found — using built-in defaults)\n"
-            f"  Create one:   my-nimbie create-config\n")
+            f"  Create one:   my-nimbie create-config <PATH>\n")
     msg(CONFIG_VARS_HELP)
 
 
@@ -7135,7 +7154,7 @@ EXAMPLES:
   my-nimbie batch --target-dir /out ripdvd   Override output directory
   my-nimbie --dry batch ripdvd            Dry-run: show what would happen
   my-nimbie --config ~/test.conf batch    Use a specific config file
-  my-nimbie create-config                 Create example config at {DEFAULT_CONFIG_PATH}
+  my-nimbie create-config                 Print the example config (PATH: write it there)
 
 CONFIG FILE SEARCH ORDER:
 {CONFIG_SEARCH_ORDER_HELP}
@@ -7619,9 +7638,10 @@ Create a config file: my-nimbie create-config --help""")
                         formatter_class=_NimbieFormatter,
                         help=argparse.SUPPRESS,
                         description=f"""\
-Create an example config file at the default or specified path.
+Print the example config to stdout, or write it to PATH (never over an
+existing file).
 
-  my-nimbie create-config                    → {DEFAULT_CONFIG_PATH}
+  my-nimbie create-config                    → stdout
   my-nimbie create-config /custom/path       → /custom/path
 
 The example config includes all sections with commented explanations.
@@ -7631,7 +7651,7 @@ Also accessible as: my-nimbie --create-config [PATH]
 
 For config variables and file format: my-nimbie config --help""")
     _p.add_argument("path", nargs="?", default=None, metavar="PATH",
-                    help=f"config file path (default: {DEFAULT_CONFIG_PATH})")
+                    help="config file to write (default: print to stdout)")
     _p.epilog = _GLOBAL_EPILOG
 
     # --- version: print version ---
@@ -7801,6 +7821,10 @@ def main():
         cmd_help(None, None, args)
         return
 
+    if args.command == "create-config":
+        cmd_create_config(getattr(args, "path", None))
+        return
+
     config_path = find_config_file(args.config)
     config = load_config(config_path)
 
@@ -7815,14 +7839,9 @@ def main():
             global _debug_log_fh
             _debug_log_fh = open(_logpath, "a")  # noqa: SIM115
 
-    # config / create-config — no USB needed, may show config info
+    # config — no USB needed, shows config info
     if args.command == "config":
         cmd_config(None, config, args)
-        return
-
-    if args.command == "create-config":
-        args.create_config_path = getattr(args, "path", None)
-        cmd_create_config(args)
         return
 
     # Unmount command: no USB needed

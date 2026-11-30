@@ -93,8 +93,8 @@ macOS may block new USB accessories. If my-nimbie cannot find the device, check:
 ## Quick Start
 
 ```bash
-# 1. Create a config file
-my-nimbie --create-config
+# 1. Create a config file (without a path it prints the config to stdout)
+my-nimbie --create-config ~/.my-nimbie.conf
 
 # 2. Edit the config file to set your mount point and commands
 vim ~/.my-nimbie.conf
@@ -134,7 +134,7 @@ my-nimbie batch readdvd --target-dir /Volumes/ext-data/
 | Option | Description |
 |--------|-------------|
 | `-c, --config FILE` | Use a specific config file |
-| `--create-config [PATH]` | Create example config (default: `~/.my-nimbie.conf`) |
+| `--create-config [PATH]` | Print the example config to stdout, or write it to PATH (never over an existing file) |
 | `-d, --dry` | Dry run: print what would be done without executing |
 | `-v, --verbose` | Verbose output |
 | `-D, --debug` | Debug output; `-DD` or `--deepdbg` for deep debug |
@@ -199,7 +199,8 @@ read for any of this.
 
 Or specify explicitly: `my-nimbie --config /path/to/config <command>`
 
-Create an example config with: `my-nimbie --create-config`
+Create an example config with: `my-nimbie --create-config <PATH>` (without
+a path it is printed to stdout)
 
 ### Config Sections
 
