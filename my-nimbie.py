@@ -6890,6 +6890,35 @@ class TestRunTests(unittest.TestCase):
         self.assertIn("no test title holds 'no-such-test-xyz'", r.stderr)
 
 
+class TestTypeCheck(unittest.TestCase):
+    """pyright reports no error in my-nimbie.py under pyrightconfig.json (strict).
+
+    Worth it here: an unbound name on an interrupt path (run_command's Ctrl-C) and a
+    local import shadowing a module (cmd_status's drutil call) both shipped, silent
+    until the rare path ran; pyright named each."""
+
+    def test_no_pyright_error(self) -> None:
+        import json, shutil
+        source = os.path.realpath(__file__)
+        project = os.path.dirname(source)
+        pyright = shutil.which("pyright")
+        if pyright is None:
+            self.skipTest("pyright is not installed")
+        if not os.path.isfile(os.path.join(project, "pyrightconfig.json")):
+            self.skipTest("no pyrightconfig.json beside the file (a deployed copy)")
+        # sys.executable is my-nimbie's venv python: it lets pyright see pyusb.
+        r = subprocess.run([pyright, "--outputjson", "-p", project, "--pythonpath", sys.executable, source],
+                           capture_output=True, text=True, timeout=300)
+        # pyright exits 1 whenever it reports anything: the verdict is the JSON.
+        try:
+            report = json.loads(r.stdout)
+        except ValueError:
+            self.fail(f"pyright gave no JSON report (rc {r.returncode}):\n{(r.stdout + r.stderr)[-800:]}")
+        hits = [f"line {d['range']['start']['line'] + 1}: {d.get('rule', 'error')}: {d['message'].splitlines()[0]}"
+                for d in report.get("generalDiagnostics", []) if d.get("severity") == "error"]
+        self.assertEqual(hits, [], f"pyright reports {len(hits)} error(s):\n  " + "\n  ".join(hits))
+
+
 class TestErrCodes(unittest.TestCase):
     """Every error leaves through err() with a code of its own: `ERROR <code> [<rc>]: <text>`."""
 

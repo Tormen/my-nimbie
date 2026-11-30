@@ -33,6 +33,7 @@ disc backup).
   - [Bootloader Device Identity](#bootloader-device-identity)
   - [Bootloader Commands](#bootloader-commands)
   - [Recovery Procedure](#recovery-procedure)
+- [Type Checking](#type-checking)
 - [Critical Implementation Notes](#critical-implementation-notes)
   - [USB Read Timeout](#usb-read-timeout)
   - [PLACE_DISC and USB Bus Death](#place_disc-and-usb-bus-death)
@@ -707,6 +708,19 @@ the Nimbie cannot determine if the disc was successfully read without a complete
 `ACCEPT` command. The disc is not lost; check the reject bin.
 
 ---
+
+## Type Checking
+
+`pyrightconfig.json` holds my-nimbie.py to pyright strict, at zero errors. pyright needs
+my-nimbie's venv to see pyusb; without it, it reports pyusb's imports as unresolved:
+
+```sh
+pyright --pythonpath ~/.python.venv/my-nimbie/bin/python my-nimbie.py
+python3 my-nimbie.py --run-tests TypeCheck
+```
+
+The test is the same check; it is skipped without pyright, or without
+`pyrightconfig.json` beside the file (a deployed copy).
 
 ## Critical Implementation Notes
 
