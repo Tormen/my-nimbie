@@ -22,6 +22,14 @@ __copyleft__ = "Copyleft (ↄ) 2026 Tormen <tormen@mail.ch>"
 __license__ = "All rights reversed."
 
 
+def err(code: str, text: str = "", rc: int = 1) -> NoReturn:
+    """The one error exit: `ERROR <code> [<rc>]: <text>` on stderr, then exit rc.
+    The code is unique per call, so grepping it lands on the line that failed."""
+    import sys
+    print(f"\n  ERROR {code} [{rc}]: {text}\n", file=sys.stderr)
+    sys.exit(rc)
+
+
 def _script_build_id() -> str:
     """First 12 hex of this file's own SHA-256: the value that identifies the
     bytes, so two installs are compared by running --version on each."""
@@ -105,30 +113,26 @@ def _stamp_version() -> None:
     def git(*a: str):
         return subprocess.run(["git", "-C", here, *a], capture_output=True, text=True)
 
-    def fail(msg: str) -> None:
-        print(f"stamp-version: {msg}", file=sys.stderr)
-        sys.exit(1)
-
     if git("rev-parse", "--git-dir").returncode != 0:
-        fail("not a git checkout -- nothing to stamp.")
+        err("001", "stamp-version: not a git checkout -- nothing to stamp.")
     sha = git("rev-parse", "--short", "HEAD").stdout.strip()
     if not sha:
-        fail("no commit to stamp from.")
+        err("002", "stamp-version: no commit to stamp from.")
     if (git("rev-parse", "--abbrev-ref", "@{upstream}").returncode == 0
             and git("merge-base", "--is-ancestor", "HEAD", "@{upstream}").returncode == 0):
-        fail("HEAD is already pushed -- amending it would rewrite published history. "
+        err("003", "stamp-version: HEAD is already pushed -- amending it would rewrite published history. "
              "Commit, stamp, THEN push.")
     # The repo may be SHARED -- other sessions commit here too -- and an amend
     # rewrites whatever HEAD happens to be.  Stamp only the commit that
     # carries THIS file: if HEAD does not touch it, HEAD is someone else's.
     if not git("show", "--name-only", "--format=", "HEAD", "--", rel).stdout.strip():
-        fail("HEAD does not touch this file -- it is not this file's commit "
+        err("004", "stamp-version: HEAD does not touch this file -- it is not this file's commit "
              "(commit it first; in a shared repo the amend would rewrite someone else's).")
     staged = git("diff", "--cached", "--name-only").stdout.split()
     if staged:
-        fail(f"something is staged -- the amend would fold it in: {' '.join(staged)}")
+        err("005", f"stamp-version: something is staged -- the amend would fold it in: {' '.join(staged)}")
     if git("diff", "--quiet", "--", rel).returncode != 0:
-        fail("this script has uncommitted edits -- commit them first.")
+        err("006", "stamp-version: this script has uncommitted edits -- commit them first.")
 
     desc = git("describe", "--tags", "--long").stdout.strip()
     with open(self_path) as f:
@@ -138,7 +142,7 @@ def _stamp_version() -> None:
     new_src, n2 = _re.subn(r'^SCRIPT_RELEASE\s*=.*$', f'SCRIPT_RELEASE = "{desc}"',
                            new_src, count=1, flags=_re.MULTILINE)
     if n1 != 1 or n2 != 1:
-        fail("could not find the stamp lines.")
+        err("007", "stamp-version: could not find the stamp lines.")
     fd, tmp = tempfile.mkstemp(dir=here, prefix=".my-nimbie.stamp.")
     try:
         with os.fdopen(fd, "w") as f:
@@ -148,9 +152,9 @@ def _stamp_version() -> None:
     except OSError as e:
         if os.path.exists(tmp):
             os.unlink(tmp)
-        fail(f"could not install the stamped file: {e}")
+        err("008", f"stamp-version: could not install the stamped file: {e}")
     if git("add", "--", rel).returncode != 0 or git("commit", "--amend", "--no-edit").returncode != 0:
-        fail("git add/amend failed.")
+        err("009", "stamp-version: git add/amend failed.")
     print(f"stamped SCRIPT_COMMIT={sha} SCRIPT_RELEASE={desc or '<no tag yet>'} -- "
           f"HEAD is now {git('rev-parse', '--short', 'HEAD').stdout.strip()}")
 
@@ -188,14 +192,12 @@ def _bootstrap_venv():
 
     rc = subprocess.call([sys.executable, "-m", "venv", VENV_DIR])
     if rc != 0:
-        print(f"\n  ERROR: Failed to create venv at {VENV_DIR}\n", file=sys.stderr)
-        sys.exit(1)
+        err("010", f"Failed to create venv at {VENV_DIR}")
 
     pip = os.path.join(VENV_DIR, "bin", "pip")
     rc = subprocess.call([pip, "install"] + VENV_DEPS)
     if rc != 0:
-        print(f"\n  ERROR: Failed to install dependencies: {', '.join(VENV_DEPS)}\n", file=sys.stderr)
-        sys.exit(1)
+        err("011", f"Failed to install dependencies: {', '.join(VENV_DEPS)}")
 
     print(f"\n >>> DONE creating python virtualenv '{VENV_DIR}'.", file=sys.stderr)
     print("=" * 64, file=sys.stderr)
@@ -541,7 +543,7 @@ def read_site(path: str = SITE_CONF) -> Site:
         text = site_conf_text(path)
     except OSError as e:
         user = pwd.getpwuid(os.getuid()).pw_name
-        err(f"cannot read '{path}' ({e.strerror}) -- the site's directories "
+        err("012", f"cannot read '{path}' ({e.strerror}) -- the site's directories "
             f"for every tool; its group must include {user}")
     if text is None:
         return Site()
@@ -553,7 +555,7 @@ def read_site(path: str = SITE_CONF) -> Site:
             continue
         m = _SITE_LINE.match(line)
         if m is None:
-            err(f"'{path}' line {nr}: not a plain KEY=\"value\" line "
+            err("013", f"'{path}' line {nr}: not a plain KEY=\"value\" line "
                 f"(no $, no backquote): {line}")
         field = _SITE_KEYS.get(m.group(1))
         if field is not None:   # a key only other tools read is not this one's business
@@ -1070,7 +1072,7 @@ def cmd_pause(nimbie, config, args):
         with open(PAUSE_FILE, "w") as f:
             f.write(str(os.getpid()) + "\n")
     except OSError as e:
-        err(f"Could not create pause file: {e}")
+        err("014", f"Could not create pause file: {e}")
         return
     msg("  Pause flag set.")
     # Try to SIGSTOP the running on_load child process immediately
@@ -1138,10 +1140,6 @@ def ddbg(text):
             _debug_log_fh.flush()
         else:
             print(f"{_ts()}| DDBG: {text}", file=sys.stderr)
-
-def err(text: str, code: int = 1) -> NoReturn:
-    print(f"\n  ERROR: {text}\n", file=sys.stderr)
-    sys.exit(code)
 
 def warn(text):
     print(f"  WARNING: {text}", file=sys.stderr)
@@ -1231,7 +1229,7 @@ def find_config_file(explicit_path: str | None = None, site_conf: str = SITE_CON
     site = read_site(site_conf)
     if explicit_path:
         if not os.path.isfile(explicit_path):
-            err(f"Config file not found: {explicit_path}")
+            err("015", f"Config file not found: {explicit_path}")
         return explicit_path
 
     for path in config_search_paths(site):
@@ -1239,7 +1237,7 @@ def find_config_file(explicit_path: str | None = None, site_conf: str = SITE_CON
             dbg(f"Using config: {path}")
             return path
 
-    err(no_config_offer(site))
+    err("016", no_config_offer(site))
 
 
 def load_config(config_path):
@@ -1414,19 +1412,19 @@ def cmd_create_config(path: str | None) -> None:
         return
 
     if os.path.exists(path):
-        err(f"Config file already exists: {path}\n"
+        err("017", f"Config file already exists: {path}\n"
             f"  Remove it first or choose a different path:\n"
             f"    my-nimbie --create-config /other/path")
 
     parent = os.path.dirname(path)
     if parent and not os.path.isdir(parent):
-        err(f"Parent directory does not exist: {parent}")
+        err("018", f"Parent directory does not exist: {parent}")
 
     try:
         with open(path, "w") as f:
             f.write(content)
     except PermissionError:
-        err(f"Permission denied: {path}\n\n"
+        err("019", f"Permission denied: {path}\n\n"
             f"  Try one of:\n"
             f"    sudo my-nimbie --create-config {path}\n"
             f"    my-nimbie --create-config {os.path.expanduser('~/.my-nimbie.conf')}")
@@ -1593,7 +1591,7 @@ class NimbieDevice:
             import usb.core
             import usb.util
         except ImportError:
-            err("pyusb not installed. Install with: pip3 install pyusb\n"
+            err("020", "pyusb not installed. Install with: pip3 install pyusb\n"
                 "  Also ensure libusb is available: brew install libusb")
 
         self.dev = usb.core.find(idVendor=self.vid, idProduct=self.pid)
@@ -1615,7 +1613,7 @@ class NimbieDevice:
                         ddbg(f"    EP {ep.bEndpointAddress:#04x}: type={usb.util.endpoint_type(ep.bmAttributes)}"
                              f" maxPacket={ep.wMaxPacketSize}")
         if self.dev is None:
-            err(f"Nimbie device not found (VID={self.vid:#06x}, PID={self.pid:#06x}).\n\n"
+            err("021", f"Nimbie device not found (VID={self.vid:#06x}, PID={self.pid:#06x}).\n\n"
                 f"  Possible reasons:\n"
                 f"    - Device not connected via USB\n"
                 f"    - Device not powered on\n"
@@ -1651,7 +1649,7 @@ class NimbieDevice:
                     dbg("claim_interface busy, retrying...")
                 _time_usb.sleep(0.1)
         if not claimed:
-            err(f"Cannot claim Nimbie USB interface after 5s\n\n"
+            err("022", f"Cannot claim Nimbie USB interface after 5s\n\n"
                 f"  Possible reasons:\n"
                 f"    - Another program is holding the device\n"
                 f"    - macOS security is blocking USB access\n"
@@ -1754,7 +1752,7 @@ class NimbieDevice:
         On USB I/O error, attempts automatic recovery via USB bus reset.
         """
         if self.dev is None:
-            err("Not connected to Nimbie device")
+            err("023", "Not connected to Nimbie device")
 
         pkt = bytearray(8)
         for i, b in enumerate(cmd_tuple):
@@ -1776,7 +1774,7 @@ class NimbieDevice:
                 return
             except (Exception, SystemExit):
                 pass
-            err(f"USB write failed ({description}): {e}\n\n"
+            err("024", f"USB write failed ({description}): {e}\n\n"
                 f"  USB recovery also failed.\n\n"
                 f"  Possible reasons:\n"
                 f"    - Device disconnected or not powered on\n"
@@ -1874,7 +1872,7 @@ class NimbieDevice:
         if self.dev is None:
             if not fatal:
                 return None
-            err("Not connected to Nimbie device")
+            err("025", "Not connected to Nimbie device")
         with self._usb_lock:
             responses = self._send_and_read(CMD_GET_STATE, "GET_STATE", timeout=20000)
             bits = self._find_state_string(responses)
@@ -1891,7 +1889,7 @@ class NimbieDevice:
 
         if bits is None:
             if fatal:
-                err(f"No state response from Nimbie device.\n"
+                err("026", f"No state response from Nimbie device.\n"
                     f"  Responses received: {responses}\n\n"
                     f"  USB recovery was attempted but failed.\n\n"
                     f"  Possible reasons:\n"
@@ -1931,7 +1929,7 @@ class NimbieDevice:
         usb_reset_attempted = False
         while True:
             if time.time() - start > timeout:
-                err(f"Timeout waiting for: {description} (after {timeout}s)")
+                err("027", f"Timeout waiting for: {description} (after {timeout}s)")
             state = self.get_state(fatal=False)
             if state is None:
                 transient_fails += 1
@@ -2268,7 +2266,7 @@ class NimbieDevice:
                 "disc did not land on tray (sensor glitch); "
                 "power cycle Nimbie → my-nimbie reset → restart batch"
             )
-            err(
+            err("028", 
                 f"place_disc: disc did not land on tray after 120s "
                 f"(disc_lifted=False, disc_in_tray=False) — attempt {attempt + 1}/3.\n"
                 "\n"
@@ -2296,7 +2294,7 @@ class NimbieDevice:
             "disc stuck in cam wheels after 3 attempts; "
             "run my-nimbie reset (ACCEPT to eject stuck disc) → restart batch"
         )
-        err(
+        err("029", 
             "place_disc: disc failed to land on tray after 3 attempts.\n"
             "\n"
             "The disc is stuck in the dropper mechanism (held by the cam wheel rollers\n"
@@ -2379,7 +2377,7 @@ class NimbieDevice:
                 time.sleep(3)
                 continue
             else:
-                err(f"Unexpected response from LIFT_DISC: {at}\n"
+                err("030", f"Unexpected response from LIFT_DISC: {at}\n"
                     f"  All responses: {responses}")
         # All retries exhausted — check one last time if disc is already lifted
         state = self.get_state()
@@ -2403,7 +2401,7 @@ class NimbieDevice:
         elif at == AT_DROPPER_ERR:
             warn("No disc lifted to accept (nothing to do)")
         else:
-            err(f"Unexpected response from ACCEPT_DISC: {at}\n"
+            err("031", f"Unexpected response from ACCEPT_DISC: {at}\n"
                 f"  All responses: {responses}")
 
     def reject_disc(self):
@@ -2419,7 +2417,7 @@ class NimbieDevice:
         elif at == AT_DROPPER_ERR:
             warn("No disc lifted to reject (nothing to do)")
         else:
-            err(f"Unexpected response from REJECT_DISC: {at}\n"
+            err("032", f"Unexpected response from REJECT_DISC: {at}\n"
                 f"  All responses: {responses}")
 
     # -- High-level operations --
@@ -3137,7 +3135,7 @@ def resolve_batch_flavor(config, flavor, cli_target_dir):
         # No flavor specified — check if on_load_DEFAULT is set
         default_val = config.get("commands", "on_load_default", fallback="")
         if not default_val:
-            err(f"No flavor specified and no on_load_DEFAULT configured.\n\n"
+            err("033", f"No flavor specified and no on_load_DEFAULT configured.\n\n"
                 f"  Available flavors:\n"
                 f"{_format_flavor_list(config)}\n\n"
                 f"  Usage:\n"
@@ -3152,7 +3150,7 @@ def resolve_batch_flavor(config, flavor, cli_target_dir):
     else:
         config_suffix = BATCH_FLAVORS.get(flavor)
         if config_suffix is None:
-            err(f"Unknown batch flavor: '{flavor}'\n\n"
+            err("034", f"Unknown batch flavor: '{flavor}'\n\n"
                 f"  Available flavors:\n"
                 f"{_format_flavor_list(config)}")
         target_key = config_suffix.lower()
@@ -3162,7 +3160,7 @@ def resolve_batch_flavor(config, flavor, cli_target_dir):
     dbg(f"resolve_batch_flavor: config_suffix={config_suffix}, on_load_key={on_load_key}, on_load='{on_load}'")
 
     if not on_load:
-        err(f"No command configured for [commands] on_load_{config_suffix}\n\n"
+        err("035", f"No command configured for [commands] on_load_{config_suffix}\n\n"
             f"  Available flavors:\n"
             f"{_format_flavor_list(config)}\n\n"
             f"  Set it in your config file or create one with:\n"
@@ -3177,17 +3175,17 @@ def resolve_batch_flavor(config, flavor, cli_target_dir):
         dbg(f"resolve_batch_flavor: target_dir from config [{target_key}]: '{target_dir}'")
 
     if not target_dir:
-        err(f"No target directory configured for flavor '{target_key}'.\n\n"
+        err("036", f"No target directory configured for flavor '{target_key}'.\n\n"
             f"  Set it in one of:\n"
             f"    config file: [target_dirs] {target_key} = /path/to/output\n"
             f"    command line: my-nimbie batch --target-dir /path {flavor or ''}")
 
     if not os.path.isdir(target_dir):
-        err(f"Target directory does not exist: {target_dir}\n\n"
+        err("037", f"Target directory does not exist: {target_dir}\n\n"
             f"  Create it first:\n"
             f"    mkdir -p {target_dir}")
     if not os.access(target_dir, os.W_OK):
-        err(f"Target directory is not writable: {target_dir}\n\n"
+        err("038", f"Target directory is not writable: {target_dir}\n\n"
             f"  Check permissions:\n"
             f"    ls -ld {target_dir}")
 
@@ -3354,7 +3352,7 @@ def cmd_unmount(_nimbie, config, _args):
     if unmount_disc(mount_point):
         msg(f"Unmounted {mount_point}")
     else:
-        err(f"Failed to unmount {mount_point}\n\n"
+        err("039", f"Failed to unmount {mount_point}\n\n"
             f"  The disc may be in use by another process.\n"
             f"  Try: diskutil unmount force {mount_point}")
 
@@ -3363,7 +3361,7 @@ def cmd_eject(nimbie, config, args):
     if os.path.ismount(mount_point):
         msg(f"Unmounting {mount_point}...")
         if not unmount_disc(mount_point):
-            err(f"Cannot unmount {mount_point} — disc may be in use\n\n"
+            err("040", f"Cannot unmount {mount_point} — disc may be in use\n\n"
                 f"  Try: diskutil unmount force {mount_point}\n"
                 f"  Then: my-nimbie eject")
     if getattr(args, "force", False):
@@ -3381,7 +3379,7 @@ def cmd_reject(nimbie, config, args):
     if os.path.ismount(mount_point):
         msg(f"Unmounting {mount_point}...")
         if not unmount_disc(mount_point):
-            err(f"Cannot unmount {mount_point} — disc may be in use\n\n"
+            err("041", f"Cannot unmount {mount_point} — disc may be in use\n\n"
                 f"  Try: diskutil unmount force {mount_point}\n"
                 f"  Then: my-nimbie reject")
     if getattr(args, "force", False):
@@ -3660,7 +3658,7 @@ def _probe_connect():
     import usb.util as _uu
     dev = _uc.find(idVendor=NIMBIE_VID, idProduct=NIMBIE_PID)
     if dev is None:
-        err(f"Nimbie not found (VID={NIMBIE_VID:#06x} PID={NIMBIE_PID:#06x}).")
+        err("042", f"Nimbie not found (VID={NIMBIE_VID:#06x} PID={NIMBIE_PID:#06x}).")
     kd = False
     try:
         if dev.is_kernel_driver_active(0):
@@ -3675,7 +3673,7 @@ def _probe_connect():
     try:
         _uu.claim_interface(dev, 0)
     except Exception as e:
-        err(f"Cannot claim Nimbie interface: {e}")
+        err("043", f"Cannot claim Nimbie interface: {e}")
     for _ in range(10):
         try:
             data = dev.read(EP_IN, 64, timeout=100)
@@ -3891,12 +3889,12 @@ def _bl_require(bl_dev):
         import usb.core as _uc
         bl_dev = _uc.find(idVendor=BL_VID, idProduct=BL_PID)
     if not bl_dev:
-        err(f"Bootloader not found ({BL_VID:#06x}:{BL_PID:#06x}).\n\n"
+        err("044", f"Bootloader not found ({BL_VID:#06x}:{BL_PID:#06x}).\n\n"
             f"  The Nimbie must be in bootloader mode for this command.\n"
             f"  LED pattern: ERROR=RED, LINK=GREEN, USB3=GREEN, READY=GREEN")
     dev, ok = _bl_connect()
     if not ok:
-        err("Cannot connect to bootloader device.")
+        err("045", "Cannot connect to bootloader device.")
     return dev
 
 
@@ -4047,7 +4045,7 @@ def cmd_reset(_nimbie, _config, args):
             msg("Nimbie is already in normal mode (not in bootloader).")
             return
         if not bl_dev:
-            err(f"Neither Nimbie ({NIMBIE_VID:#06x}:{NIMBIE_PID:#06x}) nor bootloader "
+            err("046", f"Neither Nimbie ({NIMBIE_VID:#06x}:{NIMBIE_PID:#06x}) nor bootloader "
                 f"({BL_VID:#06x}:{BL_PID:#06x}) found on USB.\n\n"
                 f"  Possible reasons:\n"
                 f"    - Device not connected or not powered on\n"
@@ -4056,7 +4054,7 @@ def cmd_reset(_nimbie, _config, args):
         msg(f"  Bootloader: VID={BL_VID:#06x} PID={BL_PID:#06x}")
         dev, ok = _bl_connect()
         if not ok:
-            err("Cannot connect to bootloader device.")
+            err("047", "Cannot connect to bootloader device.")
         _bl_exit_bootloader(dev)
         try:
             import usb.util
@@ -4078,7 +4076,7 @@ def cmd_reset(_nimbie, _config, args):
         import usb.core as _ucore
         dev = _ucore.find(idVendor=NIMBIE_VID, idProduct=NIMBIE_PID)
         if not dev:
-            err("Nimbie not found in normal mode.")
+            err("048", "Nimbie not found in normal mode.")
         msg("Sending USB device reset (re-enumeration)...")
         msg("  Watch the cam wheels — if firmware runs power-on init they should spin now.")
         try:
@@ -4153,7 +4151,7 @@ def cmd_reset(_nimbie, _config, args):
             return
 
         if not nimbie_dev:
-            err(f"No Nimbie device found on USB.\n\n"
+            err("049", f"No Nimbie device found on USB.\n\n"
                 f"  Checked:\n"
                 f"    Normal mode:     VID={NIMBIE_VID:#06x} PID={NIMBIE_PID:#06x}\n"
                 f"    Bootloader mode: VID={BL_VID:#06x} PID={BL_PID:#06x}\n\n"
@@ -4279,7 +4277,7 @@ def cmd_reset(_nimbie, _config, args):
         msg("")
         dev, ok = _bl_connect()
         if not ok:
-            err("Cannot connect to bootloader device.")
+            err("050", "Cannot connect to bootloader device.")
         _bl_exit_bootloader(dev)
         try:
             import usb.util
@@ -4352,7 +4350,7 @@ def cmd_reset(_nimbie, _config, args):
             nimbie.disconnect()
         return
 
-    err(f"No Nimbie device found on USB.\n\n"
+    err("051", f"No Nimbie device found on USB.\n\n"
         f"  Checked:\n"
         f"    Normal mode:     VID={NIMBIE_VID:#06x} PID={NIMBIE_PID:#06x}\n"
         f"    Bootloader mode: VID={BL_VID:#06x} PID={BL_PID:#06x}\n\n"
@@ -4968,7 +4966,7 @@ def cmd_next(nimbie, config, args):
         resolved = shutil.which(cmd_binary_expanded)
         dbg(f"cmd_next: command binary '{cmd_binary}' → which: {resolved}")
         if not resolved:
-            err(f"Command not found: {cmd_binary}\n\n"
+            err("052", f"Command not found: {cmd_binary}\n\n"
                 f"  The on_load command's binary does not exist or is not executable.\n"
                 f"  Check your config: [commands] on_load_{BATCH_FLAVORS.get(flavor, 'DEFAULT')}")
 
@@ -4979,13 +4977,13 @@ def cmd_next(nimbie, config, args):
             resolved = shutil.which(val_binary_expanded)
             dbg(f"cmd_next: validate binary '{val_binary}' → which: {resolved}")
             if not resolved:
-                err(f"Validation command not found: {val_binary}\n\n"
+                err("053", f"Validation command not found: {val_binary}\n\n"
                     f"  Check your config: [commands] on_validate")
 
     mount_parent = os.path.dirname(mount_point)
     dbg(f"cmd_next: mount parent '{mount_parent}' exists: {os.path.isdir(mount_parent)}")
     if not os.path.isdir(mount_parent):
-        err(f"Mount point parent directory does not exist: {mount_parent}\n\n"
+        err("054", f"Mount point parent directory does not exist: {mount_parent}\n\n"
             f"  The mount_point is set to: {mount_point}\n"
             f"  Check your config: [nimbie] mount_point")
 
@@ -5020,7 +5018,7 @@ def cmd_next(nimbie, config, args):
     if not dry_run:
         disc_location = _detect_disc_in_drive(nimbie)
         if disc_location and not use_loaded:
-            err(f"Disc already in drive: {disc_location}\n\n"
+            err("055", f"Disc already in drive: {disc_location}\n\n"
                 f"  Cannot load a new disc — there is already one in the drive.\n\n"
                 f"  Options:\n"
                 f"    my-nimbie eject              — eject disc to accept bin, then retry\n"
@@ -5068,7 +5066,7 @@ def cmd_next(nimbie, config, args):
         if not dry_run and not has_more:
             _chk = nimbie.get_state(fatal=False)
             if _chk and not _chk["disc_in_tray"]:
-                err("Load failed: disc did not reach the tray.\n\n"
+                err("056", "Load failed: disc did not reach the tray.\n\n"
                     "  The disc is stuck in the cam wheel clamps between the hopper and tray.\n"
                     "\n"
                     "  Recovery options:\n"
@@ -5261,7 +5259,7 @@ def cmd_batch(nimbie, config, args):
     if cmd_binary and not cmd_binary.startswith("$"):
         cmd_binary_expanded = os.path.expanduser(os.path.expandvars(cmd_binary))
         if not shutil.which(cmd_binary_expanded):
-            err(f"Command not found: {cmd_binary}\n\n"
+            err("057", f"Command not found: {cmd_binary}\n\n"
                 f"  The on_load command's binary does not exist or is not executable.\n"
                 f"  Check your config: [commands] on_load_{BATCH_FLAVORS.get(flavor, 'DEFAULT')}")
 
@@ -5271,13 +5269,13 @@ def cmd_batch(nimbie, config, args):
         if val_binary and not val_binary.startswith("$"):
             val_binary_expanded = os.path.expanduser(os.path.expandvars(val_binary))
             if not shutil.which(val_binary_expanded):
-                err(f"Validation command not found: {val_binary}\n\n"
+                err("058", f"Validation command not found: {val_binary}\n\n"
                     f"  Check your config: [commands] on_validate")
 
     # 4. Mount point path must be a valid parent directory
     mount_parent = os.path.dirname(mount_point)
     if not os.path.isdir(mount_parent):
-        err(f"Mount point parent directory does not exist: {mount_parent}\n\n"
+        err("059", f"Mount point parent directory does not exist: {mount_parent}\n\n"
             f"  The mount_point is set to: {mount_point}\n"
             f"  Check your config: [nimbie] mount_point")
 
@@ -5341,7 +5339,7 @@ def cmd_batch(nimbie, config, args):
     if not dry_run:
         disc_location = _detect_disc_in_drive(nimbie)
         if disc_location and not use_loaded:
-            err(f"Disc already in drive: {disc_location}\n\n"
+            err("060", f"Disc already in drive: {disc_location}\n\n"
                 f"  Cannot start batch — there is already a disc in the drive.\n\n"
                 f"  Options:\n"
                 f"    my-nimbie eject               — eject disc to accept bin, then retry\n"
@@ -5655,7 +5653,7 @@ class _HelpfulParser(argparse.ArgumentParser):
             if flag in message:
                 hint = f"\n{text}\n"
                 break
-        self.exit(2, f"\n  ERROR: {self.prog}: {message}\n{hint}")
+        err("061", f"{self.prog}: {message}\n{hint}".rstrip(), 2)
 
 
 # ---------------------------------------------------------------------------
@@ -6816,6 +6814,40 @@ class TestRunTests(unittest.TestCase):
         self.assertIn("no test title holds 'no-such-test-xyz'", r.stderr)
 
 
+class TestErrCodes(unittest.TestCase):
+    """Every error leaves through err() with a code of its own: `ERROR <code> [<rc>]: <text>`."""
+
+    def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-B", os.path.realpath(__file__), *args],
+                              capture_output=True, text=True, timeout=120, check=False)
+
+    def test_every_err_call_carries_its_own_three_digit_code(self) -> None:
+        import ast
+        with open(os.path.realpath(__file__), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        codes: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "err":
+                first = node.args[0] if node.args else None
+                ok = (isinstance(first, ast.Constant) and isinstance(first.value, str)
+                      and re.fullmatch(r"\d{3}", first.value) is not None)
+                self.assertTrue(ok, f"line {node.lineno}: err() without a 3-digit code")
+                assert isinstance(first, ast.Constant)
+                codes.append(str(first.value))
+        self.assertGreater(len(codes), 0)
+        self.assertEqual(sorted(c for c in set(codes) if codes.count(c) > 1), [])
+
+    def test_unmatched_test_filter_prints_its_code(self) -> None:
+        r = self._run("--run-tests", "no-such-test-xyz")
+        self.assertEqual(r.returncode, 1)
+        self.assertRegex(r.stderr, r"ERROR \d{3} \[1\]: no test title holds 'no-such-test-xyz'")
+
+    def test_usage_error_prints_its_code_and_rc_2(self) -> None:
+        r = self._run("--no-such-flag")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertRegex(r.stderr, r"ERROR \d{3} \[2\]: .*--no-such-flag")
+
+
 def _test_titles() -> list[tuple[str, unittest.TestCase]]:
     """The run list, in the suite's order: every test method of every TestCase
     defined in this file (class by class, as defined), titled `Class.method`.
@@ -6836,7 +6868,7 @@ def _run_tests(pattern: str | None) -> NoReturn:
     failure's traceback as `# ` lines under it.  rc 0 only when all passed."""
     run = [(title, t) for title, t in _test_titles() if pattern is None or pattern in title]
     if not run:
-        err(f"no test title holds '{pattern}' (titles are Class.method, e.g. TestFormatSize.test_kb)")
+        err("062", f"no test title holds '{pattern}' (titles are Class.method, e.g. TestFormatSize.test_kb)")
     print(f"1..{len(run)}", flush=True)
     failed = 0
     for rt_k, (title, t) in enumerate(run, 1):
@@ -6935,7 +6967,7 @@ def cmd_monitor(_nimbie, _config, args):
         _time.sleep(0.5)
         waited += 0.5
         if waited > 60:
-            err(f"Status log not found after 60s: {status_json}\n\n"
+            err("063", f"Status log not found after 60s: {status_json}\n\n"
                 f"  Start a batch first:  my-nimbie batch readdvd\n"
                 f"  The collector writes to this file automatically.")
 
@@ -7853,16 +7885,16 @@ def main():
     if args.command == "cancel":
         sf = BatchStatus.read_file()
         if not sf or sf.get("state") in ("finished", "interrupted"):
-            err("No running batch/next process to cancel.\n\n"
+            err("064", "No running batch/next process to cancel.\n\n"
                 "  There is no active batch or next process.")
         pid_str = sf.get("pid")
         if not pid_str:
-            err("No PID in status file — cannot cancel.")
+            err("065", "No PID in status file — cannot cancel.")
         pid = int(pid_str)
         try:
             os.kill(pid, 0)  # check if alive
         except OSError:
-            err(f"Process {pid} is not running (already dead).\n\n"
+            err("066", f"Process {pid} is not running (already dead).\n\n"
                 f"  Run 'my-nimbie status' to see crash details.")
         os.kill(pid, signal.SIGINT)
         msg(f"Sent SIGINT to PID {pid} — batch/next should stop gracefully.")
@@ -7891,7 +7923,7 @@ def main():
         if sf and "PAUSED" in sf.get("state", ""):
             _send_pause_command(args.command)
         else:
-            err(f"No paused batch/next process found.\n\n"
+            err("067", f"No paused batch/next process found.\n\n"
                 f"  '{args.command}' only works when a batch or next process is paused (--pause-on-err).\n"
                 f"  Current state: {sf.get('state', 'no status file') if sf else 'no status file'}")
         return
