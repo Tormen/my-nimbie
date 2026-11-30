@@ -243,7 +243,7 @@ import time
 from array import array
 from collections.abc import Callable, Iterable, Iterator
 from types import FrameType
-from typing import Any, Literal, NoReturn, Protocol, TypedDict, cast, overload
+from typing import Any, Final, Literal, NoReturn, Protocol, TypedDict, cast, overload
 
 # ---------------------------------------------------------------------------
 # Zsh completions: install/update on every run (fast no-op if unchanged)
@@ -638,6 +638,9 @@ PAUSE_FILE = "/tmp/my-nimbie.pause"                  # Pause flag: exists → ba
 DEFAULT_LOGFILE = "/tmp/my-nimbie.log"               # Default log file for -L / --log
 DEFAULT_RESULT_FILE = "/tmp/my-nimbie.result"
 DEFAULT_STATUS_JSON = "/tmp/my-nimbie.status-log.json"
+# The live state files above, by name: --run-tests points each into a scratch dir.
+STATE_PATH_NAMES: Final = ("STATUS_FILE", "PROGRESS_FILE", "COMMAND_FILE", "CMD_CHILD_PID_FILE", "MONITOR_PID_FILE",
+                           "PAUSE_FILE", "DEFAULT_LOGFILE", "DEFAULT_RESULT_FILE", "DEFAULT_STATUS_JSON")
 
 # ---------------------------------------------------------------------------
 # Globals
@@ -6989,6 +6992,18 @@ class TestDryRunCommands(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, f"--dry {c}: rc {r.returncode}: {both[-800:]}")
 
 
+class TestRunTestsStatePaths(unittest.TestCase):
+    """--run-tests keeps the live state files out of reach: `--run-tests VerifyDiscRead`
+    left /tmp/my-nimbie.status saying a batch was 'starting' (pid gone, target_dir /out),
+    so the next `my-nimbie status` reported a crashed batch."""
+
+    def test_a_batch_status_write_lands_in_the_runs_scratch_dir(self) -> None:
+        status = BatchStatus(flavor="readdvd", mount_point="/Volumes/DVD", target_dir="/out")
+        status.update("starting")
+        self.assertFalse(STATUS_FILE.startswith("/tmp/my-nimbie."), STATUS_FILE)
+        self.assertTrue(os.path.exists(STATUS_FILE), STATUS_FILE)
+
+
 class TestTypeCheck(unittest.TestCase):
     """pyright reports no error in my-nimbie.py under pyrightconfig.json (strict).
 
@@ -7138,6 +7153,10 @@ def _run_tests(pattern: str | None) -> NoReturn:
     run = [(title, t) for title, t in _test_titles() if pattern is None or pattern in title]
     if not run:
         err("062", f"no test title holds '{pattern}' (titles are Class.method, e.g. TestFormatSize.test_kb)")
+    # a test that writes state (a BatchStatus, a pause flag) must not touch a live batch's files
+    scratch = tempfile.mkdtemp(prefix="my-nimbie-tests.")
+    for name in STATE_PATH_NAMES:
+        globals()[name] = os.path.join(scratch, os.path.basename(globals()[name]))
     print(f"1..{len(run)}", flush=True)
     failed = 0
     for rt_k, (title, t) in enumerate(run, 1):
@@ -7155,6 +7174,7 @@ def _run_tests(pattern: str | None) -> NoReturn:
         else:
             print(f"ok {rt_k} - {title}")
         sys.stdout.flush()
+    shutil.rmtree(scratch, ignore_errors=True)
     sys.exit(1 if failed else 0)
 
 
