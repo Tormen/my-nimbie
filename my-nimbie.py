@@ -963,7 +963,10 @@ class BatchStatus:
                     f"{cmd_str:>10}  {total_str:>10}  {size_str:>8}  "
                     f"{os.path.basename(e['dir_name'])}")
         msg(f"{'=' * 64}")
-        msg(f"  Results saved to: {self.result_file}")
+        if self.dry_run:
+            msg(f"  Dry run: nothing saved (a real run appends to {self.result_file})")
+        else:
+            msg(f"  Results saved to: {self.result_file}")
 
     def _write_file(self) -> None:
         """Write machine-readable status file. Skipped in dry-run mode."""
@@ -7002,6 +7005,24 @@ class TestRunTestsStatePaths(unittest.TestCase):
         status.update("starting")
         self.assertFalse(STATUS_FILE.startswith("/tmp/my-nimbie."), STATUS_FILE)
         self.assertTrue(os.path.exists(STATUS_FILE), STATUS_FILE)
+
+
+class TestDrySummaryResultFile(unittest.TestCase):
+    """`my-nimbie --dry next` ended with 'Results saved to: /tmp/my-nimbie.result' while
+    --dry writes no result file (none existed after the run)."""
+
+    def test_dry_summary_claims_no_saved_results(self) -> None:
+        import contextlib, io
+        with tempfile.TemporaryDirectory() as d:
+            rf = os.path.join(d, "result")
+            status = BatchStatus(flavor="readdvd", mount_point="/Volumes/DVD", target_dir=d, result_file=rf,
+                                 dry_run=True)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                status._write_summary()  # pyright: ignore[reportPrivateUsage] -- the summary line under test
+            self.assertFalse(os.path.exists(rf))
+            self.assertNotIn("Results saved to", buf.getvalue())
+            self.assertIn(f"nothing saved (a real run appends to {rf})", buf.getvalue())
 
 
 class TestTypeCheck(unittest.TestCase):
