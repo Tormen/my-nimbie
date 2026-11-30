@@ -2639,12 +2639,18 @@ class NimbieDevice:
 # ---------------------------------------------------------------------------
 # Dry-run stub
 # ---------------------------------------------------------------------------
-class NimbieDeviceDryRun:
-    """Stub that prints operations instead of executing them."""
+class NimbieDeviceDryRun(NimbieDevice):
+    """--dry: says what each operation would do, and sends nothing to USB.
+
+    The two lowest I/O methods are stubbed, so a command calling something not
+    overridden here still reaches no hardware; the state is simulated: a hopper of
+    three demo discs."""
 
     def __init__(self) -> None:
+        super().__init__()
         self._load_count = 0
         self._max_demo_discs = 3
+        self._tray_out = False
 
     def connect(self) -> None:
         msg("  [DRY-RUN] Would connect to Nimbie device")
@@ -2652,17 +2658,62 @@ class NimbieDeviceDryRun:
     def disconnect(self) -> None:
         msg("  [DRY-RUN] Would disconnect from Nimbie device")
 
-    def get_state(self):
-        msg("  [DRY-RUN] Would query device state")
-        empty = self._load_count >= self._max_demo_discs
+    def reset_usb(self) -> None:
+        msg("  [DRY-RUN] Would reset the USB device")
+
+    def reconnect(self) -> None:
+        msg("  [DRY-RUN] Would reconnect to Nimbie device")
+
+    def _send_command(self, cmd_tuple: tuple[int, ...], description: str="") -> None:
+        msg(f"  [DRY-RUN] Would send {description or cmd_tuple}")
+
+    def _read_responses(self, timeout: int=3000, max_reads: int=20, wait_for_at: bool=False) -> list[str]:
+        return []
+
+    def _state(self) -> NimbieState:
         return {
-            "disc_available": not empty,
+            "raw": "",
+            "disc_available": self._load_count < self._max_demo_discs,
             "disc_in_tray": self._load_count > 0,
             "disc_lifted": False,
-            "tray_out": False,
+            "tray_out": self._tray_out,
         }
 
-    def load_disc(self):
+    @overload
+    def get_state(self, fatal: Literal[True]=True) -> NimbieState: ...
+    @overload
+    def get_state(self, fatal: bool) -> NimbieState | None: ...
+    def get_state(self, fatal: bool=True) -> NimbieState | None:
+        msg("  [DRY-RUN] Would query device state")
+        return self._state()
+
+    def poll_state(self, condition_fn: Callable[[NimbieState], bool], description: str, timeout: float=30,
+                   interval: float=0.5) -> NimbieState:
+        return self._state()
+
+    def open_tray(self) -> None:
+        msg("  [DRY-RUN] Would open the tray")
+        self._tray_out = True
+
+    def close_tray(self) -> None:
+        msg("  [DRY-RUN] Would close the tray")
+        self._tray_out = False
+
+    def place_disc(self) -> bool:
+        msg("  [DRY-RUN] Would place a disc from the hopper onto the tray")
+        return self._load_count < self._max_demo_discs
+
+    def lift_disc(self) -> bool:
+        msg("  [DRY-RUN] Would lift the disc from the tray")
+        return True
+
+    def accept_disc(self) -> None:
+        msg("  [DRY-RUN] Would drop the lifted disc into the accept (done) bin")
+
+    def reject_disc(self) -> None:
+        msg("  [DRY-RUN] Would drop the lifted disc into the reject bin")
+
+    def load_disc(self) -> bool:
         self._load_count += 1
         has_more = self._load_count < self._max_demo_discs
         msg(f"  [DRY-RUN] Would load next disc from hopper (demo disc {self._load_count}/{self._max_demo_discs})")
@@ -2673,6 +2724,13 @@ class NimbieDeviceDryRun:
 
     def eject_reject(self) -> None:
         msg("  [DRY-RUN] Would eject disc to reject bin")
+
+
+def _make_device(config: configparser.ConfigParser) -> NimbieDevice:
+    """The device every command talks to: the dry-run stand-in under --dry, else the configured Nimbie."""
+    if dry_run:
+        return NimbieDeviceDryRun()
+    return NimbieDevice(int(config.get("nimbie", "vid"), 16), int(config.get("nimbie", "pid"), 16))
 
 
 # ---------------------------------------------------------------------------
@@ -4639,7 +4697,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
                     msg("  my-nimbie cannot confirm it directly. Power cycling the device")
                     msg("  (step 4+5 above) will reset both the cam ring and the ERROR LED.")
 
-            if not disc_stuck:
+            if not disc_stuck and not dry_run:  # --dry changes no real state
                 # Safe to clean up stale status file
                 try:
                     os.unlink(STATUS_FILE)
@@ -4724,9 +4782,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
             if _nimbie is None:
                 # Try to connect briefly for diagnostics (another process may hold USB)
                 try:
-                    _vid = int(config.get("nimbie", "vid"), 16)
-                    _pid = int(config.get("nimbie", "pid"), 16)
-                    _nimbie = NimbieDevice(_vid, _pid)
+                    _nimbie = _make_device(config)
                     # Suppress err() output during probe — redirect stderr
                     _old_stderr = sys.stderr
                     sys.stderr = open(os.devnull, "w")
@@ -6906,6 +6962,33 @@ class TestRunTests(unittest.TestCase):
         self.assertIn("no test title holds 'no-such-test-xyz'", r.stderr)
 
 
+class TestDryRunCommands(unittest.TestCase):
+    """--dry runs every hardware command to its end: `my-nimbie --dry open-tray` died on
+    TypeError: NimbieDeviceDryRun.get_state() got an unexpected keyword argument 'fatal'."""
+
+    COMMANDS = ("open-tray", "close-tray", "eject", "reject", "next", "status", "batch")
+
+    def test_each_command_runs_without_an_exception(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "out")
+            os.mkdir(out)
+            conf = os.path.join(d, "my-nimbie.conf")
+            text = generate_example_config()
+            text = text.replace("    # on_load_DEFAULT = ripdvd\n", '    on_load_DEFAULT = echo "$DIR_NAME"\n')
+            text = re.sub(r"(?m)^    # default =.*$", f"    default = {out}", text)
+            with open(conf, "w") as f:
+                f.write(text)
+            # a scratch HOME (the completion install writes there), with the real venv in it
+            os.symlink(os.path.expanduser("~/.python.venv"), os.path.join(d, ".python.venv"))
+            env = dict(os.environ, HOME=d)
+            for c in self.COMMANDS:
+                r = subprocess.run([sys.executable, "-B", os.path.realpath(__file__), "--config", conf, "--dry", c],
+                                   capture_output=True, text=True, env=env, timeout=240)
+                both = r.stdout + r.stderr
+                self.assertNotIn("Traceback", both, f"--dry {c}: {both[-800:]}")
+                self.assertEqual(r.returncode, 0, f"--dry {c}: rc {r.returncode}: {both[-800:]}")
+
+
 class TestTypeCheck(unittest.TestCase):
     """pyright reports no error in my-nimbie.py under pyrightconfig.json (strict).
 
@@ -8155,9 +8238,7 @@ def main() -> None:
                 return
             # Process crashed — try to connect USB for hardware query, but don't fail if busy
             try:
-                vid = int(config.get("nimbie", "vid"), 16)
-                pid = int(config.get("nimbie", "pid"), 16)
-                nimbie = NimbieDevice(vid, pid)
+                nimbie = _make_device(config)
                 # Suppress err() output during probe
                 _old_stderr = sys.stderr
                 sys.stderr = open(os.devnull, "w")
@@ -8191,13 +8272,7 @@ def main() -> None:
         return
 
     # Create device
-    nimbie: NimbieDevice
-    if dry_run:
-        nimbie = NimbieDeviceDryRun()  # pyright: ignore[reportAssignmentType] -- the stub has load's and eject's methods only; the other commands fail under --dry (a filed bug)
-    else:
-        vid = int(config.get("nimbie", "vid"), 16)
-        pid = int(config.get("nimbie", "pid"), 16)
-        nimbie = NimbieDevice(vid, pid)
+    nimbie = _make_device(config)
 
     # Connect
     nimbie.connect()
