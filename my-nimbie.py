@@ -4752,7 +4752,6 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
 
         if verbose:
             msg("")
-            import subprocess
             msg("  Optical drive:")
             result = subprocess.run(["drutil", "status"], capture_output=True, text=True)
             for line in result.stdout.strip().split("\n"):
@@ -4791,7 +4790,6 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
     tray_out = state["tray_out"]
 
     # Check optical drive for media (drutil can see disc in closed drive, Nimbie state bits cannot)
-    import subprocess
     drutil_result = subprocess.run(["drutil", "status"], capture_output=True, text=True)
     has_media = any("Type:" in line and "No Media" not in line for line in drutil_result.stdout.split("\n"))
 
@@ -4876,7 +4874,6 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
         pass
 
     # Always show optical drive media status
-    import subprocess
     result = subprocess.run(["drutil", "status"], capture_output=True, text=True)
     drive_lines = result.stdout.strip().split("\n")
     drive_name = ""
@@ -4938,7 +4935,6 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
                 except ValueError:
                     msg(f"    {name:12s} = {value}")
         msg("")
-        import subprocess
         msg("  Optical drive:")
         result = subprocess.run(["drutil", "status"], capture_output=True, text=True)
         for line in result.stdout.strip().split("\n"):
@@ -6398,11 +6394,13 @@ class _ScriptedNimbie(NimbieDevice):
     def __init__(self, responses: list[list[str]], disc_lifted: bool) -> None:
         super().__init__()
         self.responses = list(responses)
+        self.sent: list[tuple[int, ...]] = []
         self.state: NimbieState = {"raw": "", "disc_lifted": disc_lifted, "disc_in_tray": False,
                                    "disc_available": False, "tray_out": False}
 
     def send_and_read(self, cmd_tuple: tuple[int, ...], description: str="", timeout: int=3000,
                       max_reads: int=20, wait_for_at: bool=False) -> list[str]:
+        self.sent.append(cmd_tuple)
         return self.responses.pop(0) if self.responses else []
 
     @overload
@@ -6449,6 +6447,40 @@ class TestLiftDiscAt_S03Recovery(unittest.TestCase):
         nimbie = self._make_nimbie_with_responses([[AT_NO_DISC]])
         result = NimbieDevice.lift_disc(nimbie)
         self.assertFalse(result)
+
+
+class TestStatusCrashedDiscInClosedDrive(unittest.TestCase):
+    """my-nimbie status after a batch died, tray closed, a disc in the optical drive."""
+
+    def test_drutil_media_means_disc_in_closed_drive(self) -> None:
+        """drutil reporting media must read as 'disc in closed drive' -- no LIFT_DISC probe sent."""
+        import contextlib, io
+        from unittest import mock
+        drutil_out = (" Vendor   Product           Rev \n PIONEER  BD-RW   BDR-XD05 1.10\n\n"
+                      "           Type: DVD-ROM              Name: /dev/disk4\n")
+
+        def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=drutil_out, stderr="")
+
+        def no_device(_vid: int, _pid: int) -> UsbDevice | None:
+            return None
+
+        nimbie = _ScriptedNimbie([], disc_lifted=False)
+        mod = sys.modules[__name__]
+        with tempfile.TemporaryDirectory() as tmp:
+            status_file = os.path.join(tmp, "status")
+            with open(status_file, "w") as f:
+                f.write("mode=batch\nstate=running\npid=99999999\ndisc_nr=3\ncurrent=reading\n")
+            out = io.StringIO()
+            with mock.patch.object(mod, "usb_find", no_device), \
+                 mock.patch.object(mod, "STATUS_FILE", status_file), \
+                 mock.patch.object(mod, "PROGRESS_FILE", os.path.join(tmp, "progress")), \
+                 mock.patch.object(subprocess, "run", fake_run), \
+                 contextlib.redirect_stdout(out):
+                cmd_status(nimbie, configparser.ConfigParser(), argparse.Namespace())
+            self.assertTrue(os.path.exists(status_file), "a stuck disc keeps the status file")
+        self.assertIn("Disc in closed drive", out.getvalue())
+        self.assertNotIn(CMD_LIFT_DISC, nimbie.sent)
 
 
 class TestCheckExistingDir(unittest.TestCase):
