@@ -3183,6 +3183,7 @@ def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: s
     monitor.start()
 
     start_time = time.time()
+    proc: subprocess.Popen[str] | None = None
     try:
         dbg("run_command: executing via shell (streaming output)...")
         proc = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE,
@@ -3210,7 +3211,8 @@ def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: s
         vrb(f"  Command exited with code {proc.returncode} in {int(elapsed // 60)}m {int(elapsed % 60):02d}s")
         return proc.returncode, elapsed
     except KeyboardInterrupt:
-        proc.kill()
+        if proc is not None:  # None: Ctrl-C came while Popen was starting it
+            proc.kill()
         monitor.stop()
         elapsed = time.time() - start_time
         warn("Command interrupted")
@@ -6447,6 +6449,25 @@ class TestLiftDiscAt_S03Recovery(unittest.TestCase):
         nimbie = self._make_nimbie_with_responses([[AT_NO_DISC]])
         result = NimbieDevice.lift_disc(nimbie)
         self.assertFalse(result)
+
+
+class TestRunCommandInterruptAtStart(unittest.TestCase):
+    """Ctrl-C while the on_load command is being started: the batch sees rc 130, never UnboundLocalError."""
+
+    def test_interrupt_during_popen_returns_130(self) -> None:
+        import contextlib, io
+        from unittest import mock
+
+        def interrupted(*_a: object, **_k: object) -> NoReturn:
+            raise KeyboardInterrupt
+
+        mod = sys.modules[__name__]
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(mod, "CMD_CHILD_PID_FILE", os.path.join(tmp, "child.pid")), \
+                 mock.patch.object(subprocess, "Popen", interrupted), \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc, _ = run_command("true", tmp, 1, tmp, os.path.join(tmp, "out"))
+        self.assertEqual(rc, 130)
 
 
 class TestStatusCrashedDiscInClosedDrive(unittest.TestCase):
