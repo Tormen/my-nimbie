@@ -186,7 +186,7 @@ def _venv_has_deps():
     return False
 
 
-def _bootstrap_venv():
+def _bootstrap_venv() -> None:
     """Create venv, install deps, and re-exec."""
     print(f"\n >>> Creating python virtualenv '{VENV_DIR}'...\n", file=sys.stderr)
 
@@ -240,12 +240,15 @@ import shutil
 import signal
 import threading
 import time
-from typing import Callable, NoReturn
+from array import array
+from collections.abc import Callable, Iterable, Iterator
+from types import FrameType
+from typing import Any, Literal, NoReturn, Protocol, TypedDict, cast, overload
 
 # ---------------------------------------------------------------------------
 # Zsh completions: install/update on every run (fast no-op if unchanged)
 # ---------------------------------------------------------------------------
-def _install_zsh_completions():
+def _install_zsh_completions() -> None:
     """Write zsh completion file and patch .zshrc fpath if needed."""
     completion_dir = os.path.expanduser("~/.zsh/completions")
     completion_file = os.path.join(completion_dir, "_my-nimbie")
@@ -636,7 +639,15 @@ _active_cmd_proc = None  # subprocess.Popen of the currently running on_load com
 # ---------------------------------------------------------------------------
 # Status JSON collector (always started by batch/next unless --dry-run)
 # ---------------------------------------------------------------------------
-def _start_status_json_collector(nimbie, status_json_path, interval=0.1):
+class _CollectorThread(threading.Thread):
+    """The status-JSON collector's daemon thread, with the Event that stops it."""
+
+    def __init__(self, target: Callable[[], None], stop_event: threading.Event) -> None:
+        super().__init__(target=target, name="status-json-collector", daemon=True)
+        self.stop_event = stop_event
+
+
+def _start_status_json_collector(nimbie: StateSource, status_json_path: str, interval: float=0.1) -> _CollectorThread:
     """Start a background thread that writes a live status JSON every `interval` seconds.
 
     Collects hardware state + batch progress and appends each snapshot as a JSON
@@ -654,10 +665,10 @@ def _start_status_json_collector(nimbie, status_json_path, interval=0.1):
 
     stop_event = threading.Event()
 
-    def _collect():
+    def _collect() -> None:
         while not stop_event.wait(interval):
             try:
-                snapshot = {}
+                snapshot: dict[str, object] = {}
                 snapshot["ts"] = _ts()
 
                 # Hardware state — MUST use fatal=False to avoid crashing the process.
@@ -703,14 +714,13 @@ def _start_status_json_collector(nimbie, status_json_path, interval=0.1):
                 except Exception:
                     pass
 
-    t = threading.Thread(target=_collect, name="status-json-collector", daemon=True)
-    t.stop_event = stop_event
+    t = _CollectorThread(_collect, stop_event)
     t.start()
     return t
 
 
 
-def signal_handler(_signum, _frame):
+def signal_handler(_signum: int, _frame: FrameType | None) -> None:
     global interrupted
     if interrupted:
         # Second signal — kill any active on_load child process, then abort
@@ -730,7 +740,7 @@ def signal_handler(_signum, _frame):
         sys.exit(130)
 
 
-def sigusr1_handler(_signum, _frame):
+def sigusr1_handler(_signum: int, _frame: FrameType | None) -> None:
     """Print batch status summary to stderr on SIGUSR1."""
     if batch_status:
         batch_status.print_summary()
@@ -739,10 +749,23 @@ def sigusr1_handler(_signum, _frame):
 # ---------------------------------------------------------------------------
 # Batch status tracking
 # ---------------------------------------------------------------------------
+class DiscResult(TypedDict):
+    """One disc's line in the result file and the summary."""
+    index: int
+    dir_name: str
+    size: int
+    elapsed: float
+    total_elapsed: float
+    rc: int
+    result: str
+    fail_reason: str
+    timestamp: str
+
+
 class BatchStatus:
     """Tracks batch progress, writes status file, handles SIGUSR1."""
 
-    def __init__(self, flavor, mount_point, target_dir, idx_offset=None, mode="next", result_file=None, dry_run=False):
+    def __init__(self, flavor: str, mount_point: str, target_dir: str, idx_offset: int | None=None, mode: str="next", result_file: str | None=None, dry_run: bool=False) -> None:
         self.flavor = flavor or "default"
         self.mount_point = mount_point
         self.target_dir = target_dir
@@ -759,11 +782,11 @@ class BatchStatus:
         self.current = "starting"
         self.started = datetime.datetime.now()
         self.last_update = self.started
-        self.disc_load_start = None  # when current disc loading began (for total time)
-        self.disc_results = []  # list of dicts: {index, dir_name, size, elapsed, total_elapsed, rc, result}
-        self.last_disc = None   # last completed disc result dict
+        self.disc_load_start: float | None = None  # when current disc loading began (for total time)
+        self.disc_results: list[DiscResult] = []  # list of dicts: {index, dir_name, size, elapsed, total_elapsed, rc, result}
+        self.last_disc: DiscResult | None = None   # last completed disc result dict
 
-    def update(self, current, disc_nr=None, command=None, disc_target_dir=None):
+    def update(self, current: str, disc_nr: int | None=None, command: str | None=None, disc_target_dir: str | None=None) -> None:
         """Update state and rewrite status file."""
         self.current = current
         if disc_nr is not None:
@@ -775,24 +798,24 @@ class BatchStatus:
         self.last_update = datetime.datetime.now()
         self._write_file()
 
-    def start_disc_timer(self):
+    def start_disc_timer(self) -> None:
         """Mark the start of disc processing (including load time)."""
         self.disc_load_start = time.time()
 
-    def get_disc_total_elapsed(self):
+    def get_disc_total_elapsed(self) -> float:
         """Get total elapsed time since disc loading started."""
         if self.disc_load_start is None:
             return 0.0
         return time.time() - self.disc_load_start
 
-    def record_disc(self, index, dir_name, source_size, elapsed, rc, result, total_elapsed=None, fail_reason=""):
+    def record_disc(self, index: int, dir_name: str, source_size: int, elapsed: float, rc: int, result: str, total_elapsed: float | None=None, fail_reason: str="") -> None:
         """Record a completed disc result.
 
         elapsed:       command runtime only (seconds)
         total_elapsed: total processing time including loading (seconds), defaults to elapsed
         fail_reason:   optional human-readable reason for failure (e.g. from _verify_disc_read)
         """
-        entry = {
+        entry: DiscResult = {
             "index": index,
             "dir_name": dir_name,
             "size": source_size,
@@ -808,25 +831,25 @@ class BatchStatus:
         self._append_result_file(entry)
         self._write_file()
 
-    def record_accept(self, index=None, dir_name=None, source_size=0, elapsed=0.0, total_elapsed=None):
+    def record_accept(self, index: int | None=None, dir_name: str="", source_size: int=0, elapsed: float=0.0, total_elapsed: float | None=None) -> None:
         self.accepted += 1
         if index is not None:
             self.record_disc(index, dir_name, source_size, elapsed, 0, "successful", total_elapsed=total_elapsed)
         self.update("accepted")
 
-    def record_reject(self, index=None, dir_name=None, source_size=0, elapsed=0.0, rc=1,
-                      total_elapsed=None, fail_reason="", result="FAILED"):
+    def record_reject(self, index: int | None=None, dir_name: str="", source_size: int=0, elapsed: float=0.0, rc: int=1,
+                      total_elapsed: float | None=None, fail_reason: str="", result: str="FAILED") -> None:
         self.rejected += 1
         if index is not None:
             self.record_disc(index, dir_name, source_size, elapsed, rc, result,
                              total_elapsed=total_elapsed, fail_reason=fail_reason)
         self.update("rejected")
 
-    def finish(self, final_state="finished"):
+    def finish(self, final_state: str="finished") -> None:
         self.update(final_state)
         self._write_summary()
 
-    def _format_elapsed(self, now=None):
+    def format_elapsed(self, now: datetime.datetime | None=None) -> str:
         if now is None:
             now = datetime.datetime.now()
         elapsed = now - self.started
@@ -837,11 +860,11 @@ class BatchStatus:
             return f"{hours}h {mins:02d}m {secs:02d}s"
         return f"{mins}m {secs:02d}s"
 
-    def _ts(self, dt):
+    def _ts(self, dt: datetime.datetime) -> str:
         return dt.strftime("%Y-%m-%d %H:%M:%S")
 
     @staticmethod
-    def _fmt_elapsed(secs):
+    def fmt_elapsed(secs: float) -> str:
         """Format seconds as human-readable elapsed time."""
         secs = int(secs)
         hours, remainder = divmod(secs, 3600)
@@ -850,7 +873,7 @@ class BatchStatus:
             return f"{hours}h {mins:02d}m {s:02d}s"
         return f"{mins}m {s:02d}s"
 
-    def write_result_header(self):
+    def write_result_header(self) -> None:
         """Write a run-start comment header to the result file (always appended, never rotated)."""
         if self.dry_run:
             return
@@ -862,7 +885,7 @@ class BatchStatus:
         except OSError as e:
             dbg(f"Failed to write result file header: {e}")
 
-    def write_result_trailer(self, state):
+    def write_result_trailer(self, state: str) -> None:
         """Write a run-end comment to the result file.
 
         state: e.g. 'FINISHED', 'ABORTED', 'INTERRUPTED'
@@ -877,14 +900,14 @@ class BatchStatus:
         except OSError as e:
             dbg(f"Failed to write result file trailer: {e}")
 
-    def _append_result_file(self, entry):
+    def _append_result_file(self, entry: DiscResult) -> None:
         """Append a disc result line to the result file. Skipped in dry-run mode."""
         if self.dry_run:
             return
         try:
             size_str = _format_size(entry["size"]) if entry["size"] else "n/a"
-            cmd_str = self._fmt_elapsed(entry["elapsed"])
-            total_str = self._fmt_elapsed(entry["total_elapsed"])
+            cmd_str = self.fmt_elapsed(entry["elapsed"])
+            total_str = self.fmt_elapsed(entry["total_elapsed"])
             fail_str = f"  [{entry['fail_reason']}]" if entry.get("fail_reason") else ""
             line = (f"{os.getpid()}  "
                     f"{entry['timestamp']}  "
@@ -901,12 +924,12 @@ class BatchStatus:
         except OSError as e:
             dbg(f"Failed to write result file: {e}")
 
-    def _write_summary(self):
+    def _write_summary(self) -> None:
         """Print detailed summary at end of batch/next."""
         total_elapsed = (datetime.datetime.now() - self.started).total_seconds()
         msg(f"\n{'=' * 64}")
         msg(f"  Summary: {self.flavor}")
-        msg(f"  Total time:  {self._fmt_elapsed(total_elapsed)}")
+        msg(f"  Total time:  {self.fmt_elapsed(total_elapsed)}")
         msg(f"  Accepted:    {self.accepted}")
         msg(f"  Rejected:    {self.rejected}")
         msg(f"  Total discs: {self.accepted + self.rejected}")
@@ -915,15 +938,15 @@ class BatchStatus:
             msg(f"  {'-' * 72}")
             for e in self.disc_results:
                 size_str = _format_size(e["size"]) if e["size"] else "?"
-                cmd_str = self._fmt_elapsed(e["elapsed"])
-                total_str = self._fmt_elapsed(e["total_elapsed"])
+                cmd_str = self.fmt_elapsed(e["elapsed"])
+                total_str = self.fmt_elapsed(e["total_elapsed"])
                 msg(f"  {e['index']:>3}  {e['result']:<8}  {e['rc']:>3}  "
                     f"{cmd_str:>10}  {total_str:>10}  {size_str:>8}  "
                     f"{os.path.basename(e['dir_name'])}")
         msg(f"{'=' * 64}")
         msg(f"  Results saved to: {self.result_file}")
 
-    def _write_file(self):
+    def _write_file(self) -> None:
         """Write machine-readable status file. Skipped in dry-run mode."""
         if self.dry_run:
             return
@@ -953,8 +976,8 @@ class BatchStatus:
             if self.last_disc:
                 d = self.last_disc
                 size_str = _format_size(d["size"]) if d["size"] else "?"
-                cmd_str = self._fmt_elapsed(d["elapsed"])
-                total_str = self._fmt_elapsed(d["total_elapsed"])
+                cmd_str = self.fmt_elapsed(d["elapsed"])
+                total_str = self.fmt_elapsed(d["total_elapsed"])
                 lines.append(f"last_disc=#{d['index']} {d['result']}, rc={d['rc']}, "
                              f"cmd={cmd_str}, total={total_str}, size={size_str}")
 
@@ -963,7 +986,7 @@ class BatchStatus:
         except OSError as e:
             dbg(f"Failed to write status file: {e}")
 
-    def print_summary(self):
+    def print_summary(self) -> None:
         """Print human-readable status to stderr (for SIGUSR1)."""
         now = datetime.datetime.now()
         lines = [
@@ -974,7 +997,7 @@ class BatchStatus:
             f"  Accepted:    {self.accepted}",
             f"  Rejected:    {self.rejected}",
             f"  Started:     {self._ts(self.started)}",
-            f"  Elapsed:     {self._format_elapsed(now)}",
+            f"  Elapsed:     {self.format_elapsed(now)}",
             f"  Last update: {self._ts(self.last_update)}",
             "---------------------------------",
             "",
@@ -982,7 +1005,7 @@ class BatchStatus:
         print("\n".join(lines), file=sys.stderr)
 
     @staticmethod
-    def remove_file():
+    def remove_file() -> None:
         """Remove status file."""
         try:
             os.unlink(STATUS_FILE)
@@ -992,34 +1015,32 @@ class BatchStatus:
             dbg(f"Failed to remove status file: {e}")
 
     @staticmethod
-    def read_file():
-        """Read and parse status file. Returns dict or None."""
+    def read_file() -> dict[str, str]:
+        """Read and parse the status file; empty when there is none."""
         try:
             with open(STATUS_FILE) as f:
-                data = {}
+                data: dict[str, str] = {}
                 for line in f:
                     line = line.strip()
                     if "=" in line:
                         key, _, value = line.partition("=")
                         data[key] = value
-                return data if data else None
-        except FileNotFoundError:
-            return None
+                return data
         except OSError:
-            return None
+            return {}
 
 
 # ---------------------------------------------------------------------------
 # Pause command helpers (for --pause-on-err)
 # ---------------------------------------------------------------------------
-def _send_pause_command(cmd):
+def _send_pause_command(cmd: str) -> None:
     """Write a command to COMMAND_FILE for a paused process to pick up."""
     with open(COMMAND_FILE, "w") as f:
         f.write(cmd + "\n")
     msg(f"  Sent '{cmd}' to paused process via {COMMAND_FILE}")
 
 
-def _wait_for_pause_command(status):
+def _wait_for_pause_command(status: BatchStatus) -> str:
     """Sleep-loop until a command appears in COMMAND_FILE. Returns the command string."""
     # Clear any stale command file
     try:
@@ -1043,7 +1064,7 @@ def _wait_for_pause_command(status):
             continue
 
 
-def _wait_if_paused(status):
+def _wait_if_paused(status: BatchStatus) -> None:
     """If PAUSE_FILE exists, block until it is removed (unpause/continue).
 
     Called at the start of each disc loop iteration in cmd_batch/cmd_next so
@@ -1062,7 +1083,7 @@ def _wait_if_paused(status):
         status.update("resuming")
 
 
-def cmd_pause(nimbie, config, args):
+def cmd_pause(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
     """Pause a running batch/next: suspend the active command and stop before next disc."""
     if os.path.exists(PAUSE_FILE):
         msg("  Already paused.")
@@ -1088,7 +1109,7 @@ def cmd_pause(nimbie, config, args):
     msg("  Use 'my-nimbie unpause' to resume.")
 
 
-def cmd_unpause(nimbie, config, args):
+def cmd_unpause(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
     """Resume a paused batch/next."""
     if not os.path.exists(PAUSE_FILE):
         msg("  Not currently paused.")
@@ -1114,10 +1135,10 @@ def cmd_unpause(nimbie, config, args):
 # ---------------------------------------------------------------------------
 # Logging helpers
 # ---------------------------------------------------------------------------
-def msg(text):
+def msg(text: str) -> None:
     print(text)
 
-def vrb(text):
+def vrb(text: str) -> None:
     if verbose:
         print(text)
 
@@ -1125,7 +1146,7 @@ def _ts():
     now = datetime.datetime.now()
     return now.strftime("%Y-%m-%d_%H%M.%S.") + f"{now.microsecond // 1000:03d}"
 
-def dbg(text):
+def dbg(text: str) -> None:
     if debug:
         if _debug_log_fh:
             _debug_log_fh.write(f"{_ts()}|  DBG: {text}\n")
@@ -1133,7 +1154,7 @@ def dbg(text):
         else:
             print(f"{_ts()}|  DBG: {text}", file=sys.stderr)
 
-def ddbg(text):
+def ddbg(text: str) -> None:
     if deepdebug:
         if _debug_log_fh:
             _debug_log_fh.write(f"{_ts()}| DDBG: {text}\n")
@@ -1141,10 +1162,10 @@ def ddbg(text):
         else:
             print(f"{_ts()}| DDBG: {text}", file=sys.stderr)
 
-def warn(text):
+def warn(text: str) -> None:
     print(f"  WARNING: {text}", file=sys.stderr)
 
-def _write_result_recovery_note(note):
+def _write_result_recovery_note(note: str) -> None:
     """Append a one-line recovery comment to the active result file (if any)."""
     global batch_status
     try:
@@ -1159,7 +1180,7 @@ def _write_result_recovery_note(note):
 # ---------------------------------------------------------------------------
 # Log tee: capture all stdout + stderr (including subprocesses) to a file
 # ---------------------------------------------------------------------------
-def _setup_log_tee(logpath):
+def _setup_log_tee(logpath: str) -> None:
     """Redirect stdout and stderr so all output is tee'd to logpath AND the terminal.
 
     Works at the OS file-descriptor level (not just Python's sys.stdout/sys.stderr),
@@ -1190,6 +1211,7 @@ def _setup_log_tee(logpath):
         # Point fd 1 and fd 2 of this process at tee's stdin pipe.
         # From now on every write to stdout or stderr (Python or subprocess)
         # flows through tee, which fans it out to the log file and terminal.
+        assert tee_proc.stdin is not None  # stdin=PIPE
         tee_in_fd = tee_proc.stdin.fileno()
         os.dup2(tee_in_fd, 1)
         os.dup2(tee_in_fd, 2)
@@ -1205,7 +1227,7 @@ def _setup_log_tee(logpath):
         sys.stdout.write(f"# {os.getpid()}  {now}  {cli}\n")
         sys.stdout.flush()
 
-        def _cleanup():
+        def _cleanup() -> None:
             try:
                 sys.stdout.flush()
                 sys.stderr.flush()
@@ -1240,7 +1262,7 @@ def find_config_file(explicit_path: str | None = None, site_conf: str = SITE_CON
     err("016", no_config_offer(site))
 
 
-def load_config(config_path):
+def load_config(config_path: str):
     """Load config from file, with built-in defaults for missing values."""
     config = configparser.ConfigParser(inline_comment_prefixes=("#",))
 
@@ -1251,7 +1273,6 @@ def load_config(config_path):
     config.read(config_path)
     vrb(f"Config loaded from: {config_path}")
 
-    config.config_path = config_path  # store for status display
     return config
 
 
@@ -1436,7 +1457,7 @@ def cmd_create_config(path: str | None) -> None:
 # ---------------------------------------------------------------------------
 # Media type detection and DVD title reading
 # ---------------------------------------------------------------------------
-def detect_media_type(mount_point):
+def detect_media_type(mount_point: str):
     """Detect whether the mounted disc is a DVD or CD.
     Returns "DVD" if VIDEO_TS or AUDIO_TS exists, otherwise "CD"."""
     for subdir in ("VIDEO_TS", "video_ts", "AUDIO_TS", "audio_ts"):
@@ -1445,7 +1466,7 @@ def detect_media_type(mount_point):
     return "CD"
 
 
-def read_dvd_title(mount_point):
+def read_dvd_title(mount_point: str):
     """Read the volume name of the mounted disc. Returns the volume label or ""."""
     # On macOS, the mount point basename IS the volume name
     if os.path.ismount(mount_point):
@@ -1472,12 +1493,12 @@ def read_dvd_title(mount_point):
 # ---------------------------------------------------------------------------
 # Directory naming
 # ---------------------------------------------------------------------------
-_dvd_title_cache = {}  # mount_point → title (lazy, read once per disc)
+_dvd_title_cache: dict[str, str] = {}  # mount_point → title (lazy, read once per disc)
 
 
-def expand_naming_vars(template, variables):
+def expand_naming_vars(template: str, variables: dict[str, str]) -> str:
     """Expand {VARIABLE} placeholders in a naming template. Case-insensitive."""
-    def replacer(m):
+    def replacer(m: re.Match[str]) -> str:
         key = m.group(1).upper()
         if key in variables:
             return variables[key]
@@ -1486,23 +1507,34 @@ def expand_naming_vars(template, variables):
     return re.sub(r"\{([^}]+)\}", replacer, template)
 
 
-def build_dir_name(config, disc_nr, mount_point, flavor, cli_naming):
+class CliNaming(TypedDict, total=False):
+    """The naming options given on the command line; None where the config decides."""
+    prefix: str | None
+    name: str | None
+    postfix: str | None
+    idx_padding: int | None
+    idx_offset: int | None
+
+
+def build_dir_name(config: configparser.ConfigParser, disc_nr: int, mount_point: str, flavor: str | None, cli_naming: CliNaming) -> str:
     """Build the per-disc subdirectory name from [naming] config + CLI overrides.
 
     cli_naming is a dict with optional keys: prefix, name, postfix, idx_offset, idx_padding.
     """
-    def _strip_quotes(s):
+    def _strip_quotes(s: str) -> str:
         """Strip surrounding quotes from config values (preserves inner whitespace)."""
         if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
             return s[1:-1]
         return s
 
     # Read naming settings: CLI overrides > config
-    name_prefix  = cli_naming.get("prefix")  if cli_naming.get("prefix")  is not None else _strip_quotes(config.get("naming", "name_prefix",  fallback="{INDEX}"))
-    name         = cli_naming.get("name")    if cli_naming.get("name")    is not None else _strip_quotes(config.get("naming", "name",         fallback=" - {MEDIA_TYPE}"))
-    name_postfix = cli_naming.get("postfix") if cli_naming.get("postfix") is not None else _strip_quotes(config.get("naming", "name_postfix", fallback=""))
-    idx_padding  = cli_naming.get("idx_padding") if cli_naming.get("idx_padding") is not None else config.getint("naming", "idx_padding", fallback=3)
-    idx_offset   = cli_naming.get("idx_offset")  if cli_naming.get("idx_offset")  is not None else config.getint("naming", "idx_offset",  fallback=0)
+    cli_prefix, cli_name, cli_postfix = cli_naming.get("prefix"), cli_naming.get("name"), cli_naming.get("postfix")
+    cli_padding, cli_offset = cli_naming.get("idx_padding"), cli_naming.get("idx_offset")
+    name_prefix  = cli_prefix  if cli_prefix  is not None else _strip_quotes(config.get("naming", "name_prefix",  fallback="{INDEX}"))
+    name         = cli_name    if cli_name    is not None else _strip_quotes(config.get("naming", "name",         fallback=" - {MEDIA_TYPE}"))
+    name_postfix = cli_postfix if cli_postfix is not None else _strip_quotes(config.get("naming", "name_postfix", fallback=""))
+    idx_padding  = cli_padding if cli_padding is not None else config.getint("naming", "idx_padding", fallback=3)
+    idx_offset   = cli_offset  if cli_offset  is not None else config.getint("naming", "idx_offset",  fallback=0)
 
     idx_padding = int(idx_padding)
     idx_offset = int(idx_offset)
@@ -1562,6 +1594,87 @@ def build_dir_name(config, disc_nr, mount_point, flavor, cli_naming):
 
 
 # ---------------------------------------------------------------------------
+# pyusb, typed: pyusb ships no annotations, so these Protocols state the part
+# of it my-nimbie uses, and the functions below are the only code that calls
+# pyusb's module functions. pyusb is imported in them, never at the top: help
+# and version run on a python3 without it.
+# ---------------------------------------------------------------------------
+class NimbieState(TypedDict):
+    """The device state get_state() reads: the raw bit string and the bits it names."""
+    raw: str
+    disc_available: bool
+    disc_in_tray: bool
+    disc_lifted: bool
+    tray_out: bool
+
+
+class StateSource(Protocol):
+    """What the status collector needs of a device: its state, None while it cannot answer."""
+    def get_state(self, fatal: bool) -> NimbieState | None: ...
+
+
+class UsbEndpoint(Protocol):
+    bEndpointAddress: int
+    bmAttributes: int
+    wMaxPacketSize: int
+
+
+class UsbInterface(Protocol):
+    bInterfaceNumber: int
+    bInterfaceClass: int
+
+    def __iter__(self) -> Iterator[UsbEndpoint]: ...
+
+
+class UsbConfiguration(Protocol):
+    def __iter__(self) -> Iterator[UsbInterface]: ...
+
+
+class UsbDevice(Protocol):
+    manufacturer: str | None
+    product: str | None
+    bDeviceClass: int
+    bNumConfigurations: int
+
+    def get_active_configuration(self) -> UsbConfiguration: ...
+    def is_kernel_driver_active(self, interface: int) -> bool: ...
+    def detach_kernel_driver(self, interface: int) -> None: ...
+    def attach_kernel_driver(self, interface: int) -> None: ...
+    def set_configuration(self) -> None: ...
+    def reset(self) -> None: ...
+    def read(self, endpoint: int, size: int, timeout: int | None = None) -> array[int]: ...
+    def write(self, endpoint: int, data: bytes | bytearray, timeout: int | None = None) -> int: ...
+
+
+def usb_error() -> type[OSError]:
+    """pyusb's USBError (an OSError), for `except usb_error() as e:`."""
+    import usb.core  # pyright: ignore[reportMissingTypeStubs] -- typed by the Protocols above
+    return usb.core.USBError
+
+
+def usb_find(vid: int, pid: int) -> UsbDevice | None:
+    """The USB device with this vendor and product id, None when none is attached.
+    Raises ImportError when pyusb is missing."""
+    import usb.core  # pyright: ignore[reportMissingTypeStubs] -- typed by the Protocols above
+    return cast("UsbDevice | None", usb.core.find(idVendor=vid, idProduct=pid))  # pyright: ignore[reportUnknownMemberType] -- pyusb is unannotated; the Protocols above state its types
+
+
+def usb_claim(dev: UsbDevice, interface: int) -> None:
+    import usb.util  # pyright: ignore[reportMissingTypeStubs] -- typed by the Protocols above
+    usb.util.claim_interface(dev, interface)  # pyright: ignore[reportUnknownMemberType] -- pyusb is unannotated; the Protocols above state its types
+
+
+def usb_release(dev: UsbDevice, interface: int) -> None:
+    import usb.util  # pyright: ignore[reportMissingTypeStubs] -- typed by the Protocols above
+    usb.util.release_interface(dev, interface)  # pyright: ignore[reportUnknownMemberType] -- pyusb is unannotated; the Protocols above state its types
+
+
+def usb_endpoint_type(attributes: int) -> int:
+    import usb.util  # pyright: ignore[reportMissingTypeStubs] -- typed by the Protocols above
+    return usb.util.endpoint_type(attributes)  # pyright: ignore[reportUnknownMemberType] -- pyusb is unannotated; the Protocols above state its types
+
+
+# ---------------------------------------------------------------------------
 # USB HID communication
 # ---------------------------------------------------------------------------
 class NimbieDevice:
@@ -1575,42 +1688,39 @@ class NimbieDevice:
     Responses: null-terminated ASCII strings ("OK", "{state}", "AT+code").
     """
 
-    def __init__(self, vid=NIMBIE_VID, pid=NIMBIE_PID):
+    def __init__(self, vid: int = NIMBIE_VID, pid: int = NIMBIE_PID) -> None:
         self.vid = vid
         self.pid = pid
-        self.dev = None
+        self.dev: UsbDevice | None = None
         self._kernel_detached = False
-        self._drutil_drive_nr = None  # cached drutil drive number
+        self._drutil_drive_nr: str | None = None  # cached drutil drive number
         # Mutex to prevent concurrent USB send+read from the status-JSON collector
         # background thread and the main thread from interleaving their responses.
         self._usb_lock = threading.Lock()
 
-    def connect(self):
+    def connect(self) -> None:
         """Find and claim the Nimbie USB device."""
         try:
-            import usb.core
-            import usb.util
+            self.dev = usb_find(self.vid, self.pid)
         except ImportError:
             err("020", "pyusb not installed. Install with: pip3 install pyusb\n"
                 "  Also ensure libusb is available: brew install libusb")
-
-        self.dev = usb.core.find(idVendor=self.vid, idProduct=self.pid)
         if self.dev is not None:
             ddbg(f"USB device found: {self.dev}")
             try:
                 ddbg(f"  manufacturer={self.dev.manufacturer}, product={self.dev.product}")
-            except (ValueError, usb.core.USBError) as e:
+            except (ValueError, usb_error()) as e:
                 ddbg(f"  (cannot read device strings: {e})")
             ddbg(f"  bDeviceClass={self.dev.bDeviceClass}, bNumConfigurations={self.dev.bNumConfigurations}")
             try:
                 cfg = self.dev.get_active_configuration()
-            except usb.core.USBError:
+            except usb_error():
                 cfg = None
             if cfg:
                 for intf in cfg:
                     ddbg(f"  Interface {intf.bInterfaceNumber}: class={intf.bInterfaceClass}")
                     for ep in intf:
-                        ddbg(f"    EP {ep.bEndpointAddress:#04x}: type={usb.util.endpoint_type(ep.bmAttributes)}"
+                        ddbg(f"    EP {ep.bEndpointAddress:#04x}: type={usb_endpoint_type(ep.bmAttributes)}"
                              f" maxPacket={ep.wMaxPacketSize}")
         if self.dev is None:
             err("021", f"Nimbie device not found (VID={self.vid:#06x}, PID={self.pid:#06x}).\n\n"
@@ -1632,7 +1742,7 @@ class NimbieDevice:
         try:
             self.dev.set_configuration()
             dbg("set_configuration OK")
-        except usb.core.USBError as e:
+        except usb_error() as e:
             dbg(f"set_configuration: {e} — may already be configured")
 
         # Retry claiming interface for up to 5s (monitor releases briefly every 0.1s)
@@ -1640,11 +1750,11 @@ class NimbieDevice:
         claimed = False
         for _attempt in range(50):
             try:
-                usb.util.claim_interface(self.dev, 0)
+                usb_claim(self.dev, 0)
                 dbg("claim_interface OK")
                 claimed = True
                 break
-            except usb.core.USBError:
+            except usb_error():
                 if _attempt == 0:
                     dbg("claim_interface busy, retrying...")
                 _time_usb.sleep(0.1)
@@ -1673,20 +1783,19 @@ class NimbieDevice:
 
         vrb(f"Nimbie connected (VID={self.vid:#06x}, PID={self.pid:#06x})")
 
-    def disconnect(self):
+    def disconnect(self) -> None:
         """Release the USB device."""
         if self.dev is None:
             return
         try:
-            import usb.util
-            usb.util.release_interface(self.dev, 0)
+            usb_release(self.dev, 0)
             if self._kernel_detached:
                 self.dev.attach_kernel_driver(0)
         except Exception as e:
             dbg(f"disconnect: {e}")
         self.dev = None
 
-    def reset_usb(self):
+    def reset_usb(self) -> None:
         """Send a USB bus reset to the device — recovers from I/O errors
         without requiring a physical cable unplug/replug.
 
@@ -1694,8 +1803,6 @@ class NimbieDevice:
         wait, then re-find and re-claim it.
         Raises on failure (caller must handle).
         """
-        import usb.core
-        import usb.util
 
         if self.dev is None:
             dbg("reset_usb: no device — attempting fresh connect")
@@ -1706,14 +1813,14 @@ class NimbieDevice:
         try:
             # Release interface first
             try:
-                usb.util.release_interface(self.dev, 0)
+                usb_release(self.dev, 0)
             except Exception:
                 pass
 
             # Send USB reset — this re-enumerates the device on the bus
             self.dev.reset()
             dbg("reset_usb: USB reset sent OK")
-        except usb.core.USBError as e:
+        except usb_error() as e:
             dbg(f"reset_usb: reset failed: {e}")
         except Exception as e:
             dbg(f"reset_usb: unexpected error: {e}")
@@ -1728,7 +1835,7 @@ class NimbieDevice:
         # Reconnect — this calls err() on failure which raises SystemExit
         self.connect()
 
-    def reconnect(self):
+    def reconnect(self) -> None:
         """Disconnect and reconnect to the Nimbie device.
 
         Tries a clean disconnect first, then USB reset if needed.
@@ -1745,7 +1852,7 @@ class NimbieDevice:
 
     # -- Low-level USB I/O --
 
-    def _send_command(self, cmd_tuple, description=""):
+    def _send_command(self, cmd_tuple: tuple[int, ...], description: str="") -> None:
         """Send a command via interrupt OUT endpoint.
 
         cmd_tuple: tuple of command bytes, placed at byte[2] onward in an 8-byte packet.
@@ -1783,7 +1890,7 @@ class NimbieDevice:
                 f"      System Settings → Privacy & Security → USB\n"
                 f"    - Try: unplug device, wait 5s, reconnect")
 
-    def _read_responses(self, timeout=3000, max_reads=20, wait_for_at=False):
+    def _read_responses(self, timeout: int=3000, max_reads: int=20, wait_for_at: bool=False) -> list[str]:
         """Read all pending responses from interrupt IN endpoint.
 
         Returns a list of ASCII strings. Reads until timeout or all-zero idle packet.
@@ -1791,11 +1898,14 @@ class NimbieDevice:
         status response arrives or max_reads is exhausted — used for mechanical
         operations where AT+O (accepted) comes first, then AT+Sxx (result) later.
         """
-        responses = []
+        responses: list[str] = []
         empty_count = 0
         got_status = False  # True when AT+S* or AT+E* received
         for _ in range(max_reads):
             try:
+                if self.dev is None:
+                    dbg("  Read ended: not connected")
+                    break
                 data = self.dev.read(EP_IN, 64, timeout=timeout)
                 raw = bytes(data)
                 ddbg(f"  Raw read ({len(raw)} bytes): {raw.hex()}")
@@ -1823,15 +1933,15 @@ class NimbieDevice:
                 f"(got: {responses})")
         return responses
 
-    def _send_and_read(self, cmd_tuple, description="", timeout=3000,
-                       max_reads=20, wait_for_at=False):
+    def send_and_read(self, cmd_tuple: tuple[int, ...], description: str="", timeout: int=3000,
+                       max_reads: int=20, wait_for_at: bool=False) -> list[str]:
         """Send command and collect all responses."""
         self._send_command(cmd_tuple, description)
         time.sleep(0.3)
         return self._read_responses(timeout=timeout, max_reads=max_reads,
                                     wait_for_at=wait_for_at)
 
-    def _find_at_response(self, responses):
+    def find_at_response(self, responses: list[str]) -> str | None:
         """Find the most relevant AT+ response in a list of responses.
 
         Prefers AT+S/AT+E status codes over AT+O (generic OK).
@@ -1847,7 +1957,7 @@ class NimbieDevice:
                 return r
         return None
 
-    def _find_state_string(self, responses):
+    def _find_state_string(self, responses: list[str]) -> str | None:
         """Find the {xxxxxxxxx} state string in responses."""
         for r in responses:
             if r.startswith("{") and r.endswith("}"):
@@ -1856,7 +1966,11 @@ class NimbieDevice:
 
     # -- State query --
 
-    def get_state(self, fatal=True):
+    @overload
+    def get_state(self, fatal: Literal[True]=True) -> NimbieState: ...
+    @overload
+    def get_state(self, fatal: bool) -> NimbieState | None: ...
+    def get_state(self, fatal: bool=True) -> NimbieState | None:
         """Query and return device state as a dict.
 
         If fatal=True (default), attempts USB recovery then calls err() on failure.
@@ -1874,7 +1988,7 @@ class NimbieDevice:
                 return None
             err("025", "Not connected to Nimbie device")
         with self._usb_lock:
-            responses = self._send_and_read(CMD_GET_STATE, "GET_STATE", timeout=20000)
+            responses = self.send_and_read(CMD_GET_STATE, "GET_STATE", timeout=20000)
             bits = self._find_state_string(responses)
 
             if bits is None and fatal:
@@ -1882,7 +1996,7 @@ class NimbieDevice:
                 warn(f"No state response — attempting USB recovery...")
                 try:
                     self.reconnect()
-                    responses = self._send_and_read(CMD_GET_STATE, "GET_STATE", timeout=20000)
+                    responses = self.send_and_read(CMD_GET_STATE, "GET_STATE", timeout=20000)
                     bits = self._find_state_string(responses)
                 except (Exception, SystemExit):
                     pass
@@ -1901,7 +2015,7 @@ class NimbieDevice:
 
         dbg(f"State bits: {bits}")
 
-        def bit(pos):
+        def bit(pos: int) -> bool:
             return pos < len(bits) and bits[pos] == "1"
 
         # AT+S07 ("disc placed on tray") can arrive as an unsolicited status mixed in
@@ -1918,7 +2032,8 @@ class NimbieDevice:
             "tray_out":        bit(STATE_BIT_TRAY_OUT),
         }
 
-    def _poll_state(self, condition_fn, description, timeout=30, interval=0.5):
+    def poll_state(self, condition_fn: Callable[[NimbieState], bool], description: str, timeout: float=30,
+                    interval: float=0.5) -> NimbieState:
         """Poll get_state() until condition_fn(state) returns True.
 
         Tolerates transient USB failures during polling — only errors out
@@ -1933,15 +2048,15 @@ class NimbieDevice:
             state = self.get_state(fatal=False)
             if state is None:
                 transient_fails += 1
-                dbg(f"_poll_state: transient failure #{transient_fails}, retrying...")
+                dbg(f"poll_state: transient failure #{transient_fails}, retrying...")
                 # After 3 consecutive failures, attempt USB recovery
                 if transient_fails >= 3 and not usb_reset_attempted:
                     usb_reset_attempted = True
-                    warn(f"_poll_state: {transient_fails} consecutive USB failures — attempting USB recovery...")
+                    warn(f"poll_state: {transient_fails} consecutive USB failures — attempting USB recovery...")
                     try:
                         self.reconnect()
                     except (Exception, SystemExit):
-                        dbg("_poll_state: USB recovery failed, continuing to poll...")
+                        dbg("poll_state: USB recovery failed, continuing to poll...")
                 time.sleep(interval)
                 continue
             transient_fails = 0  # reset counter on success
@@ -1973,7 +2088,7 @@ class NimbieDevice:
         self._drutil_drive_nr = "1"
         return self._drutil_drive_nr
 
-    def open_tray(self):
+    def open_tray(self) -> None:
         """Open the optical drive tray via drutil."""
         drive = self._find_drutil_drive()
         vrb(f"  Opening tray (drutil drive {drive})...")
@@ -1984,9 +2099,9 @@ class NimbieDevice:
             warn(f"drutil tray eject failed: {e}")
 
         # Poll until tray is actually out
-        self._poll_state(lambda s: s["tray_out"], "tray to open", timeout=15)
+        self.poll_state(lambda s: s["tray_out"], "tray to open", timeout=15)
 
-    def close_tray(self):
+    def close_tray(self) -> None:
         """Close the optical drive tray via drutil."""
         drive = self._find_drutil_drive()
         vrb(f"  Closing tray (drutil drive {drive})...")
@@ -2004,7 +2119,7 @@ class NimbieDevice:
         # If tray_out ever goes True again (unexpected reopen), reset and re-wait.
         # Confirmed needed: 2026-03-30 double-load caused by PLACE_DISC into still-closing tray.
         _TRAY_SETTLE_S = 4.0
-        self._poll_state(lambda s: not s["tray_out"], "tray to close", timeout=15)
+        self.poll_state(lambda s: not s["tray_out"], "tray to close", timeout=15)
         dbg(f"close_tray: sensor closed — waiting {_TRAY_SETTLE_S:.0f}s for physical seat...")
         settled_since = time.time()
         settle_deadline = time.time() + 10
@@ -2015,7 +2130,7 @@ class NimbieDevice:
                 continue
             if state["tray_out"]:
                 warn("close_tray: tray_out went True during settle — tray may have been interrupted; re-waiting...")
-                self._poll_state(lambda s: not s["tray_out"], "tray to re-close", timeout=15)
+                self.poll_state(lambda s: not s["tray_out"], "tray to re-close", timeout=15)
                 settled_since = time.time()
             elif time.time() - settled_since >= _TRAY_SETTLE_S:
                 dbg("close_tray: tray physically seated (confirmed stable closed)")
@@ -2150,10 +2265,10 @@ class NimbieDevice:
                 # it to clear the mechanism automatically before stopping.
                 warn("place_disc: disc passed hopper sensor but did not land on tray — "
                      "probing with LIFT_DISC to detect sensor lie...")
-                probe_resps = self._send_and_read(
+                probe_resps = self.send_and_read(
                     CMD_LIFT_DISC, "LIFT_DISC probe (hopper-empty, no disc on tray)",
                     timeout=10000, max_reads=5, wait_for_at=False)
-                probe_at = self._find_at_response(probe_resps)
+                probe_at = self.find_at_response(probe_resps)
                 dbg(f"place_disc: LIFT_DISC probe (hopper-empty) response: {probe_at}")
                 if probe_at in (AT_OK, AT_DROPPER_ERR):
                     # Disc found — sensor was lying. Close tray + REJECT to clear it.
@@ -2212,10 +2327,10 @@ class NimbieDevice:
             # wheel mechanism — the same probe already used in load_disc() pre-check.
             warn(f"place_disc: disc_lifted=False, disc_in_tray=False after 120s "
                  f"(attempt {attempt + 1}/3) — probing with LIFT_DISC to detect sensor lie...")
-            probe_resps = self._send_and_read(
+            probe_resps = self.send_and_read(
                 CMD_LIFT_DISC, "LIFT_DISC probe (timeout recovery)",
                 timeout=10000, max_reads=5, wait_for_at=False)
-            probe_at = self._find_at_response(probe_resps)
+            probe_at = self.find_at_response(probe_resps)
             dbg(f"place_disc: LIFT_DISC probe response: {probe_at}")
             if probe_at in (AT_OK, AT_DROPPER_ERR):
                 # AT+O  = disc was on tray (disc_in_tray sensor lied) → now lifted.
@@ -2319,20 +2434,21 @@ class NimbieDevice:
             "cam pivot. Acronova recommends cleaning the wheel cams every 500 discs."
         )
 
-    def lift_disc(self):
+    def lift_disc(self) -> bool:
         """Lift disc from open tray with the gripper mechanism. Returns True on success."""
         # Retry loop — E09 errors are often transient and resolve with a short delay.
+        at: str | None = None
         for attempt in range(3):
-            responses = self._send_and_read(CMD_LIFT_DISC, "LIFT_DISC",
+            responses = self.send_and_read(CMD_LIFT_DISC, "LIFT_DISC",
                                             timeout=20000, max_reads=5,
                                             wait_for_at=False)
-            at = self._find_at_response(responses)
+            at = self.find_at_response(responses)
 
             if at in (AT_OK, None):
                 # Poll until disc is lifted
                 time.sleep(1)
                 try:
-                    self._poll_state(lambda s: s["disc_lifted"], "disc to be lifted", timeout=15)
+                    self.poll_state(lambda s: s["disc_lifted"], "disc to be lifted", timeout=15)
                 except SystemExit:
                     # Timeout — check if disc_in_tray cleared (disc was picked up but
                     # disc_lifted sensor didn't fire — sensor lie observed 2026-03-30).
@@ -2387,33 +2503,33 @@ class NimbieDevice:
         warn(f"LIFT_DISC failed after 3 attempts (last response: {at}) — disc may have already been ejected")
         return False
 
-    def accept_disc(self):
+    def accept_disc(self) -> None:
         """Drop a lifted disc into the accept (done) pile."""
-        responses = self._send_and_read(CMD_ACCEPT, "ACCEPT_DISC",
+        responses = self.send_and_read(CMD_ACCEPT, "ACCEPT_DISC",
                                         timeout=20000, max_reads=5,
                                         wait_for_at=False)
-        at = self._find_at_response(responses)
+        at = self.find_at_response(responses)
 
         if at in (AT_OK, None):
             # Poll until disc is no longer lifted
             time.sleep(1)
-            self._poll_state(lambda s: not s["disc_lifted"], "disc to drop to accept", timeout=10)
+            self.poll_state(lambda s: not s["disc_lifted"], "disc to drop to accept", timeout=10)
         elif at == AT_DROPPER_ERR:
             warn("No disc lifted to accept (nothing to do)")
         else:
             err("031", f"Unexpected response from ACCEPT_DISC: {at}\n"
                 f"  All responses: {responses}")
 
-    def reject_disc(self):
+    def reject_disc(self) -> None:
         """Drop a lifted disc into the reject pile."""
-        responses = self._send_and_read(CMD_REJECT, "REJECT_DISC",
+        responses = self.send_and_read(CMD_REJECT, "REJECT_DISC",
                                         timeout=20000, max_reads=5,
                                         wait_for_at=False)
-        at = self._find_at_response(responses)
+        at = self.find_at_response(responses)
 
         if at in (AT_OK, None):
             time.sleep(1)
-            self._poll_state(lambda s: not s["disc_lifted"], "disc to drop to reject", timeout=10)
+            self.poll_state(lambda s: not s["disc_lifted"], "disc to drop to reject", timeout=10)
         elif at == AT_DROPPER_ERR:
             warn("No disc lifted to reject (nothing to do)")
         else:
@@ -2434,9 +2550,9 @@ class NimbieDevice:
                 and not pre_state.get("disc_in_tray")
                 and not pre_state.get("tray_out")):
             try:
-                probe_resps = self._send_and_read(CMD_LIFT_DISC, "LIFT_DISC probe (pre-load)",
+                probe_resps = self.send_and_read(CMD_LIFT_DISC, "LIFT_DISC probe (pre-load)",
                                                   timeout=5000, max_reads=5, wait_for_at=False)
-                probe_at = self._find_at_response(probe_resps)
+                probe_at = self.find_at_response(probe_resps)
                 if probe_at == AT_DROPPER_ERR:
                     warn("load_disc: disc detected in cam wheel clamps before loading "
                          "(disc_lifted sensor=False, AT+S03 = sensor lie).")
@@ -2462,7 +2578,7 @@ class NimbieDevice:
             warn("Hopper is empty — this was the last disc")
         return has_more
 
-    def _eject_common(self, accept):
+    def _eject_common(self, accept: bool) -> None:
         """Shared eject logic for accept and reject.
 
         Detects whether the disc is already held by the gripper (Stage 5:
@@ -2495,11 +2611,11 @@ class NimbieDevice:
             vrb("  Dropping to reject bin...")
             self.reject_disc()
 
-    def eject_accept(self):
+    def eject_accept(self) -> None:
         """Eject current disc to the accept (done) bin."""
         self._eject_common(accept=True)
 
-    def eject_reject(self):
+    def eject_reject(self) -> None:
         """Eject current disc to the reject bin."""
         self._eject_common(accept=False)
 
@@ -2510,14 +2626,14 @@ class NimbieDevice:
 class NimbieDeviceDryRun:
     """Stub that prints operations instead of executing them."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._load_count = 0
         self._max_demo_discs = 3
 
-    def connect(self):
+    def connect(self) -> None:
         msg("  [DRY-RUN] Would connect to Nimbie device")
 
-    def disconnect(self):
+    def disconnect(self) -> None:
         msg("  [DRY-RUN] Would disconnect from Nimbie device")
 
     def get_state(self):
@@ -2536,10 +2652,10 @@ class NimbieDeviceDryRun:
         msg(f"  [DRY-RUN] Would load next disc from hopper (demo disc {self._load_count}/{self._max_demo_discs})")
         return has_more
 
-    def eject_accept(self):
+    def eject_accept(self) -> None:
         msg("  [DRY-RUN] Would eject disc to accept (done) bin")
 
-    def eject_reject(self):
+    def eject_reject(self) -> None:
         msg("  [DRY-RUN] Would eject disc to reject bin")
 
 
@@ -2592,7 +2708,7 @@ def _force_mount_optical():
         return False
 
 
-def wait_for_mount(mount_point, timeout, poll_interval):
+def wait_for_mount(mount_point: str, timeout: float, poll_interval: float) -> bool:
     """Wait for a disc to appear at mount_point. Returns True if mounted.
 
     If the disc hasn't mounted halfway through the timeout, attempts a manual
@@ -2626,7 +2742,7 @@ def wait_for_mount(mount_point, timeout, poll_interval):
     return False
 
 
-def _rotate_file(path):
+def _rotate_file(path: str) -> None:
     """If path exists, rename it to path.OLD. Silently ignored if it fails."""
     if os.path.exists(path):
         try:
@@ -2636,7 +2752,7 @@ def _rotate_file(path):
             dbg(f"Failed to rotate {path}: {e}")
 
 
-def _rotate_run_files(status_json=None):
+def _rotate_run_files(status_json: str | None=None) -> None:
     """Rotate run files (.status, .progress, .status-log.json) to .OLD before a new run.
 
     NOTE: result file is intentionally NOT rotated — it is always appended to so that
@@ -2649,7 +2765,7 @@ def _rotate_run_files(status_json=None):
         _rotate_file(status_json)
 
 
-def unmount_disc(mount_point):
+def unmount_disc(mount_point: str):
     """Unmount the disc before mechanical eject.
 
     Tries a normal unmount first.  If macOS loginwindow (or Finder) dissents
@@ -2691,7 +2807,7 @@ def unmount_disc(mount_point):
 # ---------------------------------------------------------------------------
 # Command execution
 # ---------------------------------------------------------------------------
-def _mount_to_device(mount_point):
+def _mount_to_device(mount_point: str):
     """Resolve a mount point to its raw device path (e.g. /dev/disk4).
 
     Used by dvdbackup which needs the raw device, not the mount point.
@@ -2715,7 +2831,7 @@ def _mount_to_device(mount_point):
     return mount_point
 
 
-def expand_command(cmd_template, mount_point, disc_nr, target_dir, dir_name):
+def expand_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: str, dir_name: str):
     """Expand $VAR and ${VAR} variables in command template."""
     # Lazily resolve $DEVICE only if referenced
     device = None
@@ -2737,13 +2853,13 @@ def expand_command(cmd_template, mount_point, disc_nr, target_dir, dir_name):
     return cmd
 
 
-def _ensure_dvdbackup_flags(cmd, mount_point):
+def _ensure_dvdbackup_flags(cmd: str, mount_point: str) -> str:
     """Transparently fix dvdbackup command for reliable operation.
 
     Adds -n <volume_name> if not present (required when DVD title is empty).
     """
     parts = cmd.split("&&")
-    modified = []
+    modified: list[str] = []
     for part in parts:
         stripped = part.strip()
         if stripped.startswith("dvdbackup ") or stripped.startswith("dvdbackup\t"):
@@ -2757,7 +2873,7 @@ def _ensure_dvdbackup_flags(cmd, mount_point):
     return " && ".join(modified)
 
 
-def _dir_size_str(path):
+def _dir_size_str(path: str):
     """Return human-readable size of a directory (e.g. '42G'), or '' on error."""
     if not path or not os.path.isdir(path):
         return ""
@@ -2778,7 +2894,7 @@ def _dir_size_str(path):
     return f"{total:.1f}P"
 
 
-def _get_dir_size(path):
+def _get_dir_size(path: str):
     """Get total size of a directory tree in bytes."""
     total = 0
     try:
@@ -2794,7 +2910,7 @@ def _get_dir_size(path):
     return total
 
 
-def _verify_disc_read(mount_point, dir_name, source_size, strict=False):
+def _verify_disc_read(mount_point: str | None, dir_name: str, source_size: int, strict: bool=False):
     """Verify that the on_load command wrote all expected bytes to dir_name.
 
     Called after run_command returns rc=0, while the disc is still mounted,
@@ -2855,7 +2971,7 @@ def _verify_disc_read(mount_point, dir_name, source_size, strict=False):
     return True, ""   # disc size unknown — cannot verify, pass
 
 
-def _check_existing_dir(dir_name, source_size, force=False, mount_point=None):
+def _check_existing_dir(dir_name: str, source_size: int, force: bool=False, mount_point: str | None=None):
     """Check whether the target directory for a disc already exists and decide what to do.
 
     Called before running the on_load command so we can skip or overwrite a disc
@@ -2921,7 +3037,7 @@ def _check_existing_dir(dir_name, source_size, force=False, mount_point=None):
             f"Deleting and re-reading.")
 
 
-def _get_mount_size(mount_point):
+def _get_mount_size(mount_point: str):
     """Get total used size of a mounted disc in bytes.
 
     Works for DVDs (mounted filesystem) and audio CDs (via diskutil).
@@ -2953,7 +3069,7 @@ def _get_mount_size(mount_point):
     return 0
 
 
-def _format_size(size_bytes):
+def _format_size(size_bytes: int):
     """Format bytes as human-readable string."""
     if size_bytes >= 1073741824:
         return f"{size_bytes / 1073741824:.1f} GB"
@@ -2967,7 +3083,7 @@ def _format_size(size_bytes):
 class _ProgressMonitor:
     """Background thread that monitors copy progress by comparing dir sizes."""
 
-    def __init__(self, source_size, target_dir, interval=0.5):
+    def __init__(self, source_size: int, target_dir: str, interval: float=0.5) -> None:
         self.source_size = source_size
         self.target_dir = target_dir
         self.interval = interval
@@ -2976,7 +3092,7 @@ class _ProgressMonitor:
         self._last_progress = ""
         self._start_time = time.time()
 
-    def start(self):
+    def start(self) -> None:
         if self.source_size <= 0:
             return
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -2984,7 +3100,7 @@ class _ProgressMonitor:
         dbg(f"_ProgressMonitor: started (source={_format_size(self.source_size)}, "
             f"target={self.target_dir}, interval={self.interval}s)")
 
-    def stop(self, success=False):
+    def stop(self, success: bool=False) -> None:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=2)
@@ -3008,7 +3124,7 @@ class _ProgressMonitor:
             except OSError:
                 pass
 
-    def _run(self):
+    def _run(self) -> None:
         while not self._stop.is_set():
             self._stop.wait(self.interval)
             if self._stop.is_set():
@@ -3034,7 +3150,8 @@ class _ProgressMonitor:
         return self._last_progress
 
 
-def run_command(cmd_template, mount_point, disc_nr, target_dir, dir_name, status=None):
+def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: str, dir_name: str,
+                status: BatchStatus | None=None) -> tuple[int, float]:
     """Run a shell command with variable expansion. Returns (exit_code, elapsed_secs).
 
     Streams output to the user in real time. For dvdbackup, transparently
@@ -3071,6 +3188,7 @@ def run_command(cmd_template, mount_point, disc_nr, target_dir, dir_name, status
         proc = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True,
                                 bufsize=1)
+        assert proc.stdout is not None  # stdout=PIPE
         # Track subprocess globally so signal_handler and cancel can kill it
         global _active_cmd_proc
         _active_cmd_proc = proc
@@ -3108,9 +3226,9 @@ def run_command(cmd_template, mount_point, disc_nr, target_dir, dir_name, status
 # ---------------------------------------------------------------------------
 # Resolve batch flavor → on_load key + target_dir
 # ---------------------------------------------------------------------------
-def _format_flavor_list(config):
+def _format_flavor_list(config: configparser.ConfigParser) -> str:
     """Build a formatted list of available flavors and their commands."""
-    lines = []
+    lines: list[str] = []
     # Check DEFAULT
     default_val = config.get("commands", "on_load_default", fallback="")
     if default_val:
@@ -3128,7 +3246,8 @@ def _format_flavor_list(config):
     return "\n".join(lines)
 
 
-def resolve_batch_flavor(config, flavor, cli_target_dir):
+def resolve_batch_flavor(config: configparser.ConfigParser, flavor: str | None,
+                         cli_target_dir: str | None) -> tuple[str, str]:
     """Resolve flavor to (on_load_command, target_dir). Exits on error."""
     dbg(f"resolve_batch_flavor: flavor={flavor}, cli_target_dir={cli_target_dir}")
     if flavor is None:
@@ -3195,7 +3314,7 @@ def resolve_batch_flavor(config, flavor, cli_target_dir):
 # ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
-def cmd_load(nimbie, config, _args):
+def cmd_load(nimbie: NimbieDevice, config: configparser.ConfigParser, _args: argparse.Namespace):
     mount_point = config.get("nimbie", "mount_point")
     mount_timeout = config.getfloat("batch", "mount_timeout")
     poll_interval = config.getfloat("batch", "poll_interval")
@@ -3216,7 +3335,7 @@ def cmd_load(nimbie, config, _args):
     return has_more
 
 
-def _detect_disc_in_drive(nimbie):
+def _detect_disc_in_drive(nimbie: NimbieDevice):
     """Check if a disc is currently in the drive.
 
     Uses both Nimbie state bits AND drutil to reliably detect disc presence.
@@ -3253,75 +3372,7 @@ def _detect_disc_in_drive(nimbie):
     return None
 
 
-def _recover_drive_state(nimbie, mount_point):
-    """Ensure drive is in clean idle state before starting an operation.
-
-    Handles all stuck states:
-    - Disc lifted (gripper OR dropper): close tray, then ACCEPT to eject to accept bin
-    - Tray out (disc on open tray, no disc lifted): close tray, eject disc to reject bin
-    - Disc in tray (closed): unmount, eject to reject bin
-    Returns True if recovery succeeded (drive is idle now).
-
-    NOTE: Does NOT check drutil for disc in closed drive — the batch/next
-    flows handle that case separately (to process the disc rather than eject it).
-
-    IMPORTANT: disc_lifted=True means either:
-    - Disc in gripper (after LIFT_DISC): tray closed, disc suspended above
-    - Disc in dropper (after PLACE_DISC got stuck): disc held by cam wheel rollers
-    In both cases, the recovery is: close tray → ACCEPT (0x52/0x02).
-    This was confirmed experimentally on 2026-03-30: ACCEPT with tray closed
-    runs the cam wheels and ejects the disc to the accept output bin.
-    """
-    state = nimbie.get_state()
-    dbg(f"_recover_drive_state: {state}")
-
-    if not state["disc_in_tray"] and not state["disc_lifted"] and not state["tray_out"]:
-        return True  # already idle
-
-    msg("  Recovering from stuck state...")
-
-    if state["disc_lifted"]:
-        # Disc is either in the gripper (after LIFT_DISC) or in the dropper (after
-        # a stuck PLACE_DISC). Close the tray first (required for ACCEPT to work),
-        # then issue ACCEPT to run the cam wheels and eject the disc to the accept bin.
-        if state["tray_out"]:
-            msg("  Disc in dropper/gripper (tray open) — closing tray first...")
-            nimbie.close_tray()
-        msg("  Disc in dropper/gripper — ejecting to accept bin (ACCEPT with tray closed)...")
-        nimbie.accept_disc()
-        time.sleep(2)
-        state = nimbie.get_state()
-        dbg(f"_recover_drive_state: after accept_disc: {state}")
-        if not state["disc_lifted"]:
-            msg("  Disc ejected to accept bin. Retrieve it and reload if needed.")
-            if not state["disc_in_tray"] and not state["tray_out"]:
-                return True
-
-    if state["tray_out"]:
-        msg("  Tray is open — closing tray...")
-        nimbie.close_tray()
-        # After closing, disc may now be detected in tray
-        state = nimbie.get_state()
-        dbg(f"_recover_drive_state: after close_tray: {state}")
-
-    if state["disc_in_tray"]:
-        msg("  Disc in drive — ejecting to reject bin...")
-        unmount_disc(mount_point)
-        nimbie.eject_reject()
-        msg("  Stale disc rejected.")
-        return True
-
-    # Tray was open but no disc detected after closing — might have been empty tray
-    state = nimbie.get_state()
-    if not state["disc_in_tray"] and not state["disc_lifted"] and not state["tray_out"]:
-        msg("  Drive is now idle.")
-        return True
-
-    warn(f"Could not fully recover drive state: {state}")
-    return False
-
-
-def cmd_open_tray(nimbie, _config, _args):
+def cmd_open_tray(nimbie: NimbieDevice, _config: configparser.ConfigParser, _args: argparse.Namespace) -> None:
     """Open the optical drive tray."""
     state = nimbie.get_state(fatal=False)
     if state and state.get("tray_out"):
@@ -3332,7 +3383,7 @@ def cmd_open_tray(nimbie, _config, _args):
     msg("Tray open.")
 
 
-def cmd_close_tray(nimbie, _config, _args):
+def cmd_close_tray(nimbie: NimbieDevice, _config: configparser.ConfigParser, _args: argparse.Namespace) -> None:
     """Close the optical drive tray."""
     state = nimbie.get_state(fatal=False)
     if state and not state.get("tray_out"):
@@ -3343,7 +3394,7 @@ def cmd_close_tray(nimbie, _config, _args):
     msg("Tray closed.")
 
 
-def cmd_unmount(_nimbie, config, _args):
+def cmd_unmount(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, _args: argparse.Namespace) -> None:
     """Unmount the disc from the optical drive."""
     mount_point = config.get("nimbie", "mount_point")
     if not os.path.ismount(mount_point):
@@ -3356,7 +3407,7 @@ def cmd_unmount(_nimbie, config, _args):
             f"  The disc may be in use by another process.\n"
             f"  Try: diskutil unmount force {mount_point}")
 
-def cmd_eject(nimbie, config, args):
+def cmd_eject(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
     mount_point = config.get("nimbie", "mount_point")
     if os.path.ismount(mount_point):
         msg(f"Unmounting {mount_point}...")
@@ -3374,7 +3425,7 @@ def cmd_eject(nimbie, config, args):
         msg("Accepting disc (eject to done bin)...")
         nimbie.eject_accept()
 
-def cmd_reject(nimbie, config, args):
+def cmd_reject(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
     mount_point = config.get("nimbie", "mount_point")
     if os.path.ismount(mount_point):
         msg(f"Unmounting {mount_point}...")
@@ -3397,14 +3448,12 @@ def cmd_reject(nimbie, config, args):
 # reset command — bootloader recovery and diagnostics
 # ---------------------------------------------------------------------------
 
-def _bl_connect():
-    """Connect to Microchip PIC HID Bootloader device. Returns (dev, True) or (None, False)."""
-    import usb.core
-    import usb.util
+def _bl_connect() -> UsbDevice | None:
+    """Connect to Microchip PIC HID Bootloader device. Returns the device, or None when it cannot."""
 
-    dev = usb.core.find(idVendor=BL_VID, idProduct=BL_PID)
+    dev = usb_find(BL_VID, BL_PID)
     if dev is None:
-        return None, False
+        return None
 
     try:
         if dev.is_kernel_driver_active(0):
@@ -3418,10 +3467,10 @@ def _bl_connect():
         pass
 
     try:
-        usb.util.claim_interface(dev, 0)
-    except usb.core.USBError as e:
+        usb_claim(dev, 0)
+    except usb_error() as e:
         warn(f"Cannot claim bootloader interface: {e}")
-        return None, False
+        return None
 
     # Drain stale data
     for _ in range(5):
@@ -3430,10 +3479,10 @@ def _bl_connect():
         except Exception:
             break
 
-    return dev, True
+    return dev
 
 
-def _bl_send(dev, cmd_bytes, timeout=2000):
+def _bl_send(dev: UsbDevice, cmd_bytes: Iterable[int], timeout: int=2000) -> bytes | None:
     """Send command to bootloader, return response bytes or None."""
     pkt = bytearray(64)
     for i, b in enumerate(cmd_bytes):
@@ -3455,7 +3504,7 @@ def _bl_send(dev, cmd_bytes, timeout=2000):
         return None
 
 
-def _bl_exit_bootloader(dev):
+def _bl_exit_bootloader(dev: UsbDevice):
     """Send RESET_DEVICE to bootloader. Returns True if command was sent."""
     msg("  Sending RESET_DEVICE to bootloader...")
     resp = _bl_send(dev, [BL_CMD_RESET_DEVICE])
@@ -3464,7 +3513,7 @@ def _bl_exit_bootloader(dev):
     return True
 
 
-def _bl_crc16(data):
+def _bl_crc16(data: Iterable[int]) -> int:
     """CRC-16/CCITT for AN1388 framed protocol."""
     crc = 0
     for byte in data:
@@ -3478,7 +3527,7 @@ def _bl_crc16(data):
     return crc
 
 
-def _bl_jump_to_app(dev):
+def _bl_jump_to_app(dev: UsbDevice):
     """Send AN1388 framed 'Jump to Application' (command 0x05).
 
     Per AN1388B.pdf: the CORRECT way to exit the bootloader.
@@ -3491,7 +3540,6 @@ def _bl_jump_to_app(dev):
     processing the framed command.  Use --sign-and-reset instead (PROGRAM_COMPLETE
     + SIGN_FLASH x2 + power cycle) — that is the confirmed working procedure.
     """
-    import usb.core as _uc
     cmd_data = [0x05]
     crc = _bl_crc16(cmd_data)
     frame = [0x01] + cmd_data + [crc & 0xFF, (crc >> 8) & 0xFF, 0x04]
@@ -3508,12 +3556,12 @@ def _bl_jump_to_app(dev):
         warn(f"  TX error: {e}")
         return False
     time.sleep(2)
-    nimbie = _uc.find(idVendor=NIMBIE_VID, idProduct=NIMBIE_PID)
+    nimbie = usb_find(NIMBIE_VID, NIMBIE_PID)
     if nimbie:
         msg(f"")
         msg(f"  SUCCESS: Normal Nimbie ({NIMBIE_VID:#06x}:{NIMBIE_PID:#06x}) detected!")
         return True
-    bl = _uc.find(idVendor=BL_VID, idProduct=BL_PID)
+    bl = usb_find(BL_VID, BL_PID)
     if bl:
         msg(f"  Device still in bootloader mode.")
     else:
@@ -3521,7 +3569,7 @@ def _bl_jump_to_app(dev):
     return False
 
 
-def _bl_query_device(dev):
+def _bl_query_device(dev: UsbDevice):
     """Send QUERY_DEVICE (0x00), print bootloader info."""
     msg("  Sending QUERY_DEVICE (0x00)...")
     resp = _bl_send(dev, [BL_CMD_QUERY])
@@ -3539,7 +3587,7 @@ def _bl_query_device(dev):
     return resp
 
 
-def _bl_sign_flash(dev):
+def _bl_sign_flash(dev: UsbDevice):
     """Send SIGN_FLASH (0x07).
 
     Writes the application validity signature to NVM.  Combined with
@@ -3558,7 +3606,7 @@ def _bl_sign_flash(dev):
     return resp
 
 
-def _bl_scan_commands(dev):
+def _bl_scan_commands(dev: UsbDevice) -> dict[int, str]:
     """Scan bootloader command bytes 0x00-0xFF and show which respond.
 
     Known responding commands on this device (discovered 2026-03-29):
@@ -3587,7 +3635,7 @@ def _bl_scan_commands(dev):
     msg("  Scanning bootloader commands 0x00-0xFF...")
     msg("  (ERASE_FLASH 0x02 / PROGRAM_FLASH 0x03 / UNLOCK_CONFIG 0x01 skipped — destructive)")
     msg("")
-    results = {}
+    results: dict[int, str] = {}
     for cmd in range(0x100):
         name = names.get(cmd, "UNKNOWN")
         if cmd in (0x01, 0x02, 0x03):
@@ -3610,7 +3658,7 @@ def _bl_scan_commands(dev):
     return results
 
 
-def _bl_read_flash_range(dev, start_addr, total_bytes, chunk_size=32):
+def _bl_read_flash_range(dev: UsbDevice, start_addr: int, total_bytes: int, chunk_size: int=32):
     """Read a range of flash using GET_DATA (0x05) and hex-dump the result."""
     import struct as _struct
     msg(f"  Reading flash: {start_addr:#08x} – {start_addr + total_bytes:#08x} ({total_bytes} bytes)")
@@ -3654,9 +3702,7 @@ def _bl_read_flash_range(dev, start_addr, total_bytes, chunk_size=32):
 
 def _probe_connect():
     """Connect to normal Nimbie for raw USB probing. Returns (dev, kernel_detached)."""
-    import usb.core as _uc
-    import usb.util as _uu
-    dev = _uc.find(idVendor=NIMBIE_VID, idProduct=NIMBIE_PID)
+    dev = usb_find(NIMBIE_VID, NIMBIE_PID)
     if dev is None:
         err("042", f"Nimbie not found (VID={NIMBIE_VID:#06x} PID={NIMBIE_PID:#06x}).")
     kd = False
@@ -3671,7 +3717,7 @@ def _probe_connect():
     except Exception:
         pass
     try:
-        _uu.claim_interface(dev, 0)
+        usb_claim(dev, 0)
     except Exception as e:
         err("043", f"Cannot claim Nimbie interface: {e}")
     for _ in range(10):
@@ -3684,7 +3730,8 @@ def _probe_connect():
     return dev, kd
 
 
-def _probe_send_and_read(dev, pkt_bytes, label="", timeout=3000, max_reads=10):
+def _probe_send_and_read(dev: UsbDevice, pkt_bytes: Iterable[int], label: str="", timeout: int=3000,
+                         max_reads: int=10) -> list[str]:
     """Send 8-byte packet to Nimbie, read all responses. Returns list of decoded strings."""
     pkt = bytearray(8)
     for i, b in enumerate(pkt_bytes):
@@ -3701,7 +3748,7 @@ def _probe_send_and_read(dev, pkt_bytes, label="", timeout=3000, max_reads=10):
         warn(f"  WRITE ERROR: {e}")
         return []
     time.sleep(0.3)
-    responses = []
+    responses: list[str] = []
     empty = 0
     for _ in range(max_reads):
         try:
@@ -3726,7 +3773,7 @@ def _probe_send_and_read(dev, pkt_bytes, label="", timeout=3000, max_reads=10):
     return responses
 
 
-def _probe_init_scan(dev):
+def _probe_init_scan(dev: UsbDevice) -> None:
     """Scan unexplored command bytes with a long timeout, looking for AT+I (init/home) responses.
 
     Pass 1: unexplored single-byte commands 0x40-0x54 + 0x57-0x60 with param=0x00
@@ -3754,10 +3801,10 @@ def _probe_init_scan(dev):
     msg(f"  Watch the cam wheels — they should spin if the init command is found.")
     msg("")
 
-    found_init = []
-    found_other = []
+    found_init: list[tuple[str, str]] = []
+    found_other: list[tuple[str, str]] = []
 
-    def _try(cmd, param, label):
+    def _try(cmd: int, param: int, label: str) -> None:
         resps = _probe_send_and_read(dev, [0x00, 0x00, cmd, param], label,
                                      timeout=10000, max_reads=20)
         resp_str = " | ".join(resps) if resps else "(no response)"
@@ -3798,14 +3845,14 @@ def _probe_init_scan(dev):
         msg("  Nothing new. Try: my-nimbie reset --usb-reset (USB re-enumeration may trigger init).")
 
 
-def _probe_scan_commands(dev, start, end):
+def _probe_scan_commands(dev: UsbDevice, start: int, end: int) -> dict[int, str]:
     """Scan Nimbie command bytes start–end and print results."""
     known = {0x43: "GET_STATE", 0x47: "LIFT_DISC", 0x49: "DIAGNOSTICS",
              0x4A: "COUNTERS",  0x52: "PLACE/ACCEPT/REJECT"}
     msg(f"  Scanning command bytes 0x{start:02X}–0x{end:02X} (param=0x00)")
     msg(f"  Known: {', '.join(f'0x{k:02X}={v}' for k, v in sorted(known.items()))}")
     msg("")
-    results = {}
+    results: dict[int, str] = {}
     for cmd in range(start, end + 1):
         tag = known.get(cmd, "")
         label = f"0x{cmd:02X}" + (f" ({tag})" if tag else "")
@@ -3830,7 +3877,7 @@ def _probe_scan_commands(dev, start, end):
     return results
 
 
-def _probe_scan_params(dev, cmd_byte, start, end):
+def _probe_scan_params(dev: UsbDevice, cmd_byte: int, start: int, end: int) -> dict[int, str]:
     """Scan param bytes for a given Nimbie command byte."""
     known_params = {
         0x52: {0x01: "PLACE_DISC", 0x02: "ACCEPT", 0x03: "REJECT"},
@@ -3839,7 +3886,7 @@ def _probe_scan_params(dev, cmd_byte, start, end):
     pnames = known_params.get(cmd_byte, {})
     msg(f"  Scanning params 0x{start:02X}–0x{end:02X} for cmd 0x{cmd_byte:02X}")
     msg("")
-    results = {}
+    results: dict[int, str] = {}
     for param in range(start, end + 1):
         tag = pnames.get(param, "")
         label = f"cmd=0x{cmd_byte:02X} param=0x{param:02X}" + (f" ({tag})" if tag else "")
@@ -3864,47 +3911,26 @@ def _probe_scan_params(dev, cmd_byte, start, end):
     return results
 
 
-def _usb_probe():
-    """Return ("normal"|"bootloader"|"offline", dev_or_None).
-
-    Fast USB scan: checks for normal Nimbie (0x1723:0x0945) then bootloader
-    (0x04D8:0x000B). No connection or claim — read-only enumeration only.
-    """
-    try:
-        import usb.core as _uc
-        n = _uc.find(idVendor=NIMBIE_VID, idProduct=NIMBIE_PID)
-        if n is not None:
-            return "normal", n
-        b = _uc.find(idVendor=BL_VID, idProduct=BL_PID)
-        if b is not None:
-            return "bootloader", b
-    except Exception:
-        pass
-    return "offline", None
-
-
-def _bl_require(bl_dev):
+def _bl_require(bl_dev: UsbDevice | None) -> UsbDevice:
     """Ensure bootloader is present; connect and return dev. Calls err() if not."""
     if not bl_dev:
-        import usb.core as _uc
-        bl_dev = _uc.find(idVendor=BL_VID, idProduct=BL_PID)
+        bl_dev = usb_find(BL_VID, BL_PID)
     if not bl_dev:
         err("044", f"Bootloader not found ({BL_VID:#06x}:{BL_PID:#06x}).\n\n"
             f"  The Nimbie must be in bootloader mode for this command.\n"
             f"  LED pattern: ERROR=RED, LINK=GREEN, USB3=GREEN, READY=GREEN")
-    dev, ok = _bl_connect()
-    if not ok:
+    dev = _bl_connect()
+    if dev is None:
         err("045", "Cannot connect to bootloader device.")
     return dev
 
 
-def cmd_reset(_nimbie, _config, args):
+def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, args: argparse.Namespace) -> None:
     """Reset / recover the Nimbie from various error states."""
-    import usb.core
 
     # Step 1: Detect current state
-    nimbie_dev = usb.core.find(idVendor=NIMBIE_VID, idProduct=NIMBIE_PID)
-    bl_dev = usb.core.find(idVendor=BL_VID, idProduct=BL_PID)
+    nimbie_dev = usb_find(NIMBIE_VID, NIMBIE_PID)
+    bl_dev = usb_find(BL_VID, BL_PID)
 
     # --- Bootloader-specific operations ---
 
@@ -3919,7 +3945,7 @@ def cmd_reset(_nimbie, _config, args):
             ok = _bl_jump_to_app(dev)
         finally:
             try:
-                import usb.util; usb.util.release_interface(dev, 0)
+                usb_release(dev, 0)
             except Exception:
                 pass
         if ok:
@@ -3937,7 +3963,7 @@ def cmd_reset(_nimbie, _config, args):
             _bl_query_device(dev)
         finally:
             try:
-                import usb.util; usb.util.release_interface(dev, 0)
+                usb_release(dev, 0)
             except Exception:
                 pass
         return
@@ -3949,7 +3975,7 @@ def cmd_reset(_nimbie, _config, args):
             _bl_scan_commands(dev)
         finally:
             try:
-                import usb.util; usb.util.release_interface(dev, 0)
+                usb_release(dev, 0)
             except Exception:
                 pass
         return
@@ -3963,7 +3989,7 @@ def cmd_reset(_nimbie, _config, args):
             _bl_read_flash_range(dev, 0x1FC00, 64)
         finally:
             try:
-                import usb.util; usb.util.release_interface(dev, 0)
+                usb_release(dev, 0)
             except Exception:
                 pass
         return
@@ -3977,7 +4003,7 @@ def cmd_reset(_nimbie, _config, args):
             _bl_read_flash_range(dev, addr, length)
         finally:
             try:
-                import usb.util; usb.util.release_interface(dev, 0)
+                usb_release(dev, 0)
             except Exception:
                 pass
         return
@@ -3995,7 +4021,7 @@ def cmd_reset(_nimbie, _config, args):
                 msg("  (no response)")
         finally:
             try:
-                import usb.util; usb.util.release_interface(dev, 0)
+                usb_release(dev, 0)
             except Exception:
                 pass
         return
@@ -4026,7 +4052,7 @@ def cmd_reset(_nimbie, _config, args):
             _bl_exit_bootloader(dev)
         finally:
             try:
-                import usb.util; usb.util.release_interface(dev, 0)
+                usb_release(dev, 0)
             except Exception:
                 pass
         msg("")
@@ -4052,13 +4078,12 @@ def cmd_reset(_nimbie, _config, args):
                 f"    - macOS blocking the accessory (System Settings → Privacy & Security → Accessories)")
         msg("Nimbie is in Microchip PIC bootloader mode.")
         msg(f"  Bootloader: VID={BL_VID:#06x} PID={BL_PID:#06x}")
-        dev, ok = _bl_connect()
-        if not ok:
+        dev = _bl_connect()
+        if dev is None:
             err("047", "Cannot connect to bootloader device.")
         _bl_exit_bootloader(dev)
         try:
-            import usb.util
-            usb.util.release_interface(dev, 0)
+            usb_release(dev, 0)
         except Exception:
             pass
         msg("")
@@ -4073,8 +4098,7 @@ def cmd_reset(_nimbie, _config, args):
     if args.usb_reset:
         # USB device reset — causes the device to re-enumerate.
         # The firmware may run its power-on init sequence (cam wheel homing spin) on re-enumeration.
-        import usb.core as _ucore
-        dev = _ucore.find(idVendor=NIMBIE_VID, idProduct=NIMBIE_PID)
+        dev = usb_find(NIMBIE_VID, NIMBIE_PID)
         if not dev:
             err("048", "Nimbie not found in normal mode.")
         msg("Sending USB device reset (re-enumeration)...")
@@ -4087,7 +4111,7 @@ def cmd_reset(_nimbie, _config, args):
         msg("")
         msg("  Waiting 3 seconds for device to come back...")
         time.sleep(3)
-        dev2 = _ucore.find(idVendor=NIMBIE_VID, idProduct=NIMBIE_PID)
+        dev2 = usb_find(NIMBIE_VID, NIMBIE_PID)
         if dev2:
             msg("  Device re-enumerated successfully.")
             msg("  Verify with: my-nimbie status")
@@ -4106,8 +4130,8 @@ def cmd_reset(_nimbie, _config, args):
             msg(f"  VID/PID:       {BL_VID:#06x}:{BL_PID:#06x}")
             msg(f"  Normal VID/PID: {NIMBIE_VID:#06x}:{NIMBIE_PID:#06x} (NOT active)")
             msg("")
-            dev, ok = _bl_connect()
-            if ok:
+            dev = _bl_connect()
+            if dev is not None:
                 resp = _bl_send(dev, [BL_CMD_QUERY])
                 if resp:
                     msg(f"  Bootloader QUERY response: {resp.hex()}")
@@ -4137,8 +4161,7 @@ def cmd_reset(_nimbie, _config, args):
                 msg("  NOTE: Framed AN1388 protocol NOT supported on this device.")
                 msg("  Device echoes first 5 bytes of any 64-byte packet (raw protocol only).")
                 try:
-                    import usb.util
-                    usb.util.release_interface(dev, 0)
+                    usb_release(dev, 0)
                 except Exception:
                     pass
             msg("")
@@ -4171,8 +4194,9 @@ def cmd_reset(_nimbie, _config, args):
             msg(f"  USB Mode:       NORMAL (Acronova NT21)")
             msg(f"  VID/PID:        {NIMBIE_VID:#06x}:{NIMBIE_PID:#06x}")
             try:
-                msg(f"  Manufacturer:   {nimbie.dev.manufacturer}")
-                msg(f"  Product:        {nimbie.dev.product}")
+                if nimbie.dev is not None:
+                    msg(f"  Manufacturer:   {nimbie.dev.manufacturer}")
+                    msg(f"  Product:        {nimbie.dev.product}")
             except Exception:
                 pass
             msg(f"  Endpoints:")
@@ -4214,7 +4238,7 @@ def cmd_reset(_nimbie, _config, args):
 
             # Diagnostics command (0x49)
             msg("  Hardware diagnostics (CMD 0x49):")
-            diag_resps = nimbie._send_and_read((0x49,), "DIAGNOSTICS", timeout=3000)
+            diag_resps = nimbie.send_and_read((0x49,), "DIAGNOSTICS", timeout=3000)
             if diag_resps:
                 # Parse interleaved name/value pairs: ["OK", "OL-Timer", "00000009", "Supply-N", ...]
                 pairs = [r for r in diag_resps if r not in ("OK", "AT+O")]
@@ -4231,7 +4255,7 @@ def cmd_reset(_nimbie, _config, args):
 
             # Counters command (0x4A)
             msg("  Hardware counters (CMD 0x4A):")
-            counter_resps = nimbie._send_and_read((0x4A,), "COUNTERS", timeout=3000)
+            counter_resps = nimbie.send_and_read((0x4A,), "COUNTERS", timeout=3000)
             if counter_resps:
                 pairs = [r for r in counter_resps if r not in ("OK", "AT+O")]
                 if any(r == "AT+E09" for r in counter_resps):
@@ -4275,13 +4299,12 @@ def cmd_reset(_nimbie, _config, args):
         msg("Nimbie detected in BOOTLOADER mode — auto-recovering...")
         msg(f"  Bootloader: VID={BL_VID:#06x} PID={BL_PID:#06x}")
         msg("")
-        dev, ok = _bl_connect()
-        if not ok:
+        dev = _bl_connect()
+        if dev is None:
             err("050", "Cannot connect to bootloader device.")
         _bl_exit_bootloader(dev)
         try:
-            import usb.util
-            usb.util.release_interface(dev, 0)
+            usb_release(dev, 0)
         except Exception:
             pass
         msg("")
@@ -4327,9 +4350,9 @@ def cmd_reset(_nimbie, _config, args):
             # After REJECT the cam wheels return to their disengaged/home position.
             # AT+S03 (dropper error — nothing to drop) is expected and suppressed.
             msg("  Cycling cam wheels to home position (unconditional REJECT)...")
-            responses = nimbie._send_and_read(CMD_REJECT, "REJECT (home)", timeout=5000,
+            responses = nimbie.send_and_read(CMD_REJECT, "REJECT (home)", timeout=5000,
                                               max_reads=5, wait_for_at=False)
-            at = nimbie._find_at_response(responses)
+            at = nimbie.find_at_response(responses)
             if at in (AT_OK, None):
                 time.sleep(1)
                 msg("  Cam wheels cycled — mechanism at home position.")
@@ -4360,7 +4383,7 @@ def cmd_reset(_nimbie, _config, args):
         f"    - Try unplugging USB, turning off device, waiting 10 seconds, then reconnecting")
 
 
-def cmd_probe(_nimbie, _config, args):
+def cmd_probe(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, args: argparse.Namespace) -> None:
     """Probe Nimbie command space for reverse-engineering (from nimbie-probe.py)."""
     msg("")
     msg("=" * 60)
@@ -4402,8 +4425,7 @@ def cmd_probe(_nimbie, _config, args):
 
     finally:
         try:
-            import usb.util as _uu
-            _uu.release_interface(dev, 0)
+            usb_release(dev, 0)
             if kd:
                 dev.attach_kernel_driver(0)
         except Exception:
@@ -4414,15 +4436,14 @@ def cmd_probe(_nimbie, _config, args):
     msg("")
 
 
-def cmd_status(nimbie, config, _args):
+def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _args: argparse.Namespace) -> None:
     # Timestamp for when this status snapshot was taken
     now = datetime.datetime.now()
     ts = now.strftime('%Y-%m-%d_%H%M.%S.') + f"{now.microsecond // 1000:03d}"
 
     # Always check for bootloader mode first — overrides everything else
     try:
-        import usb.core as _usb_core
-        bl_dev = _usb_core.find(idVendor=BL_VID, idProduct=BL_PID)
+        bl_dev = usb_find(BL_VID, BL_PID)
     except Exception:
         bl_dev = None
     if bl_dev is not None:
@@ -4553,10 +4574,10 @@ def cmd_status(nimbie, config, _args):
                 clamp_stuck = False
                 if not state.get("tray_out"):
                     try:
-                        probe_resps = nimbie._send_and_read(CMD_LIFT_DISC, "LIFT_DISC probe",
+                        probe_resps = nimbie.send_and_read(CMD_LIFT_DISC, "LIFT_DISC probe",
                                                             timeout=5000, max_reads=5,
                                                             wait_for_at=False)
-                        probe_at = nimbie._find_at_response(probe_resps)
+                        probe_at = nimbie.find_at_response(probe_resps)
                         if probe_at == AT_DROPPER_ERR:
                             clamp_stuck = True
                     except Exception:
@@ -4702,7 +4723,7 @@ def cmd_status(nimbie, config, _args):
                 try:
                     msg("")
                     msg("  Hardware diagnostics (CMD 0x49):")
-                    diag_resps = _nimbie._send_and_read((0x49,), "DIAGNOSTICS", timeout=3000)
+                    diag_resps = _nimbie.send_and_read((0x49,), "DIAGNOSTICS", timeout=3000)
                     if diag_resps:
                         pairs = [r for r in diag_resps if r not in ("OK", "AT+O")]
                         for i in range(0, len(pairs) - 1, 2):
@@ -4807,10 +4828,10 @@ def cmd_status(nimbie, config, _args):
         # situation (AT+S03 = firmware says already lifted, disc IS physically in clamps).
         _clamp_stuck = False
         try:
-            _probe_resps = nimbie._send_and_read(CMD_LIFT_DISC, "LIFT_DISC probe",
+            _probe_resps = nimbie.send_and_read(CMD_LIFT_DISC, "LIFT_DISC probe",
                                                  timeout=5000, max_reads=5,
                                                  wait_for_at=False)
-            _probe_at = nimbie._find_at_response(_probe_resps)
+            _probe_at = nimbie.find_at_response(_probe_resps)
             if _probe_at == AT_DROPPER_ERR:
                 _clamp_stuck = True
         except Exception:
@@ -4906,7 +4927,7 @@ def cmd_status(nimbie, config, _args):
     if verbose:
         msg("")
         msg("  Hardware diagnostics (CMD 0x49):")
-        diag_resps = nimbie._send_and_read((0x49,), "DIAGNOSTICS", timeout=3000)
+        diag_resps = nimbie.send_and_read((0x49,), "DIAGNOSTICS", timeout=3000)
         if diag_resps:
             pairs = [r for r in diag_resps if r not in ("OK", "AT+O")]
             for i in range(0, len(pairs) - 1, 2):
@@ -4927,7 +4948,7 @@ def cmd_status(nimbie, config, _args):
         msg("    my-nimbie reset --diagnostics")
 
 
-def cmd_next(nimbie, config, args):
+def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
     """Process exactly one disc: load → run command → accept/reject."""
     dbg("cmd_next: starting")
     mount_point = config.get("nimbie", "mount_point")
@@ -4947,7 +4968,7 @@ def cmd_next(nimbie, config, args):
     dbg(f"cmd_next: resolved on_load={on_load}")
     dbg(f"cmd_next: resolved target_dir={target_dir}")
 
-    cli_naming = {
+    cli_naming: CliNaming = {
         "prefix":      args.prefix,
         "name":        args.name,
         "postfix":     args.postfix,
@@ -5224,7 +5245,7 @@ def cmd_next(nimbie, config, args):
     dbg("cmd_next: done")
 
 
-def cmd_batch(nimbie, config, args):
+def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
     global batch_status
 
     mount_point = config.get("nimbie", "mount_point")
@@ -5239,7 +5260,7 @@ def cmd_batch(nimbie, config, args):
     on_load, target_dir = resolve_batch_flavor(config, flavor, cli_target_dir)
 
     # Collect CLI naming overrides
-    cli_naming = {
+    cli_naming: CliNaming = {
         "prefix":      args.prefix,
         "name":        args.name,
         "postfix":     args.postfix,
@@ -5540,8 +5561,8 @@ def cmd_batch(nimbie, config, args):
 
             total_elapsed = status.get_disc_total_elapsed()
             if rc == 0:
-                cmd_time = BatchStatus._fmt_elapsed(elapsed)
-                total_time = BatchStatus._fmt_elapsed(total_elapsed)
+                cmd_time = BatchStatus.fmt_elapsed(elapsed)
+                total_time = BatchStatus.fmt_elapsed(total_elapsed)
                 msg(f"  Disc #{status.disc_nr}: ACCEPTING (command succeeded, "
                     f"{_format_size(source_size)}, cmd={cmd_time}, total={total_time})")
                 nimbie.eject_accept()
@@ -5581,7 +5602,7 @@ def cmd_batch(nimbie, config, args):
         msg(f"    Processed: {status.disc_nr}")
         msg(f"    Accepted:  {status.accepted}")
         msg(f"    Rejected:  {status.rejected}")
-        msg(f"    Elapsed:   {status._format_elapsed()}")
+        msg(f"    Elapsed:   {status.format_elapsed()}")
         msg(f"{'=' * 60}")
 
     finally:
@@ -5617,7 +5638,7 @@ class _NimbieFormatter(argparse.RawDescriptionHelpFormatter):
                 summary_short_option=getattr(theme, "summary_long_option"),
             )
 
-    def _format_text(self, text):
+    def _format_text(self, text: str):
         result = super()._format_text(text)
         t = getattr(self, "_theme", None)   # none before 3.14: no colours at all
         if t is None or not t.action:
@@ -5629,7 +5650,7 @@ class _NimbieFormatter(argparse.RawDescriptionHelpFormatter):
             result, flags=re.MULTILINE,
         )
         # Colorize command names: 4-space indent + lowercase command name (green)
-        def _color_cmd(m):
+        def _color_cmd(m: re.Match[str]):
             return m.group(1) + t.action + m.group(2) + t.reset + m.group(3)
         return re.sub(r'^(    )([a-z][a-z-]*)(\s+)', _color_cmd, result, flags=re.MULTILINE)
 
@@ -5646,7 +5667,7 @@ class _HelpfulParser(argparse.ArgumentParser):
                      "  Controls zero-padding width for {INDEX}: 3 → 001, 4 → 0001",
     }
 
-    def error(self, message):
+    def error(self, message: str) -> NoReturn:
         self.print_usage(sys.stderr)
         hint = ""
         for flag, text in self.HINTS.items():
@@ -5664,94 +5685,94 @@ import tempfile
 
 
 class TestExpandNamingVars(unittest.TestCase):
-    def test_basic(self):
+    def test_basic(self) -> None:
         self.assertEqual(expand_naming_vars("{INDEX}", {"INDEX": "001"}), "001")
 
-    def test_case_insensitive(self):
+    def test_case_insensitive(self) -> None:
         self.assertEqual(expand_naming_vars("{index}", {"INDEX": "001"}), "001")
 
-    def test_multiple(self):
+    def test_multiple(self) -> None:
         result = expand_naming_vars("{INDEX} - {MEDIA_TYPE}", {"INDEX": "005", "MEDIA_TYPE": "DVD"})
         self.assertEqual(result, "005 - DVD")
 
-    def test_unknown_left_alone(self):
+    def test_unknown_left_alone(self) -> None:
         self.assertEqual(expand_naming_vars("{UNKNOWN}", {}), "{UNKNOWN}")
 
-    def test_no_vars(self):
+    def test_no_vars(self) -> None:
         self.assertEqual(expand_naming_vars("plain text", {}), "plain text")
 
-    def test_empty(self):
+    def test_empty(self) -> None:
         self.assertEqual(expand_naming_vars("", {}), "")
 
 
 class TestExpandCommand(unittest.TestCase):
-    def test_basic(self):
+    def test_basic(self) -> None:
         result = expand_command("dvdbackup -i $MOUNT_POINT",
                                 "/Volumes/DVD", 1, "/out", "/out/001")
         self.assertEqual(result, 'dvdbackup -i /Volumes/DVD')
 
-    def test_braces(self):
+    def test_braces(self) -> None:
         result = expand_command("cmd ${MOUNT_POINT} ${DIR_NAME}",
                                 "/Volumes/DVD", 1, "/out", "/out/001")
         self.assertEqual(result, 'cmd /Volumes/DVD /out/001')
 
-    def test_all_vars(self):
+    def test_all_vars(self) -> None:
         result = expand_command("$MOUNT_POINT $TARGET_DIR $DIR_NAME $DISC_NR",
                                 "/mnt", 5, "/target", "/target/dir")
         self.assertEqual(result, '/mnt /target /target/dir 5')
 
 
 class TestEnsureDvdbackupFlags(unittest.TestCase):
-    def test_adds_name(self):
+    def test_adds_name(self) -> None:
         result = _ensure_dvdbackup_flags("dvdbackup -i /Volumes/DVD -M", "/Volumes/DVD")
         self.assertIn('-n "DVD"', result)
 
-    def test_preserves_existing_name(self):
+    def test_preserves_existing_name(self) -> None:
         result = _ensure_dvdbackup_flags('dvdbackup -n "CUSTOM" -i /Volumes/DVD', "/Volumes/DVD")
         self.assertNotIn('-n "DVD"', result)
         self.assertIn('-n "CUSTOM"', result)
 
-    def test_preserves_long_name_flag(self):
+    def test_preserves_long_name_flag(self) -> None:
         result = _ensure_dvdbackup_flags('dvdbackup --name "CUSTOM" -i /Volumes/DVD', "/Volumes/DVD")
         self.assertNotIn('-n "DVD"', result)
 
-    def test_compound_command(self):
+    def test_compound_command(self) -> None:
         result = _ensure_dvdbackup_flags('mkdir -p "$DIR" && dvdbackup -i /Volumes/DVD -M', "/Volumes/DVD")
         self.assertIn('mkdir -p "$DIR"', result)
         self.assertIn('-n "DVD"', result)
 
-    def test_non_dvdbackup(self):
+    def test_non_dvdbackup(self) -> None:
         result = _ensure_dvdbackup_flags("cdparanoia -B -- -0", "/Volumes/CD")
         self.assertEqual(result, "cdparanoia -B -- -0")
 
 
 class TestFormatSize(unittest.TestCase):
-    def test_bytes(self):
+    def test_bytes(self) -> None:
         self.assertEqual(_format_size(512), "512 B")
 
-    def test_kb(self):
+    def test_kb(self) -> None:
         self.assertEqual(_format_size(2048), "2.0 KB")
 
-    def test_mb(self):
+    def test_mb(self) -> None:
         self.assertEqual(_format_size(5 * 1048576), "5.0 MB")
 
-    def test_gb(self):
+    def test_gb(self) -> None:
         self.assertEqual(_format_size(3 * 1073741824), "3.0 GB")
 
 
 class TestBatchStatusFmtElapsed(unittest.TestCase):
-    def test_seconds(self):
-        self.assertEqual(BatchStatus._fmt_elapsed(45), "0m 45s")
+    def test_seconds(self) -> None:
+        self.assertEqual(BatchStatus.fmt_elapsed(45), "0m 45s")
 
-    def test_minutes(self):
-        self.assertEqual(BatchStatus._fmt_elapsed(125), "2m 05s")
+    def test_minutes(self) -> None:
+        self.assertEqual(BatchStatus.fmt_elapsed(125), "2m 05s")
 
-    def test_hours(self):
-        self.assertEqual(BatchStatus._fmt_elapsed(3661), "1h 01m 01s")
+    def test_hours(self) -> None:
+        self.assertEqual(BatchStatus.fmt_elapsed(3661), "1h 01m 01s")
 
 
 class TestBatchStatusRecordDisc(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         self._orig_status = STATUS_FILE
         self._tmpfile = tempfile.NamedTemporaryFile(suffix=".status", delete=False)
         self._tmpfile.close()
@@ -5761,7 +5782,7 @@ class TestBatchStatusRecordDisc(unittest.TestCase):
         self._tmpresult.close()
         self._result_file = self._tmpresult.name
 
-    def tearDown(self):
+    def tearDown(self) -> None:
         globals()["STATUS_FILE"] = self._orig_status
         for f in (self._tmpfile.name, self._tmpresult.name):
             try:
@@ -5769,49 +5790,56 @@ class TestBatchStatusRecordDisc(unittest.TestCase):
             except OSError:
                 pass
 
-    def _make_status(self, **kwargs):
-        kwargs.setdefault("result_file", self._result_file)
-        return BatchStatus(**kwargs)
+    def _make_status(self, flavor: str, mount_point: str, target_dir: str, idx_offset: int | None=None,
+                     mode: str="next") -> BatchStatus:
+        return BatchStatus(flavor, mount_point, target_dir, idx_offset=idx_offset, mode=mode,
+                           result_file=self._result_file)
 
-    def test_record_accept(self):
+    def test_record_accept(self) -> None:
         status = self._make_status(flavor="readdvd", mount_point="/Volumes/DVD", target_dir="/out", idx_offset=209, mode="batch")
         status.update("running", disc_nr=1)
         status.record_accept(index=210, dir_name="/out/210", source_size=1048576, elapsed=60.0, total_elapsed=75.0)
+        last = status.last_disc
+        assert last is not None
         self.assertEqual(status.accepted, 1)
-        self.assertEqual(status.last_disc["index"], 210)
-        self.assertEqual(status.last_disc["elapsed"], 60.0)
-        self.assertEqual(status.last_disc["total_elapsed"], 75.0)
-        self.assertEqual(status.last_disc["result"], "successful")
+        self.assertEqual(last["index"], 210)
+        self.assertEqual(last["elapsed"], 60.0)
+        self.assertEqual(last["total_elapsed"], 75.0)
+        self.assertEqual(last["result"], "successful")
 
-    def test_record_reject(self):
+    def test_record_reject(self) -> None:
         status = self._make_status(flavor="readdvd", mount_point="/Volumes/DVD", target_dir="/out", mode="next")
         status.update("running", disc_nr=1)
         status.record_reject(index=1, dir_name="/out/001", source_size=0, elapsed=5.0, rc=1, total_elapsed=10.0)
+        last = status.last_disc
+        assert last is not None
         self.assertEqual(status.rejected, 1)
-        self.assertEqual(status.last_disc["rc"], 1)
-        self.assertEqual(status.last_disc["total_elapsed"], 10.0)
+        self.assertEqual(last["rc"], 1)
+        self.assertEqual(last["total_elapsed"], 10.0)
 
-    def test_total_elapsed_defaults_to_elapsed(self):
+    def test_total_elapsed_defaults_to_elapsed(self) -> None:
         status = self._make_status(flavor="readdvd", mount_point="/Volumes/DVD", target_dir="/out")
         status.update("running", disc_nr=1)
         status.record_accept(index=1, dir_name="/out/001", source_size=0, elapsed=30.0)
-        self.assertEqual(status.last_disc["total_elapsed"], 30.0)
+        last = status.last_disc
+        assert last is not None
+        self.assertEqual(last["total_elapsed"], 30.0)
 
-    def test_status_file_has_mode_and_pid(self):
+    def test_status_file_has_mode_and_pid(self) -> None:
         status = self._make_status(flavor="readdvd", mount_point="/Volumes/DVD", target_dir="/out", mode="batch")
         status.update("running", disc_nr=1)
         sf = BatchStatus.read_file()
         self.assertEqual(sf["mode"], "batch")
         self.assertIn("pid", sf)
 
-    def test_status_file_has_cli(self):
+    def test_status_file_has_cli(self) -> None:
         status = self._make_status(flavor="readdvd", mount_point="/Volumes/DVD", target_dir="/out")
         status.update("running")
         sf = BatchStatus.read_file()
         self.assertIn("cli", sf)
         self.assertTrue(sf["cli"].startswith("my-nimbie"))
 
-    def test_result_file_written(self):
+    def test_result_file_written(self) -> None:
         status = self._make_status(flavor="readdvd", mount_point="/Volumes/DVD", target_dir="/out")
         status.update("running", disc_nr=1)
         status.record_accept(index=210, dir_name="/out/210", source_size=1073741824,
@@ -5827,7 +5855,7 @@ class TestBatchStatusRecordDisc(unittest.TestCase):
 class TestOffsetIndex(unittest.TestCase):
     """Verify INDEX = disc_nr + idx_offset."""
 
-    def _make_config(self, idx_offset=0, idx_padding=3):
+    def _make_config(self, idx_offset: int=0, idx_padding: int=3):
         cp = configparser.ConfigParser()
         cp.read_dict({
             "naming": {
@@ -5840,7 +5868,7 @@ class TestOffsetIndex(unittest.TestCase):
         })
         return cp
 
-    def test_offset_0_disc_1(self):
+    def test_offset_0_disc_1(self) -> None:
         """disc_nr=1, offset=0 → INDEX=1 → '001'"""
         config = self._make_config(idx_offset=0)
         # Use dry_run to avoid touching real mount point
@@ -5855,7 +5883,7 @@ class TestOffsetIndex(unittest.TestCase):
         finally:
             dry_run = old
 
-    def test_offset_209_disc_1(self):
+    def test_offset_209_disc_1(self) -> None:
         """disc_nr=1, offset=209 → INDEX=210 → '210'"""
         config = self._make_config(idx_offset=0)
         global dry_run
@@ -5869,7 +5897,7 @@ class TestOffsetIndex(unittest.TestCase):
         finally:
             dry_run = old
 
-    def test_offset_50_disc_3(self):
+    def test_offset_50_disc_3(self) -> None:
         """disc_nr=3, offset=50 → INDEX=53 → '053'"""
         config = self._make_config(idx_offset=0)
         global dry_run
@@ -5887,8 +5915,8 @@ class TestOffsetIndex(unittest.TestCase):
 class TestArgvExpansion(unittest.TestCase):
     """Test -DD expansion and global flag hoisting."""
 
-    def _expand_and_hoist(self, argv):
-        expanded = []
+    def _expand_and_hoist(self, argv: list[str]) -> list[str]:
+        expanded: list[str] = []
         for arg in argv:
             if re.match(r'^-D{2,}$', arg):
                 expanded.extend(["-D"] * len(arg[1:]))
@@ -5896,8 +5924,8 @@ class TestArgvExpansion(unittest.TestCase):
                 expanded.append(arg)
         subcommands = {"load", "eject", "reject", "unmount", "status", "next", "batch", "reset", "cancel", "monitor", "open-tray", "open", "close-tray", "close"}
         global_flags = {"-D", "-v", "-V", "--debug", "--verbose", "--version", "--dry", "--deepdbg"}
-        hoisted = []
-        rest = []
+        hoisted: list[str] = []
+        rest: list[str] = []
         found_subcmd = False
         for arg in expanded:
             if not found_subcmd and arg in subcommands:
@@ -5909,36 +5937,36 @@ class TestArgvExpansion(unittest.TestCase):
                 rest.append(arg)
         return hoisted + rest
 
-    def test_DD_expansion(self):
+    def test_DD_expansion(self) -> None:
         result = self._expand_and_hoist(["next", "-DD", "readdvd"])
         self.assertEqual(result.count("-D"), 2)
         self.assertIn("next", result)
         self.assertIn("readdvd", result)
 
-    def test_DDD_expansion(self):
+    def test_DDD_expansion(self) -> None:
         result = self._expand_and_hoist(["batch", "-DDD"])
         self.assertEqual(result.count("-D"), 3)
 
-    def test_flag_hoisting(self):
+    def test_flag_hoisting(self) -> None:
         result = self._expand_and_hoist(["next", "-v", "-D", "readdvd"])
         # -v and -D should come before 'next'
         next_idx = result.index("next")
         self.assertTrue(all(result.index(f) < next_idx for f in ["-v", "-D"]))
 
-    def test_no_flags(self):
+    def test_no_flags(self) -> None:
         result = self._expand_and_hoist(["status"])
         self.assertEqual(result, ["status"])
 
-    def test_flags_before_subcmd_stay(self):
+    def test_flags_before_subcmd_stay(self) -> None:
         result = self._expand_and_hoist(["-v", "status"])
         self.assertEqual(result, ["-v", "status"])
 
-    def test_help_subcommand_rewrite(self):
+    def test_help_subcommand_rewrite(self) -> None:
         """--help batch must be rewritten to batch --help before parsing."""
         _all_subcommands = {"load", "eject", "reject", "unmount", "status", "next", "batch",
                             "reset", "cancel", "monitor", "accept", "retry", "stop", "probe",
                             "pause", "unpause", "continue"}
-        def _rewrite(argv):
+        def _rewrite(argv: list[str]) -> list[str]:
             if len(argv) >= 2 and argv[0] in ("--help", "-h") and argv[1] in _all_subcommands:
                 return [argv[1], "--help"] + argv[2:]
             return argv
@@ -5962,7 +5990,7 @@ class TestArgvPreprocessing(unittest.TestCase):
         "version", "help", "run-tests",
     }
 
-    def _preprocess(self, argv):
+    def _preprocess(self, argv: list[str]) -> list[str]:
         """Minimal replica of main()'s argv pre-processing (steps 1a, 1b, 2, 3)."""
         argv = list(argv)
         all_subcommands = self._all_subcommands
@@ -5976,7 +6004,7 @@ class TestArgvPreprocessing(unittest.TestCase):
             "--version": "version", "-v": "version",
             "--create-config": "create-config",
         }
-        new_argv = []
+        new_argv: list[str] = []
         seen = False
         for arg in argv:
             if not seen and arg in all_subcommands:
@@ -5993,7 +6021,7 @@ class TestArgvPreprocessing(unittest.TestCase):
 
         # 3. --<subcommand> → <subcommand> before first subcommand (not --config)
         _skip = {"config"}
-        new_argv = []
+        new_argv: list[str] = []
         seen = False
         for arg in argv:
             if not seen and arg in all_subcommands:
@@ -6005,70 +6033,70 @@ class TestArgvPreprocessing(unittest.TestCase):
                 new_argv.append(arg)
         return new_argv
 
-    def test_help_at_position_0_becomes_help_command(self):
+    def test_help_at_position_0_becomes_help_command(self) -> None:
         self.assertEqual(self._preprocess(["--help"]), ["help"])
 
-    def test_h_at_position_0_becomes_help_command(self):
+    def test_h_at_position_0_becomes_help_command(self) -> None:
         self.assertEqual(self._preprocess(["-h"]), ["help"])
 
-    def test_help_with_topic(self):
+    def test_help_with_topic(self) -> None:
         self.assertEqual(self._preprocess(["--help", "batch"]), ["help", "batch"])
 
-    def test_help_dash_config_becomes_help_config(self):
+    def test_help_dash_config_becomes_help_config(self) -> None:
         """--help --config must resolve to: show config subcommand help."""
         self.assertEqual(self._preprocess(["--help", "--config"]), ["help", "config"])
 
-    def test_subcommand_internal_help_not_converted(self):
+    def test_subcommand_internal_help_not_converted(self) -> None:
         """batch --help: the --help after a subcommand stays, for argparse auto-help."""
         result = self._preprocess(["batch", "--help"])
         self.assertEqual(result, ["batch", "--help"])
 
-    def test_create_config_internal_help_not_converted(self):
+    def test_create_config_internal_help_not_converted(self) -> None:
         """create-config --help: --help after subcommand stays for argparse."""
         result = self._preprocess(["create-config", "--help"])
         self.assertEqual(result, ["create-config", "--help"])
 
-    def test_version_flag_becomes_version_command(self):
+    def test_version_flag_becomes_version_command(self) -> None:
         self.assertEqual(self._preprocess(["--version"]), ["version"])
 
-    def test_v_flag_becomes_version_command(self):
+    def test_v_flag_becomes_version_command(self) -> None:
         self.assertEqual(self._preprocess(["-v"]), ["version"])
 
-    def test_run_tests_flag_becomes_run_tests_command(self):
+    def test_run_tests_flag_becomes_run_tests_command(self) -> None:
         self.assertEqual(self._preprocess(["--run-tests", "Format"]), ["run-tests", "Format"])
 
-    def test_create_config_flag_becomes_subcommand(self):
+    def test_create_config_flag_becomes_subcommand(self) -> None:
         self.assertEqual(self._preprocess(["--create-config"]), ["create-config"])
 
-    def test_create_config_flag_with_path(self):
+    def test_create_config_flag_with_path(self) -> None:
         self.assertEqual(self._preprocess(["--create-config", "/my/path"]),
                          ["create-config", "/my/path"])
 
-    def test_dash_batch_becomes_batch(self):
+    def test_dash_batch_becomes_batch(self) -> None:
         """--batch → batch (user typed wrong form)."""
         self.assertEqual(self._preprocess(["--batch", "readdvd"]), ["batch", "readdvd"])
 
-    def test_dash_pause_becomes_pause(self):
+    def test_dash_pause_becomes_pause(self) -> None:
         self.assertEqual(self._preprocess(["--pause"]), ["pause"])
 
-    def test_config_flag_not_converted_to_subcommand(self):
+    def test_config_flag_not_converted_to_subcommand(self) -> None:
         """--config FILE must NOT be converted to 'config FILE' subcommand."""
         result = self._preprocess(["--config", "/my/file", "batch"])
         self.assertEqual(result, ["--config", "/my/file", "batch"])
 
-    def test_version_after_global_flags_converted(self):
+    def test_version_after_global_flags_converted(self) -> None:
         """--version after global flags (but before subcommand) is converted."""
         result = self._preprocess(["--dry", "--version"])
         self.assertEqual(result, ["--dry", "version"])
 
-    def test_version_after_subcommand_not_converted(self):
+    def test_version_after_subcommand_not_converted(self) -> None:
         """--version after a subcommand is not converted (stays as unknown flag)."""
         result = self._preprocess(["batch", "--version"])
         self.assertEqual(result, ["batch", "--version"])
 
 
 class TestStripQuotes(unittest.TestCase):
-    def test_double_quotes(self):
+    def test_double_quotes(self) -> None:
         self.assertEqual(build_dir_name.__code__.co_consts, build_dir_name.__code__.co_consts)
         # Test via expand_naming_vars with a quoted value
         # _strip_quotes is local to build_dir_name, test indirectly via config
@@ -6095,7 +6123,7 @@ class TestStripQuotes(unittest.TestCase):
 class TestCrashDiscDetection(unittest.TestCase):
     """Regression: crash handler must detect disc in closed drive."""
 
-    def test_tray_closed_is_disc_stuck(self):
+    def test_tray_closed_is_disc_stuck(self) -> None:
         """When tray is closed and process crashed, disc is likely still inside."""
         # Simulates the state bits when disc is in a closed drive
         state = {"disc_available": False, "disc_in_tray": False,
@@ -6104,7 +6132,7 @@ class TestCrashDiscDetection(unittest.TestCase):
         disc_in_closed = not state["tray_out"] and not state["disc_in_tray"] and not state["disc_lifted"]
         self.assertTrue(disc_in_closed, "Should detect disc in closed drive")
 
-    def test_tray_open_no_disc(self):
+    def test_tray_open_no_disc(self) -> None:
         """Tray open with no disc detected — no disc stuck."""
         state = {"disc_available": False, "disc_in_tray": False,
                  "disc_lifted": False, "tray_out": True}
@@ -6112,14 +6140,14 @@ class TestCrashDiscDetection(unittest.TestCase):
         disc_stuck = state["disc_in_tray"] or state["disc_lifted"] or disc_in_closed
         self.assertFalse(disc_stuck, "Should not flag disc stuck when tray is open and empty")
 
-    def test_disc_on_open_tray(self):
+    def test_disc_on_open_tray(self) -> None:
         """Disc visible on ejected tray — disc stuck."""
         state = {"disc_available": False, "disc_in_tray": True,
                  "disc_lifted": False, "tray_out": True}
         disc_stuck = state["disc_in_tray"] or state["disc_lifted"]
         self.assertTrue(disc_stuck, "Should detect disc on open tray")
 
-    def test_disc_lifted(self):
+    def test_disc_lifted(self) -> None:
         """Disc held by gripper — disc stuck."""
         state = {"disc_available": False, "disc_in_tray": False,
                  "disc_lifted": True, "tray_out": True}
@@ -6128,7 +6156,7 @@ class TestCrashDiscDetection(unittest.TestCase):
 
 
 class TestStalePidDetection(unittest.TestCase):
-    def test_dead_pid(self):
+    def test_dead_pid(self) -> None:
         """A PID that doesn't exist should not be alive."""
         alive = False
         try:
@@ -6138,7 +6166,7 @@ class TestStalePidDetection(unittest.TestCase):
             pass
         self.assertFalse(alive)
 
-    def test_own_pid(self):
+    def test_own_pid(self) -> None:
         """Our own PID should be alive."""
         alive = False
         try:
@@ -6152,20 +6180,20 @@ class TestStalePidDetection(unittest.TestCase):
 class TestTimestampFormat(unittest.TestCase):
     """Regression: timestamp must be YYYY-MM-DD_HHMM.SS.mmm."""
 
-    def test_format_matches_pattern(self):
+    def test_format_matches_pattern(self) -> None:
         ts = _ts()
         # e.g. 2026-03-29_0329.45.123
         self.assertRegex(ts, r'^\d{4}-\d{2}-\d{2}_\d{4}\.\d{2}\.\d{3}$',
                          f"Timestamp {ts!r} does not match YYYY-MM-DD_HHMM.SS.mmm")
 
-    def test_milliseconds_zero_padded(self):
+    def test_milliseconds_zero_padded(self) -> None:
         # Force a datetime with microseconds < 1000 (i.e. ms=0) to check zero-padding
         import datetime as _dt
         dt = _dt.datetime(2026, 3, 29, 3, 29, 45, 0)
         ts = dt.strftime("%Y-%m-%d_%H%M.%S.") + f"{dt.microsecond // 1000:03d}"
         self.assertTrue(ts.endswith(".000"), f"Expected .000, got {ts!r}")
 
-    def test_milliseconds_are_three_digits(self):
+    def test_milliseconds_are_three_digits(self) -> None:
         import datetime as _dt
         dt = _dt.datetime(2026, 3, 29, 3, 29, 45, 123000)
         ts = dt.strftime("%Y-%m-%d_%H%M.%S.") + f"{dt.microsecond // 1000:03d}"
@@ -6175,12 +6203,12 @@ class TestTimestampFormat(unittest.TestCase):
 class TestStatusJsonCollector(unittest.TestCase):
     """Regression: _start_status_json_collector writes valid NDJSON."""
 
-    def test_writes_json_with_ts_and_hw(self):
+    def test_writes_json_with_ts_and_hw(self) -> None:
         import tempfile, json, time
 
         class _FakeNimbie:
-            def get_state(self, fatal=False):
-                return {"disc_available": False, "disc_in_tray": True,
+            def get_state(self, fatal: bool=False) -> NimbieState | None:
+                return {"raw": "", "disc_available": False, "disc_in_tray": True,
                         "disc_lifted": False, "tray_out": False}
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
@@ -6209,11 +6237,11 @@ class TestStatusJsonCollector(unittest.TestCase):
             except OSError:
                 pass
 
-    def test_hw_error_recorded_when_nimbie_fails(self):
+    def test_hw_error_recorded_when_nimbie_fails(self) -> None:
         import tempfile, json, time
 
         class _BrokenNimbie:
-            def get_state(self, fatal=False):
+            def get_state(self, fatal: bool=False) -> NimbieState | None:
                 raise RuntimeError("USB error")
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
@@ -6240,37 +6268,33 @@ class TestStatusJsonCollector(unittest.TestCase):
 class TestMonitorCommandParser(unittest.TestCase):
     """Regression: monitor command is registered in parser and subcommands set."""
 
-    def test_monitor_in_parser(self):
+    def test_monitor_in_parser(self) -> None:
         parser = build_parser()
         # Parse 'monitor' — should not raise
         args = parser.parse_args(["monitor"])
         self.assertEqual(args.command, "monitor")
 
-    def test_monitor_subcommand_hoisting(self):
+    def test_monitor_subcommand_hoisting(self) -> None:
         """monitor must be in the subcommands set so global flags are hoisted."""
         # Simulate the hoisting logic used in main()
         subcommands = {"load", "eject", "reject", "unmount", "status",
                        "next", "batch", "reset", "cancel", "monitor"}
         self.assertIn("monitor", subcommands)
 
-    def test_monitor_help_content(self):
+    def test_monitor_help_content(self) -> None:
         """monitor --help description must mention the status-log file, CTRL+C, and no-USB guarantee."""
         parser = build_parser()
-        sub_actions = [a for a in parser._subparsers._group_actions
-                       if hasattr(a, '_name_parser_map')]
-        monitor_parser = sub_actions[0]._name_parser_map["monitor"]
+        monitor_parser = subcommand_parsers(parser)["monitor"]
         desc = (monitor_parser.description or "") + (monitor_parser.epilog or "")
         self.assertIn("status-log.json", desc, "description should name the status log file")
         self.assertIn("CTRL+C", desc, "description should mention CTRL+C to stop")
         self.assertIn("no USB", desc, "description should mention no USB calls (safe to run alongside batch)")
 
-    def test_help_subcommand_shows_description_not_usage(self):
+    def test_help_subcommand_shows_description_not_usage(self) -> None:
         """--help batch output must contain the description and NOT the usage line."""
         import io, sys as _sys
         parser = build_parser()
-        sub_actions = [a for a in parser._subparsers._group_actions
-                       if hasattr(a, '_name_parser_map')]
-        subparser = sub_actions[0]._name_parser_map["batch"]
+        subparser = subcommand_parsers(parser)["batch"]
         # Simulate what main() does for --help batch
         buf = io.StringIO()
         old_stdout = _sys.stdout
@@ -6295,133 +6319,132 @@ class TestMonitorCommandParser(unittest.TestCase):
 class TestCommandHelpDescriptions(unittest.TestCase):
     """Regression: all commands have proper --help descriptions and global epilog."""
 
-    def _get_subparser(self, name):
+    def _get_subparser(self, name: str):
         parser = build_parser()
-        sub_actions = [a for a in parser._subparsers._group_actions
-                       if hasattr(a, '_name_parser_map')]
-        return sub_actions[0]._name_parser_map[name]
+        return subcommand_parsers(parser)[name]
 
-    def test_load_has_description_and_epilog(self):
+    def test_load_has_description_and_epilog(self) -> None:
         p = self._get_subparser("load")
         self.assertTrue(p.description and len(p.description) > 20)
-        self.assertIn("--config", p.epilog)
+        self.assertIn("--config", p.epilog or "")
 
-    def test_eject_has_description_and_epilog(self):
+    def test_eject_has_description_and_epilog(self) -> None:
         p = self._get_subparser("eject")
         self.assertTrue(p.description and len(p.description) > 20)
-        self.assertIn("--config", p.epilog)
+        self.assertIn("--config", p.epilog or "")
 
-    def test_status_has_description_and_epilog(self):
+    def test_status_has_description_and_epilog(self) -> None:
         p = self._get_subparser("status")
         self.assertTrue(p.description and len(p.description) > 20)
-        self.assertIn("--config", p.epilog)
+        self.assertIn("--config", p.epilog or "")
 
-    def test_reset_has_exit_bootloader_flag(self):
+    def test_reset_has_exit_bootloader_flag(self) -> None:
         p = self._get_subparser("reset")
         flag_names = [a.option_strings for a in p._actions]
         flat = [s for opts in flag_names for s in opts]
         self.assertIn("--exit-bootloader", flat)
         self.assertIn("--diagnostics", flat)
 
-    def test_next_has_use_loaded_flag(self):
+    def test_next_has_use_loaded_flag(self) -> None:
         p = self._get_subparser("next")
         flag_names = [a.option_strings for a in p._actions]
         flat = [s for opts in flag_names for s in opts]
         self.assertIn("--use-loaded", flat)
 
-    def test_batch_has_use_loaded_flag(self):
+    def test_batch_has_use_loaded_flag(self) -> None:
         p = self._get_subparser("batch")
         flag_names = [a.option_strings for a in p._actions]
         flat = [s for opts in flag_names for s in opts]
         self.assertIn("--use-loaded", flat)
 
-    def test_next_epilog_has_global_options(self):
+    def test_next_epilog_has_global_options(self) -> None:
         p = self._get_subparser("next")
-        self.assertIn("--config", p.epilog)
-        self.assertIn("--dry", p.epilog)
-        self.assertIn("--debug", p.epilog)
+        self.assertIn("--config", p.epilog or "")
+        self.assertIn("--dry", p.epilog or "")
+        self.assertIn("--debug", p.epilog or "")
 
-    def test_batch_epilog_has_global_options(self):
+    def test_batch_epilog_has_global_options(self) -> None:
         p = self._get_subparser("batch")
-        self.assertIn("--config", p.epilog)
-        self.assertIn("--dry", p.epilog)
-        self.assertIn("--debug", p.epilog)
+        self.assertIn("--config", p.epilog or "")
+        self.assertIn("--dry", p.epilog or "")
+        self.assertIn("--debug", p.epilog or "")
 
-    def test_eject_has_force_flag(self):
+    def test_eject_has_force_flag(self) -> None:
         p = self._get_subparser("eject")
         flag_names = [s for a in p._actions for s in a.option_strings]
         self.assertIn("--force", flag_names)
 
-    def test_reject_has_force_flag(self):
+    def test_reject_has_force_flag(self) -> None:
         p = self._get_subparser("reject")
         flag_names = [s for a in p._actions for s in a.option_strings]
         self.assertIn("--force", flag_names)
 
-    def test_eject_description_mentions_force_recovery(self):
+    def test_eject_description_mentions_force_recovery(self) -> None:
         """eject --help must explain the --force flag for cam-wheel clamp recovery."""
         p = self._get_subparser("eject")
-        self.assertIn("--force", p.description)
-        self.assertIn("cam wheel", p.description)
+        self.assertIn("--force", p.description or "")
+        self.assertIn("cam wheel", p.description or "")
 
-    def test_reject_description_mentions_force_recovery(self):
+    def test_reject_description_mentions_force_recovery(self) -> None:
         """reject --help must explain the --force flag for cam-wheel clamp recovery."""
         p = self._get_subparser("reject")
-        self.assertIn("--force", p.description)
-        self.assertIn("cam wheel", p.description)
+        self.assertIn("--force", p.description or "")
+        self.assertIn("cam wheel", p.description or "")
+
+
+class _ScriptedNimbie(NimbieDevice):
+    """A NimbieDevice answering each command from a script and GET_STATE from a fixed state: no USB."""
+
+    def __init__(self, responses: list[list[str]], disc_lifted: bool) -> None:
+        super().__init__()
+        self.responses = list(responses)
+        self.state: NimbieState = {"raw": "", "disc_lifted": disc_lifted, "disc_in_tray": False,
+                                   "disc_available": False, "tray_out": False}
+
+    def send_and_read(self, cmd_tuple: tuple[int, ...], description: str="", timeout: int=3000,
+                      max_reads: int=20, wait_for_at: bool=False) -> list[str]:
+        return self.responses.pop(0) if self.responses else []
+
+    @overload
+    def get_state(self, fatal: Literal[True]=True) -> NimbieState: ...
+    @overload
+    def get_state(self, fatal: bool) -> NimbieState | None: ...
+    def get_state(self, fatal: bool=True) -> NimbieState | None:
+        return self.state
+
+    def poll_state(self, condition_fn: Callable[[NimbieState], bool], description: str, timeout: float=30,
+                   interval: float=0.5) -> NimbieState:
+        return self.state
 
 
 class TestLiftDiscAt_S03Recovery(unittest.TestCase):
     """lift_disc() must return True when firmware says AT+S03 (disc already in gripper),
     even if the disc_lifted sensor bit reads False (sensor lies at top clamp position)."""
 
-    def _make_nimbie_with_responses(self, send_responses, state_disc_lifted=False):
-        """Build a NimbieDevice with faked _send_and_read and get_state."""
-        import types
+    def _make_nimbie_with_responses(self, send_responses: list[list[str]],
+                                    state_disc_lifted: bool=False) -> NimbieDevice:
+        """Build a NimbieDevice that answers from send_responses and a fixed state: no USB."""
+        return _ScriptedNimbie(send_responses, state_disc_lifted)
 
-        nimbie = object.__new__(NimbieDevice)
-        nimbie._usb_lock = threading.Lock()
-        nimbie.dev = object()   # non-None so _send_command doesn't abort
-
-        call_count = {"n": 0}
-        resp_list = list(send_responses)
-
-        def fake_send_and_read(_self, _cmd, _label, **_kw):
-            idx = call_count["n"]
-            call_count["n"] += 1
-            if idx < len(resp_list):
-                return resp_list[idx]
-            return []
-
-        def fake_get_state(_self, fatal=True):  # noqa: ARG001
-            return {"disc_lifted": state_disc_lifted, "disc_in_tray": False,
-                    "disc_available": False, "tray_out": False}
-
-        nimbie._send_and_read = types.MethodType(fake_send_and_read, nimbie)
-        nimbie.get_state      = types.MethodType(fake_get_state, nimbie)
-        return nimbie
-
-    def test_at_s03_with_disc_lifted_true_returns_true(self):
+    def test_at_s03_with_disc_lifted_true_returns_true(self) -> None:
         """AT+S03 + disc_lifted=True → True (already in gripper, normal case)."""
         nimbie = self._make_nimbie_with_responses([[AT_DROPPER_ERR]], state_disc_lifted=True)
         result = NimbieDevice.lift_disc(nimbie)
         self.assertTrue(result)
 
-    def test_at_s03_with_disc_lifted_false_returns_true(self):
+    def test_at_s03_with_disc_lifted_false_returns_true(self) -> None:
         """AT+S03 + disc_lifted=False → True (sensor lie after crash — treat as in gripper)."""
         nimbie = self._make_nimbie_with_responses([[AT_DROPPER_ERR]], state_disc_lifted=False)
         result = NimbieDevice.lift_disc(nimbie)
         self.assertTrue(result)
 
-    def test_at_ok_returns_true(self):
+    def test_at_ok_returns_true(self) -> None:
         """AT+O (success) path still works."""
         nimbie = self._make_nimbie_with_responses([[AT_OK]])
-        # _poll_state must exist; stub it to do nothing
-        import types
-        nimbie._poll_state = types.MethodType(lambda s, fn, label, timeout=10: None, nimbie)
         result = NimbieDevice.lift_disc(nimbie)
         self.assertTrue(result)
 
-    def test_at_no_disc_returns_false(self):
+    def test_at_no_disc_returns_false(self) -> None:
         """AT+S00 (no disc in tray) → False."""
         nimbie = self._make_nimbie_with_responses([[AT_NO_DISC]])
         result = NimbieDevice.lift_disc(nimbie)
@@ -6431,7 +6454,7 @@ class TestLiftDiscAt_S03Recovery(unittest.TestCase):
 class TestCheckExistingDir(unittest.TestCase):
     """_check_existing_dir() must correctly classify ok / skip / overwrite."""
 
-    def _make_dir(self, tmpdir, files):
+    def _make_dir(self, tmpdir: str, files: dict[str, int]) -> str:
         """Create files in tmpdir with given sizes (dict name→bytes). Returns path."""
         import tempfile, os
         d = tempfile.mkdtemp(dir=tmpdir)
@@ -6440,12 +6463,12 @@ class TestCheckExistingDir(unittest.TestCase):
                 f.write(b"\x00" * size)
         return d
 
-    def test_dir_does_not_exist(self):
+    def test_dir_does_not_exist(self) -> None:
         """Non-existent dir → ok (proceed normally)."""
         action, _ = _check_existing_dir("/tmp/__nimbie_nonexistent_12345__", 1000)
         self.assertEqual(action, "ok")
 
-    def test_same_size_no_force_skip(self):
+    def test_same_size_no_force_skip(self) -> None:
         """Dir exists with same byte count and no --force → skip."""
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
@@ -6455,7 +6478,7 @@ class TestCheckExistingDir(unittest.TestCase):
             self.assertEqual(action, "skip")
             self.assertIn("already read", reason)
 
-    def test_same_size_with_force_overwrite(self):
+    def test_same_size_with_force_overwrite(self) -> None:
         """Dir exists with same byte count but --force → overwrite."""
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
@@ -6464,7 +6487,7 @@ class TestCheckExistingDir(unittest.TestCase):
             self.assertEqual(action, "overwrite")
             self.assertIn("--force", reason)
 
-    def test_different_size_no_force_overwrite(self):
+    def test_different_size_no_force_overwrite(self) -> None:
         """Dir exists but sizes differ (partial read) → overwrite without --force."""
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
@@ -6473,7 +6496,7 @@ class TestCheckExistingDir(unittest.TestCase):
             self.assertEqual(action, "overwrite")
             self.assertIn("sizes differ", reason)
 
-    def test_source_size_zero_overwrite(self):
+    def test_source_size_zero_overwrite(self) -> None:
         """Source size unknown (0) → cannot verify → overwrite."""
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
@@ -6482,7 +6505,7 @@ class TestCheckExistingDir(unittest.TestCase):
             self.assertEqual(action, "overwrite")
             self.assertIn("unknown", reason)
 
-    def test_skip_reason_mentions_force(self):
+    def test_skip_reason_mentions_force(self) -> None:
         """Skip reason must tell user how to force overwrite."""
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
@@ -6494,7 +6517,7 @@ class TestCheckExistingDir(unittest.TestCase):
 class TestVerifyDiscRead(unittest.TestCase):
     """_verify_disc_read() must correctly detect complete vs incomplete reads."""
 
-    def _make_dir(self, tmpdir, files):
+    def _make_dir(self, tmpdir: str, files: dict[str, int]) -> str:
         """Create files in tmpdir with given sizes (dict name→bytes). Returns path."""
         import tempfile
         d = tempfile.mkdtemp(dir=tmpdir)
@@ -6503,12 +6526,12 @@ class TestVerifyDiscRead(unittest.TestCase):
                 f.write(b"\x00" * size)
         return d
 
-    def test_nonexistent_dir_fails(self):
+    def test_nonexistent_dir_fails(self) -> None:
         ok, reason = _verify_disc_read("/mnt/DVD", "/tmp/__nimbie_nonexistent__", 0)
         self.assertFalse(ok)
         self.assertIn("does not exist", reason)
 
-    def test_empty_dir_fails(self):
+    def test_empty_dir_fails(self) -> None:
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             d = os.path.join(tmp, "emptydir")
@@ -6517,7 +6540,7 @@ class TestVerifyDiscRead(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("empty", reason)
 
-    def test_non_strict_nonempty_passes(self):
+    def test_non_strict_nonempty_passes(self) -> None:
         """Non-strict (transcoding): non-empty output dir is sufficient."""
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
@@ -6525,7 +6548,7 @@ class TestVerifyDiscRead(unittest.TestCase):
             ok, _ = _verify_disc_read(None, d, 10000, strict=False)
             self.assertTrue(ok)
 
-    def test_strict_no_mount_complete_by_source_size(self):
+    def test_strict_no_mount_complete_by_source_size(self) -> None:
         """Strict, no mount: written >= 97% of source_size → pass."""
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
@@ -6533,7 +6556,7 @@ class TestVerifyDiscRead(unittest.TestCase):
             ok, _ = _verify_disc_read(None, d, 10000, strict=True)
             self.assertTrue(ok)
 
-    def test_strict_no_mount_incomplete_by_source_size(self):
+    def test_strict_no_mount_incomplete_by_source_size(self) -> None:
         """Strict, no mount: written < 97% of source_size → fail."""
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
@@ -6542,7 +6565,7 @@ class TestVerifyDiscRead(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("Incomplete", reason)
 
-    def test_strict_no_source_size_passes(self):
+    def test_strict_no_source_size_passes(self) -> None:
         """Strict, no mount, source_size=0 (unknown) → pass (cannot verify)."""
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
@@ -6550,7 +6573,7 @@ class TestVerifyDiscRead(unittest.TestCase):
             ok, _ = _verify_disc_read(None, d, 0, strict=True)
             self.assertTrue(ok)
 
-    def test_result_file_has_pid_column(self):
+    def test_result_file_has_pid_column(self) -> None:
         """Result file lines must start with PID as first field."""
         import tempfile
         with tempfile.NamedTemporaryFile(suffix=".result", delete=False) as tf:
@@ -6573,7 +6596,7 @@ class TestVerifyDiscRead(unittest.TestCase):
         finally:
             os.unlink(rf)
 
-    def test_result_file_fail_reason_appended(self):
+    def test_result_file_fail_reason_appended(self) -> None:
         """Failed disc entries must include fail_reason in brackets."""
         import tempfile
         with tempfile.NamedTemporaryFile(suffix=".result", delete=False) as tf:
@@ -6889,7 +6912,7 @@ def _run_tests(pattern: str | None) -> NoReturn:
     sys.exit(1 if failed else 0)
 
 
-def _fmt_status_json_line(entry):
+def _fmt_status_json_line(entry: dict[str, Any]) -> str:
     """Format one status-log.json entry as a compact human-readable line.
 
     Shared by cmd_monitor (live stream) and cmd_status (tail section).
@@ -6904,7 +6927,7 @@ def _fmt_status_json_line(entry):
     except Exception:
         ts_str = ts_raw
 
-    def _b(v):
+    def _b(v: object) -> str:
         return "■" if v else "□"
 
     hw = entry.get("hw", {})
@@ -6937,7 +6960,7 @@ def _fmt_status_json_line(entry):
     return "".join(parts)
 
 
-def cmd_monitor(_nimbie, _config, args):
+def cmd_monitor(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, args: argparse.Namespace) -> None:
     """Read the status-log.json written by batch/next and display it in real time.
 
     No USB calls — reads the file the batch collector thread already writes.
@@ -6989,7 +7012,7 @@ def cmd_monitor(_nimbie, _config, args):
         pass
 
     # ── status block helper ───────────────────────────────────────────────────
-    def _print_status_block():
+    def _print_status_block() -> None:
         """Print a compact status summary from the BatchStatus file."""
         sf = BatchStatus.read_file()
         if not sf:
@@ -7105,7 +7128,7 @@ Variables in [naming] ({{VAR}} syntax in --prefix, --name, --postfix):
   {{DATE}}        — current date as YYYY-MM-DD"""
 
 
-def cmd_config(nimbie, config, args):
+def cmd_config(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
     """Show config file documentation and variable reference."""
     config_path = find_config_file(getattr(args, "config", None))
     if config_path:
@@ -7116,19 +7139,27 @@ def cmd_config(nimbie, config, args):
     msg(CONFIG_VARS_HELP)
 
 
-def cmd_help(nimbie, config, args):
+def cmd_help(_nimbie: NimbieDevice | None, config: configparser.ConfigParser | None, args: argparse.Namespace) -> None:
     """Show help — main help or help for a specific command."""
     topic = getattr(args, "topic", None)
     if topic:
         parser = build_parser()
-        for action in parser._subparsers._group_actions:
-            if hasattr(action, "_name_parser_map") and topic in action._name_parser_map:
-                action._name_parser_map[topic].print_help()
-                return
+        subparser = subcommand_parsers(parser).get(topic)
+        if subparser is not None:
+            subparser.print_help()
+            return
         # Unknown topic — show main help
         parser.print_help()
     else:
         build_parser().print_help()
+
+
+def subcommand_parsers(parser: argparse.ArgumentParser) -> dict[str, argparse.ArgumentParser]:
+    """The parser of each subcommand of parser, by name; empty when it has none."""
+    for action in parser._actions:  # pyright: ignore[reportPrivateUsage] -- argparse lists its subcommands nowhere public
+        if isinstance(action, argparse._SubParsersAction):  # pyright: ignore[reportPrivateUsage] -- same
+            return cast("argparse._SubParsersAction[argparse.ArgumentParser]", action).choices  # pyright: ignore[reportPrivateUsage] -- same
+    return {}
 
 
 def build_parser():
@@ -7238,10 +7269,8 @@ GLOBAL OPTIONS (place before or after subcommand):
     sub = parser.add_subparsers(dest="command", title="commands",
                                 metavar="<command>", parser_class=_HelpfulParser)
     # Hide the subparsers group from help: description already has the grouped table.
-    try:
+    if parser._subparsers is not None:
         parser._action_groups.remove(parser._subparsers)
-    except (ValueError, AttributeError):
-        pass
 
     for _alias in ("open-tray", "open"):
         _p = sub.add_parser(_alias, formatter_class=_NimbieFormatter,
@@ -7739,7 +7768,7 @@ per test as it ends; rc 0 only when every test passed.
     return parser
 
 
-def main():
+def main() -> None:
     global verbose, debug, deepdebug, dry_run
 
     signal.signal(signal.SIGINT, signal_handler)
@@ -7766,7 +7795,7 @@ def main():
         "--version": "version", "-v": "version",
         "--create-config": "create-config",
     }
-    new_argv = []
+    new_argv: list[str] = []
     seen_subcmd = False
     for arg in argv:
         if not seen_subcmd and arg in _all_subcommands:
@@ -7784,7 +7813,7 @@ def main():
     # 3. Convert --<subcommand> to <subcommand> before the first subcommand
     #    (e.g. --batch → batch, --pause → pause). Excludes --config (global flag).
     _skip_double_dash = {"config"}
-    new_argv = []
+    new_argv: list[str] = []
     seen_subcmd = False
     for arg in argv:
         if not seen_subcmd and arg in _all_subcommands:
@@ -7797,7 +7826,7 @@ def main():
     argv = new_argv
 
     # 3. Expand -DD/-DDD/... → --deepdbg (any -D repeated 2+ times)
-    expanded = []
+    expanded: list[str] = []
     for arg in argv:
         if re.match(r'^-D{2,}$', arg):
             expanded.append("--deepdbg")
@@ -7808,8 +7837,8 @@ def main():
     # 4. Hoist global flags before the subcommand so argparse sees them first
     global_flags = {"-D", "-V", "--debug", "--verbose", "--dry", "--deepdbg", "-DD",
                     "-L", "--log", "-c", "--config"}
-    hoisted = []
-    rest = []
+    hoisted: list[str] = []
+    rest: list[str] = []
     found_subcmd = False
     for arg in argv:
         if not found_subcmd and arg in _all_subcommands:
@@ -7938,8 +7967,7 @@ def main():
     # Status command: check for bootloader mode first — show that instead of failing to connect
     if args.command == "status":
         try:
-            import usb.core as _uc
-            if _uc.find(idVendor=BL_VID, idProduct=BL_PID) is not None:
+            if usb_find(BL_VID, BL_PID) is not None:
                 cmd_status(None, config, args)
                 return
         except Exception:
@@ -8000,8 +8028,9 @@ def main():
         return
 
     # Create device
+    nimbie: NimbieDevice
     if dry_run:
-        nimbie = NimbieDeviceDryRun()
+        nimbie = NimbieDeviceDryRun()  # pyright: ignore[reportAssignmentType] -- the stub has load's and eject's methods only; the other commands fail under --dry (a filed bug)
     else:
         vid = int(config.get("nimbie", "vid"), 16)
         pid = int(config.get("nimbie", "pid"), 16)
