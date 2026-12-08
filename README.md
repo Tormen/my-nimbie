@@ -140,6 +140,7 @@ my-nimbie batch readdvd --target-dir /Volumes/ext-data/
 | `-v, --verbose` | Verbose output |
 | `-D, --debug` | Debug output; `-DD` or `--deepdbg` for deep debug |
 | `--run-tests [FILTER]` | Run the built-in tests whose title (`Class.method`) holds FILTER, all without one; TAP output (no hardware needed) |
+| `--run-tests --titles FILE` / `--list` | Run exactly the titles FILE names, one per line / print `title TAB method` per test -- what `my-rollout gate` asks; `my-nimbie.py.tests.links` links the tests that run the tool as a program to the functions they exercise |
 
 ### Batch/Next Options
 
@@ -263,8 +264,19 @@ Available variables in commands (`$VAR` or `${VAR}` syntax):
     load_settle_time = 5        # seconds after loading before mount check
     mount_timeout = 60          # seconds to wait for disc to mount
     poll_interval = 2           # seconds between mount-point polls
-    result_file = /tmp/my-nimbie.result
+    # result_file = $DATA_BASE_DIR/<user>/my-nimbie/result   (unset: that path)
 ```
+
+## State and log files
+
+Every state file lives in `$DATA_BASE_DIR/<user>/my-nimbie/` (mode 700): `status`,
+`progress`, `command`, `cmd-child.pid`, `monitor.pid`, `pause`, `result`,
+`status-log.json`; the log (`-L`) is `$LOG_BASE_DIR/<user>/my-nimbie.log`. Both bases
+come from `/LINKS/default/site.conf` (`DATA_BASE_DIR`, `LOG_BASE_DIR`); without it
+they are `/var/db` and `/var/log`. `<user>` is the user my-nimbie runs as.
+A missing `<base>/<user>` stops the run with ERROR 068 and the one root command that
+makes it (`install -d -m 700 -o <user> <dir>`). `result_file`, `status_json` and
+`log_file` in `[batch]` still override their path.
 
 ---
 
@@ -313,14 +325,10 @@ my-nimbie status
 # Send SIGUSR1 for live status dump to stderr
 kill -USR1 <pid>
 
-# Machine-readable status file
-cat /tmp/my-nimbie.status
-
-# Copy progress (updated in real time)
-cat /tmp/my-nimbie.progress
-
-# Per-disc result log
-cat /tmp/my-nimbie.result
+# in $DATA_BASE_DIR/<user>/my-nimbie/ (see "State and log files"):
+cat status      # machine-readable status
+cat progress    # copy progress (updated in real time)
+cat result      # per-disc result log
 ```
 
 The status file contains key=value pairs: `state`, `mode`, `pid`, `flavor`,
@@ -1274,7 +1282,7 @@ Record the result here.
 
 **Also check:** The monitor now logs the full raw state string to the JSON log
 (`"raw": "0100001xx"`). If the ERROR LED is on while the monitor is running, the
-raw string will be captured automatically in `/tmp/my-nimbie.status-log.json`.
+raw string will be captured automatically in `$DATA_BASE_DIR/<user>/my-nimbie/status-log.json`.
 
 ---
 

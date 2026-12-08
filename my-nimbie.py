@@ -9,15 +9,14 @@ batch disc processing with configurable commands (e.g. my-handbrake).
 # outside the venv, on whatever python3 is first on the PATH.
 from __future__ import annotations
 
-# __version__ names the release these bytes are BASED on -- only a release
-# commit sets it.  SCRIPT_COMMIT is the commit this file was released from and
-# SCRIPT_RELEASE what `git describe --tags --long` said then (<nearest
-# tag>-<commits since it>-g<short sha>); both are written by
-# `my-nimbie stamp-version`, so a copy without a .git beside it can still say
-# what it is.
-__version__ = "v2.2"
-SCRIPT_COMMIT = "9009705"
-SCRIPT_RELEASE = "v2.2-16-g9009705"
+from typing import Final
+
+# SCRIPT_VERSION names the release these bytes are BASED on, SCRIPT_COMMIT the
+# commit that release builds on; `my-rollout release my-nimbie` sets both, in
+# the release commit, so a copy with no git beside it still says what it is.
+# Commits since a release are counted by my-rollout, not here.
+SCRIPT_VERSION: Final = "v2.2"
+SCRIPT_COMMIT: Final = "9009705"
 __copyleft__ = "Copyleft (ↄ) 2026 Tormen <tormen@mail.ch>"
 __license__ = "All rights reversed."
 
@@ -41,122 +40,14 @@ def _script_build_id() -> str:
         return "unknown"
 
 
-def _script_describe() -> str:
-    """git's own `describe --tags --long`, else the stamped value.  Git first:
-    in a checkout it is exact at every moment, while the stamp is written
-    BEFORE the release is tagged and so lags one release step.  A copy with no
-    git beside it has only the stamp."""
-    try:
-        r = subprocess.run(
-            ["git", "-c", "safe.directory=*", "-C",
-             os.path.dirname(os.path.realpath(__file__)),
-             "describe", "--tags", "--long"],
-            capture_output=True, text=True, timeout=5)
-        if r.returncode == 0 and r.stdout.strip():
-            desc = r.stdout.strip()
-            # describe answers about WHERE this file sits, not about what it
-            # is: a copy dropped in a foreign repo gets THAT repo's tags
-            # (/LINKS/global is one, and it holds the copies my-rollout
-            # promotes).  The stamped commit is the proof -- a repo that does
-            # not have it is not this tool's repo.
-            if SCRIPT_COMMIT:
-                own = subprocess.run(
-                    ["git", "-c", "safe.directory=*", "-C", os.path.dirname(os.path.realpath(__file__)),
-                     "cat-file", "-e", f"{SCRIPT_COMMIT}^{{commit}}"],
-                    capture_output=True, text=True, timeout=5)
-                if own.returncode != 0:
-                    return SCRIPT_RELEASE if SCRIPT_COMMIT else ""
-            return desc
-    except (OSError, subprocess.SubprocessError):
-        pass
-    # The stamp is a PAIR, written together: without SCRIPT_COMMIT there is
-    # no stamp to fall back to, and a lone SCRIPT_RELEASE would be a release
-    # claim nothing backs -- an unstamped file says so.
-    return SCRIPT_RELEASE if SCRIPT_COMMIT else ""
-
-
 def _script_version_string() -> str:
-    """What these bytes are: the release they are based on, whether they ARE
-    it, and the id of the bytes themselves.
+    """What these bytes are: the release they are based on, the commit that
+    release builds on, and the id of the bytes themselves.
 
-        my-nimbie v2.2 (v2.2-0-gbf287af: the v2.2 tag, build 1a2b3c4d5e6f)
-        my-nimbie v2.2+8 (v2.2-8-gbf287af: 8 commit(s) past v2.2, unreleased,
-                          build 1a2b3c4d5e6f)
+        my-nimbie v2.2 (commit 9009705, build 1a2b3c4d5e6f)
     """
-    build = _script_build_id()
-    desc = _script_describe()
-    head, _sep, sha = desc.rpartition("-g")
-    tag, _sep2, count = head.rpartition("-")
-    if sha and tag and count.isdigit():
-        n = int(count)
-        if n == 0:
-            return f"my-nimbie {__version__} ({desc}: the {tag} tag, build {build})"
-        return (f"my-nimbie {__version__}+{n} ({desc}: {n} commit(s) past {tag}, "
-                f"unreleased, build {build})")
-    if SCRIPT_COMMIT:
-        return f"my-nimbie {__version__} (commit {SCRIPT_COMMIT}, build {build})"
-    return f"my-nimbie {__version__} (build {build}, unstamped)"
+    return f"my-nimbie {SCRIPT_VERSION} (commit {SCRIPT_COMMIT}, build {_script_build_id()})"
 
-
-def _stamp_version() -> None:
-    """Record HEAD and git's describe string in this file, then AMEND the
-    commit they belong to, so the released bytes carry them.  Run it after
-    committing and BEFORE pushing -- the amend rewrites the commit -- and tag
-    afterwards, or the tag lands on the commit the amend replaced.  The
-    stamped sha lags HEAD by one: a commit cannot contain its own sha."""
-    import re as _re
-    import tempfile
-    self_path = os.path.realpath(__file__)
-    here = os.path.dirname(self_path)
-    rel = os.path.basename(self_path)
-
-    def git(*a: str):
-        return subprocess.run(["git", "-C", here, *a], capture_output=True, text=True)
-
-    if git("rev-parse", "--git-dir").returncode != 0:
-        err("001", "stamp-version: not a git checkout -- nothing to stamp.")
-    sha = git("rev-parse", "--short", "HEAD").stdout.strip()
-    if not sha:
-        err("002", "stamp-version: no commit to stamp from.")
-    if (git("rev-parse", "--abbrev-ref", "@{upstream}").returncode == 0
-            and git("merge-base", "--is-ancestor", "HEAD", "@{upstream}").returncode == 0):
-        err("003", "stamp-version: HEAD is already pushed -- amending it would rewrite published history. "
-             "Commit, stamp, THEN push.")
-    # The repo may be SHARED -- other sessions commit here too -- and an amend
-    # rewrites whatever HEAD happens to be.  Stamp only the commit that
-    # carries THIS file: if HEAD does not touch it, HEAD is someone else's.
-    if not git("show", "--name-only", "--format=", "HEAD", "--", rel).stdout.strip():
-        err("004", "stamp-version: HEAD does not touch this file -- it is not this file's commit "
-             "(commit it first; in a shared repo the amend would rewrite someone else's).")
-    staged = git("diff", "--cached", "--name-only").stdout.split()
-    if staged:
-        err("005", f"stamp-version: something is staged -- the amend would fold it in: {' '.join(staged)}")
-    if git("diff", "--quiet", "--", rel).returncode != 0:
-        err("006", "stamp-version: this script has uncommitted edits -- commit them first.")
-
-    desc = git("describe", "--tags", "--long").stdout.strip()
-    with open(self_path) as f:
-        src = f.read()
-    new_src, n1 = _re.subn(r'^SCRIPT_COMMIT\s*=.*$', f'SCRIPT_COMMIT = "{sha}"',
-                           src, count=1, flags=_re.MULTILINE)
-    new_src, n2 = _re.subn(r'^SCRIPT_RELEASE\s*=.*$', f'SCRIPT_RELEASE = "{desc}"',
-                           new_src, count=1, flags=_re.MULTILINE)
-    if n1 != 1 or n2 != 1:
-        err("007", "stamp-version: could not find the stamp lines.")
-    fd, tmp = tempfile.mkstemp(dir=here, prefix=".my-nimbie.stamp.")
-    try:
-        with os.fdopen(fd, "w") as f:
-            f.write(new_src)
-        shutil.copymode(self_path, tmp)
-        os.replace(tmp, self_path)
-    except OSError as e:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        err("008", f"stamp-version: could not install the stamped file: {e}")
-    if git("add", "--", rel).returncode != 0 or git("commit", "--amend", "--no-edit").returncode != 0:
-        err("009", "stamp-version: git add/amend failed.")
-    print(f"stamped SCRIPT_COMMIT={sha} SCRIPT_RELEASE={desc or '<no tag yet>'} -- "
-          f"HEAD is now {git('rev-parse', '--short', 'HEAD').stdout.strip()}")
 
 # ---------------------------------------------------------------------------
 # Venv bootstrap: ensure we run inside a venv with pyusb installed.
@@ -293,7 +184,7 @@ _my-nimbie() {
         '(-V --verbose)'{-V,--verbose}'[Verbose output]'
         '(-D --debug)'{-D,--debug}'[Debug output; -DD for deep debug]'
         '--deepdbg[Deep debug (same as -DD)]'
-        '(-L --log)'{-L,--log}'[Tee all output to log file (default: /tmp/my-nimbie.log; auto with -D)]::file:_files'
+        '(-L --log)'{-L,--log}'[Tee all output to log file (default: $LOG_BASE_DIR/<user>/my-nimbie.log; auto with -D)]::file:_files'
         '(-h --help)'{-h,--help}'[Show help message]'
         '1:command:->cmd'
         '*::arg:->args'
@@ -511,9 +402,7 @@ DEFAULT_CONFIG = {
         "load_settle_time": "5",
         "mount_timeout":   "60",
         "poll_interval":   "2",
-        "result_file":     "/tmp/my-nimbie.result",
-        "status_json":     "/tmp/my-nimbie.status-log.json",
-        "log_file":        "/tmp/my-nimbie.log",
+        # result_file, status_json, log_file: unset means the state paths, set_state_paths()
     },
 }
 
@@ -550,7 +439,7 @@ def site_conf_text(path: str) -> str | None:
         return None
 
 
-def read_site(path: str = SITE_CONF) -> Site:
+def read_site(path: str) -> Site:
     """The site's values from the site file, read before the tool's config;
     the neutral ones (Site()) when it is plainly not there.  The file is
     PARSED -- plain KEY="value" lines, the form a shell tool sources and
@@ -629,18 +518,60 @@ CONFIG_SEARCH_ORDER_HELP = f"""\
   {SITE_CONF}, when there, is read first: it gives CONFIG_SEARCH_DIR
   (not searched without the file). There but unreadable: an error."""
 
-STATUS_FILE = "/tmp/my-nimbie.status"
-PROGRESS_FILE = "/tmp/my-nimbie.progress"
-COMMAND_FILE = "/tmp/my-nimbie.command"
-CMD_CHILD_PID_FILE = "/tmp/my-nimbie.cmd-child.pid"  # PID of active on_load subprocess
-MONITOR_PID_FILE = "/tmp/my-nimbie.monitor.pid"      # PID of running monitor process
-PAUSE_FILE = "/tmp/my-nimbie.pause"                  # Pause flag: exists → batch/next paused
-DEFAULT_LOGFILE = "/tmp/my-nimbie.log"               # Default log file for -L / --log
-DEFAULT_RESULT_FILE = "/tmp/my-nimbie.result"
-DEFAULT_STATUS_JSON = "/tmp/my-nimbie.status-log.json"
-# The live state files above, by name: --run-tests points each into a scratch dir.
-STATE_PATH_NAMES: Final = ("STATUS_FILE", "PROGRESS_FILE", "COMMAND_FILE", "CMD_CHILD_PID_FILE", "MONITOR_PID_FILE",
-                           "PAUSE_FILE", "DEFAULT_LOGFILE", "DEFAULT_RESULT_FILE", "DEFAULT_STATUS_JSON")
+# The state files, by global name: their file name in the state dir,
+# <DATA_BASE_DIR>/<user>/my-nimbie/ -- kept across a reboot, which empties /tmp.
+STATE_FILES: Final = {
+    "STATUS_FILE": "status", "PROGRESS_FILE": "progress", "COMMAND_FILE": "command",
+    "CMD_CHILD_PID_FILE": "cmd-child.pid",   # PID of active on_load subprocess
+    "MONITOR_PID_FILE": "monitor.pid",       # PID of running monitor process
+    "PAUSE_FILE": "pause",                   # Pause flag: exists → batch/next paused
+    "DEFAULT_RESULT_FILE": "result", "DEFAULT_STATUS_JSON": "status-log.json"}
+STATE_DIR_HELP = "$DATA_BASE_DIR/<user>/my-nimbie"   # the same paths, as help names them
+LOG_FILE_HELP = "$LOG_BASE_DIR/<user>/my-nimbie.log"
+
+
+def state_paths(site: Site, user: str) -> dict[str, str]:
+    """Each state global's path for USER: the state files in
+    <DATA_BASE_DIR>/<user>/my-nimbie/, the log (DEFAULT_LOGFILE, for -L)
+    <LOG_BASE_DIR>/<user>/my-nimbie.log."""
+    state_dir = os.path.join(site.data_base_dir, user, "my-nimbie")
+    paths = {name: os.path.join(state_dir, base) for name, base in STATE_FILES.items()}
+    paths["DEFAULT_LOGFILE"] = os.path.join(site.log_base_dir, user, "my-nimbie.log")
+    return paths
+
+
+def set_state_paths(paths: dict[str, str]) -> None:
+    """Point the state globals at PATHS (from state_paths) and create the
+    state dir (700).  The user's own dirs under the bases are root's to
+    make: missing, it stops with the one root command that makes it."""
+    user_dirs = (os.path.dirname(os.path.dirname(paths["STATUS_FILE"])),
+                 os.path.dirname(paths["DEFAULT_LOGFILE"]))
+    for user_dir in user_dirs:
+        if not os.path.isdir(user_dir):
+            user = os.path.basename(user_dir)
+            err("068", f"'{user_dir}' is missing or cannot be looked at -- my-nimbie keeps "
+                f"its state and log under it.  As root, once:\n\n"
+                f"    install -d -m 700 -o {user} {user_dir}")
+    state_dir = os.path.dirname(paths["STATUS_FILE"])
+    try:
+        os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    except OSError as e:
+        err("069", f"cannot create '{state_dir}': {e.strerror} -- my-nimbie keeps its state "
+            f"there; its parent must be the user's own (install -d -m 700 -o <user> <parent>, as root).")
+    globals().update(paths)
+
+
+# Set by main from the site file (set_state_paths); until then the neutral site's.
+_NEUTRAL_STATE: Final = state_paths(Site(), pwd.getpwuid(os.getuid()).pw_name)
+STATUS_FILE = _NEUTRAL_STATE["STATUS_FILE"]
+PROGRESS_FILE = _NEUTRAL_STATE["PROGRESS_FILE"]
+COMMAND_FILE = _NEUTRAL_STATE["COMMAND_FILE"]
+CMD_CHILD_PID_FILE = _NEUTRAL_STATE["CMD_CHILD_PID_FILE"]
+MONITOR_PID_FILE = _NEUTRAL_STATE["MONITOR_PID_FILE"]
+PAUSE_FILE = _NEUTRAL_STATE["PAUSE_FILE"]
+DEFAULT_LOGFILE = _NEUTRAL_STATE["DEFAULT_LOGFILE"]
+DEFAULT_RESULT_FILE = _NEUTRAL_STATE["DEFAULT_RESULT_FILE"]
+DEFAULT_STATUS_JSON = _NEUTRAL_STATE["DEFAULT_STATUS_JSON"]
 
 # ---------------------------------------------------------------------------
 # Globals
@@ -1267,10 +1198,10 @@ def _setup_log_tee(logpath: str) -> None:
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
-def find_config_file(explicit_path: str | None = None, site_conf: str = SITE_CONF) -> str:
-    """Find config file. Explicit path > search paths.  The site file is
-    read first either way, so an unreadable one is never silently skipped."""
-    site = read_site(site_conf)
+def find_config_file(explicit_path: str | None, site: Site) -> str:
+    """Find config file. Explicit path > search paths.  SITE is read by
+    the caller first either way, so an unreadable one is never silently
+    skipped."""
     if explicit_path:
         if not os.path.isfile(explicit_path):
             err("015", f"Config file not found: {explicit_path}")
@@ -1433,16 +1364,16 @@ def generate_example_config():
     poll_interval = 2           # default: 2
 
     # Result log file — each disc result is appended as one line
-    result_file = /tmp/my-nimbie.result
+    # result_file = """ + STATE_DIR_HELP + """/result
 
     # Status JSON log — written continuously in -DD mode (one JSON object per line, NDJSON)
     # Each entry contains hardware state, batch progress, and progress info
-    # Read with: tail -f /tmp/my-nimbie.status-log.json | python3 -m json.tool
-    status_json = /tmp/my-nimbie.status-log.json
+    # Read with: tail -f <status_json> | python3 -m json.tool
+    # status_json = """ + STATE_DIR_HELP + """/status-log.json
 
     # Log file for -L / --log (tee of all stdout+stderr including subprocess output)
-    # Auto-enabled with -D / -DD.  Watch with: tail -f /tmp/my-nimbie.log
-    log_file = /tmp/my-nimbie.log
+    # Auto-enabled with -D / -DD.  Watch with: tail -f <log_file>
+    # log_file = """ + LOG_FILE_HELP + """
 """
 
 
@@ -6801,7 +6732,7 @@ class TestSiteConf(unittest.TestCase):
         self.assertEqual(config_search_paths(site)[:2],
                          [f"{self.farm}/my-nimbie.conf", f"{self.farm}/my-nimbie"])
         open(f"{self.farm}/my-nimbie", "w").close()
-        self.assertEqual(find_config_file(None, self.site), f"{self.farm}/my-nimbie")
+        self.assertEqual(find_config_file(None, read_site(self.site)), f"{self.farm}/my-nimbie")
 
     def test_offer_names_only_searched_paths_never_the_farm(self) -> None:
         for case in ("site", "offer-only", "none"):
@@ -6832,7 +6763,7 @@ class TestSiteConf(unittest.TestCase):
         os.chmod(self.site, 0)
         if os.access(self.site, os.R_OK):
             self.skipTest("running as root: mode 000 is still readable")
-        out = self._fails(lambda: find_config_file(self.site, self.site))
+        out = self._fails(lambda: find_config_file(self.site, read_site(self.site)))
         self.assertIn(f"cannot read '{self.site}'", out)
 
     def test_cannot_tell_is_an_error_absent_is_neutral(self) -> None:
@@ -6864,6 +6795,84 @@ class TestSiteConf(unittest.TestCase):
             self._write(f"CONFIG_SEARCH_DIR={value}")
             out = self._fails(lambda: read_site(self.site))
             self.assertIn("line 1: not a plain KEY=", out, value)
+
+
+class TestStatePaths(unittest.TestCase):
+    """The state files lived in /tmp/my-nimbie.*, which macOS empties at a
+    reboot: the cumulative disc results (/tmp/my-nimbie.result) go with
+    every restart.  They follow the site file now -- <DATA_BASE_DIR>/
+    <user>/my-nimbie/, the log <LOG_BASE_DIR>/<user>/my-nimbie.log -- the
+    neutral /var/db and /var/log without it; a user dir missing under a base
+    stops with the root command that makes it, never a fallback."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = self._tmp.name
+        self.site_conf = os.path.join(self.dir, "site.conf")
+        self._saved = {name: globals()[name] for name in [*STATE_FILES, "DEFAULT_LOGFILE"]}
+
+    def tearDown(self) -> None:
+        globals().update(self._saved)
+        self._tmp.cleanup()
+
+    def _fails(self, fn: Callable[[], object]) -> str:
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf), self.assertRaises(SystemExit):
+            fn()
+        return buf.getvalue()
+
+    def test_site_file_moves_every_state_file_out_of_tmp(self) -> None:
+        data, log = os.path.join(self.dir, "data"), os.path.join(self.dir, "log")
+        with open(self.site_conf, "w", encoding="utf-8") as f:
+            f.write(f'DATA_BASE_DIR="{data}"\nLOG_BASE_DIR="{log}"\n')
+        paths = state_paths(read_site(self.site_conf), "me")
+        self.assertEqual(paths["DEFAULT_RESULT_FILE"], f"{data}/me/my-nimbie/result")
+        self.assertEqual(paths["DEFAULT_LOGFILE"], f"{log}/me/my-nimbie.log")
+        for name, path in paths.items():
+            self.assertFalse(path.startswith("/tmp/"), f"{name}: {path}")
+        self.assertEqual(sorted(paths), sorted([*STATE_FILES, "DEFAULT_LOGFILE"]))
+
+    def test_no_site_file_neutral_bases(self) -> None:
+        paths = state_paths(read_site(self.site_conf), "me")
+        self.assertEqual(paths["STATUS_FILE"], "/var/db/me/my-nimbie/status")
+        self.assertEqual(paths["DEFAULT_LOGFILE"], "/var/log/me/my-nimbie.log")
+
+    def test_set_creates_the_state_dir_and_points_the_globals(self) -> None:
+        for base in ("data", "log"):
+            os.makedirs(os.path.join(self.dir, base, "me"))
+        site = Site(os.path.join(self.dir, "data"), os.path.join(self.dir, "log"))
+        set_state_paths(state_paths(site, "me"))
+        state_dir = os.path.join(self.dir, "data", "me", "my-nimbie")
+        self.assertEqual(os.stat(state_dir).st_mode & 0o777, 0o700)
+        self.assertEqual(DEFAULT_RESULT_FILE, os.path.join(state_dir, "result"))
+        self.assertEqual(STATUS_FILE, os.path.join(state_dir, "status"))
+        set_state_paths(state_paths(site, "me"))   # a second run: no error, same paths
+        self.assertEqual(PAUSE_FILE, os.path.join(state_dir, "pause"))
+
+    def test_missing_user_dir_prints_the_root_command(self) -> None:
+        os.makedirs(os.path.join(self.dir, "log", "me"))
+        site = Site(os.path.join(self.dir, "data"), os.path.join(self.dir, "log"))
+        before = STATUS_FILE
+        out = self._fails(lambda: set_state_paths(state_paths(site, "me")))
+        self.assertIn(f"install -d -m 700 -o me {self.dir}/data/me", out)
+        self.assertEqual(STATUS_FILE, before)   # nothing pointed at a dir that is not there
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "data")))
+
+    def test_unwritable_user_dir_is_an_error_not_a_traceback(self) -> None:
+        # the real case: `--dry open-tray` died on PermissionError: [Errno 1]
+        # Operation not permitted: '/var/lib/mine/me/my-nimbie'
+        for base in ("data", "log"):
+            os.makedirs(os.path.join(self.dir, base, "me"))
+        os.chmod(os.path.join(self.dir, "data", "me"), 0o500)
+        site = Site(os.path.join(self.dir, "data"), os.path.join(self.dir, "log"))
+        try:
+            out = self._fails(lambda: set_state_paths(state_paths(site, "me")))
+        finally:
+            os.chmod(os.path.join(self.dir, "data", "me"), 0o700)
+        self.assertIn("ERROR 069", out)
+        self.assertIn(f"cannot create '{self.dir}/data/me/my-nimbie'", out)
 
 
 class TestNoVenvNeeded(unittest.TestCase):
@@ -6967,6 +6976,67 @@ class TestRunTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("no test title holds 'no-such-test-xyz'", r.stderr)
 
+    # my-rollout's commit gate: `my-rollout gate py/my-nimbie` said ERROR 00198 (nothing to
+    # gate); it needs --list (title TAB method) and --titles FILE (exactly those, in TAP).
+    def test_list_prints_title_tab_method_per_test_and_runs_none(self) -> None:
+        r = self._run("--run-tests", "--list")
+        self.assertEqual(r.returncode, 0, r.stderr[-400:])
+        lines = r.stdout.splitlines()
+        self.assertIn("TestFormatSize.test_kb\ttest_kb", lines)
+        self.assertEqual(len(lines), len(_test_titles()))
+        self.assertTrue(all(ln.count("\t") == 1 and ln.split("\t")[0].endswith("." + ln.split("\t")[1])
+                            for ln in lines), lines[:3])
+        self.assertNotIn("1..", r.stdout)
+
+    def _titles(self, *titles: str) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "titles")
+            with open(path, "w") as f:
+                f.write("".join(t + "\n" for t in titles))
+            return self._run("--run-tests", "--titles", path)
+
+    def test_titles_runs_exactly_the_titles_named(self) -> None:
+        # as a filter, test_b would run test_bytes; a title matches only itself, and one
+        # that names no test fails the run: a gate never passes on a test it did not run
+        r = self._titles("TestFormatSize.test_mb", "TestFormatSize.test_b")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertEqual(r.stdout.splitlines()[:2], ["1..1", "ok 1 - TestFormatSize.test_mb"])
+        self.assertIn("1 title(s) name no test -- 'TestFormatSize.test_b'", r.stdout)
+
+    def test_titles_all_known_passes(self) -> None:
+        r = self._titles("TestFormatSize.test_mb", "TestFormatSize.test_kb")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr[-400:])
+        self.assertEqual(r.stdout.splitlines(), [
+            "1..2", "ok 1 - TestFormatSize.test_kb", "ok 2 - TestFormatSize.test_mb"])
+
+    def test_titles_empty_file_is_an_empty_plan(self) -> None:
+        r = self._titles()
+        self.assertEqual(r.returncode, 0, r.stderr[-400:])
+        self.assertEqual(r.stdout.splitlines(), ["1..0"])
+
+
+class TestVersionLine(unittest.TestCase):
+    """`my-rollout release my-nimbie` said ERROR 00248: 0 lines state my-nimbie's number v2.2
+    as a VERSION literal (`__version__ = "v2.2"` is none). The number is SCRIPT_VERSION, and
+    --version's first line is `my-nimbie <it> (commit <SCRIPT_COMMIT>, build <id>)`."""
+
+    def test_the_number_is_one_VERSION_literal_release_can_set(self) -> None:
+        with open(os.path.realpath(__file__), encoding="utf-8") as f:
+            src = f.read()
+        # release's own pattern for the line it rewrites
+        hits = re.findall(r"(?m)^\s*[A-Z_]*VERSION[A-Z_]*\s*(?::[^=]*)?=\s*[\"']?" + re.escape(SCRIPT_VERSION)
+                          + r"[\"']?\s*$", src)
+        self.assertEqual(len(hits), 1, hits)
+        self.assertEqual(len(re.findall(r"(?m)^SCRIPT_COMMIT\s*(?::[^=]*)?=", src)), 1)
+
+    def test_version_first_line_names_number_commit_and_build(self) -> None:
+        r = subprocess.run([sys.executable, "-B", os.path.realpath(__file__), "--version"],
+                           capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr[-400:])
+        self.assertRegex(r.stdout.splitlines()[0],
+                         r"^my-nimbie " + re.escape(SCRIPT_VERSION) + r" \(commit " + re.escape(SCRIPT_COMMIT)
+                         + r", build [0-9a-f]{12}\)$")
+
 
 class TestDryRunCommands(unittest.TestCase):
     """--dry runs every hardware command to its end: `my-nimbie --dry open-tray` died on
@@ -6987,12 +7057,31 @@ class TestDryRunCommands(unittest.TestCase):
             # a scratch HOME (the completion install writes there), with the real venv in it
             os.symlink(os.path.expanduser("~/.python.venv"), os.path.join(d, ".python.venv"))
             env = dict(os.environ, HOME=d)
+            # a scratch site, so no command reaches the live state dir: the tool is
+            # loaded as a module, its SITE_CONF pointed there, then main() runs as typed
+            user = pwd.getpwuid(os.getuid()).pw_name
+            for base in ("data", "log"):
+                os.makedirs(os.path.join(d, base, user))
+            site = os.path.join(d, "site.conf")
+            with open(site, "w") as f:
+                f.write(f'DATA_BASE_DIR="{d}/data"\nLOG_BASE_DIR="{d}/log"\n')
+            launch = ("import importlib.util, sys\n"
+                      "path, site = sys.argv[1], sys.argv[2]\n"
+                      "sys.argv = [path] + sys.argv[3:]\n"
+                      "spec = importlib.util.spec_from_file_location('my_nimbie', path)\n"
+                      "assert spec is not None and spec.loader is not None\n"
+                      "m = importlib.util.module_from_spec(spec)\n"
+                      "spec.loader.exec_module(m)\n"
+                      "m.SITE_CONF = site\n"
+                      "m.main()\n")
             for c in self.COMMANDS:
-                r = subprocess.run([sys.executable, "-B", os.path.realpath(__file__), "--config", conf, "--dry", c],
+                r = subprocess.run([sys.executable, "-B", "-c", launch, os.path.realpath(__file__), site,
+                                    "--config", conf, "--dry", c],
                                    capture_output=True, text=True, env=env, timeout=240)
                 both = r.stdout + r.stderr
                 self.assertNotIn("Traceback", both, f"--dry {c}: {both[-800:]}")
                 self.assertEqual(r.returncode, 0, f"--dry {c}: rc {r.returncode}: {both[-800:]}")
+            self.assertTrue(os.path.isdir(os.path.join(d, "data", user, "my-nimbie")))
 
 
 class TestRunTestsStatePaths(unittest.TestCase):
@@ -7167,17 +7256,38 @@ def _test_titles() -> list[tuple[str, unittest.TestCase]]:
     return cases
 
 
-def _run_tests(pattern: str | None) -> NoReturn:
-    """Run the tests whose title holds PATTERN (all without one) and report
-    TAP: `1..N`, then `ok K - title` / `not ok K - title` as each ends, a
-    failure's traceback as `# ` lines under it.  rc 0 only when all passed."""
-    run = [(title, t) for title, t in _test_titles() if pattern is None or pattern in title]
-    if not run:
-        err("062", f"no test title holds '{pattern}' (titles are Class.method, e.g. TestFormatSize.test_kb)")
+def _run_tests(pattern: str | None, titles: str | None = None, list_only: bool = False) -> NoReturn:
+    """`--run-tests [<filter>]`: run the tests whose title holds PATTERN (all
+    without one).  `--titles FILE`: exactly the tests FILE names, one title per
+    line; a title no test has is said and fails the run.  `--list`: print
+    `title TAB method` per test, run nothing -- the two my-rollout's commit gate
+    asks for.  A run reports TAP: `1..N`, then `ok K - title` / `not ok K -
+    title` as each ends, a failure's traceback as `# ` lines under it.  rc 0
+    only when every test ran and passed."""
+    every = _test_titles()
+    if list_only:
+        for title, t in every:
+            print(f"{title}\t{t._testMethodName}")
+        sys.exit(0)
+    unknown: list[str] = []
+    if titles is not None:
+        try:
+            with open(titles, encoding="utf-8", errors="replace") as fh:
+                want = [ln.strip() for ln in fh if ln.strip()]
+        except OSError as e:
+            err("070", f"--run-tests --titles: '{titles}' cannot be read ({e.strerror}) -- "
+                       f"name a file of test titles, one per line", 2)
+        known = {title for title, _ in every}
+        unknown = [x for x in want if x not in known]
+        run = [(title, t) for title, t in every if title in set(want)]
+    else:
+        run = [(title, t) for title, t in every if pattern is None or pattern in title]
+        if not run:
+            err("062", f"no test title holds '{pattern}' (titles are Class.method, e.g. TestFormatSize.test_kb)")
     # a test that writes state (a BatchStatus, a pause flag) must not touch a live batch's files
     scratch = tempfile.mkdtemp(prefix="my-nimbie-tests.")
-    for name in STATE_PATH_NAMES:
-        globals()[name] = os.path.join(scratch, os.path.basename(globals()[name]))
+    os.mkdir(os.path.join(scratch, "tests"))
+    set_state_paths(state_paths(Site(data_base_dir=scratch, log_base_dir=scratch), "tests"))
     print(f"1..{len(run)}", flush=True)
     failed = 0
     for rt_k, (title, t) in enumerate(run, 1):
@@ -7196,7 +7306,10 @@ def _run_tests(pattern: str | None) -> NoReturn:
             print(f"ok {rt_k} - {title}")
         sys.stdout.flush()
     shutil.rmtree(scratch, ignore_errors=True)
-    sys.exit(1 if failed else 0)
+    if unknown:
+        print(f"# --titles: {len(unknown)} title(s) name no test -- "
+              f"{'; '.join(repr(x) for x in unknown[:3])}")
+    sys.exit(1 if failed or unknown else 0)
 
 
 def _fmt_status_json_line(entry: dict[str, Any]) -> str:
@@ -7417,7 +7530,7 @@ Variables in [naming] ({{VAR}} syntax in --prefix, --name, --postfix):
 
 def cmd_config(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
     """Show config file documentation and variable reference."""
-    config_path = find_config_file(getattr(args, "config", None))
+    config_path = find_config_file(getattr(args, "config", None), read_site(SITE_CONF))
     if config_path:
         msg(f"  Active config: {config_path}\n")
     else:
@@ -7542,16 +7655,16 @@ DETAILED HELP:
                         help="deep debug (same as -DD)")
     parser.add_argument("--log", "-L", nargs="?", const="", metavar="FILE",
                         help="tee all output (stdout+stderr, incl. subprocesses) to FILE "
-                             f"(default: log_file from config, usually {DEFAULT_LOGFILE}). "
+                             f"(default: log_file from config, else {LOG_FILE_HELP}). "
                              "Auto-enabled with -D / -DD. Watch with: tail -f FILE")
 
-    _GLOBAL_EPILOG = """\
+    _GLOBAL_EPILOG = f"""\
 GLOBAL OPTIONS (place before or after subcommand):
   -c FILE, --config FILE   config file path (takes precedence; see CONFIG FILE SEARCH ORDER: in --help)
   --dry                    dry run — print what would be done without executing
   -V, --verbose            verbose output
   -D, --debug              debug output (-DD or --deepdbg for deep debug)
-  -L [FILE], --log [FILE]  tee all output to FILE (default: /tmp/my-nimbie.log); auto with -D"""
+  -L [FILE], --log [FILE]  tee all output to FILE (default: {LOG_FILE_HELP}); auto with -D"""
 
     sub = parser.add_subparsers(dest="command", title="commands",
                                 metavar="<command>", parser_class=_HelpfulParser)
@@ -7935,7 +8048,7 @@ Per-disc directory naming:
 
   For supported {VARIABLE} placeholders: my-nimbie config --help
 
-Progress is tracked in /tmp/my-nimbie.status and can be queried:
+Progress is tracked in """ + STATE_DIR_HELP + """/status and can be queried:
   my-nimbie status              from another terminal
   kill -USR1 <pid_of_running_my-nimbie>   prints live status to stderr of the batch""")
     batch_parser.add_argument("flavor", nargs="?", default=None,
@@ -8003,17 +8116,6 @@ For config variables and file format: my-nimbie config --help""")
     _p.epilog = _GLOBAL_EPILOG
 
     # --- version: print version ---
-    sub.add_parser("stamp-version",
-                   formatter_class=_NimbieFormatter,
-                   help=argparse.SUPPRESS,
-                   description="""\
-Record this commit and 'git describe' in the script, then amend that commit,
-so a copy with no git beside it can still say what it is.
-
-  my-nimbie stamp-version
-
-Run it after committing and BEFORE pushing; tag afterwards.""")
-
     sub.add_parser("version",
                    formatter_class=_NimbieFormatter,
                    help=argparse.SUPPRESS,
@@ -8023,7 +8125,7 @@ Print version and copyleft information.
   my-nimbie version
   my-nimbie --version    (equivalent)
 
-{__version__}  {__copyleft__}  {__license__}""")
+{SCRIPT_VERSION}  {__copyleft__}  {__license__}""")
 
     # --- help: show help ---
     _p = sub.add_parser("help",
@@ -8048,9 +8150,16 @@ Reports TAP: the plan 1..N first, then "ok K - title" or "not ok K - title"
 per test as it ends; rc 0 only when every test passed.
 
   my-nimbie --run-tests                  all tests
-  my-nimbie --run-tests FormatSize       only the tests whose title holds it""")
-    _p.add_argument("pattern", nargs="?", default=None, metavar="<filter>",
+  my-nimbie --run-tests FormatSize       only the tests whose title holds it
+  my-nimbie --run-tests --titles FILE    exactly the titles FILE names, one per line
+  my-nimbie --run-tests --list           print "title TAB method" per test, run none""")
+    _g = _p.add_mutually_exclusive_group()
+    _g.add_argument("pattern", nargs="?", default=None, metavar="<filter>",
                     help="run only the tests whose title (Class.method) holds this substring")
+    _g.add_argument("--titles", metavar="FILE", default=None,
+                    help="run exactly the tests FILE names, one title per line (my-rollout gate)")
+    _g.add_argument("--list", action="store_true", dest="list_only",
+                    help="print each test's title and method, tab-separated; run none")
 
     return parser
 
@@ -8158,12 +8267,8 @@ def main() -> None:
         print(__license__)
         return
 
-    if args.command == "stamp-version":
-        _stamp_version()
-        return
-
     if args.command == "run-tests":
-        _run_tests(args.pattern)
+        _run_tests(args.pattern, args.titles, args.list_only)
 
     if args.command == "help":
         cmd_help(None, None, args)
@@ -8173,7 +8278,9 @@ def main() -> None:
         cmd_create_config(getattr(args, "path", None))
         return
 
-    config_path = find_config_file(args.config)
+    site = read_site(SITE_CONF)
+    set_state_paths(state_paths(site, pwd.getpwuid(os.getuid()).pw_name))
+    config_path = find_config_file(args.config, site)
     config = load_config(config_path)
 
     # Set up log tee: -L [FILE] or auto-enabled with -D / -DD.
