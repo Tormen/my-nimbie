@@ -11,9 +11,9 @@ _run_tests	TestRunTests.test_titles_empty_file_is_an_empty_plan	my-rollout gate 
 _run_tests	TestErrCodes.test_unmatched_test_filter_prints_its_code	--run-tests no-such-test-xyz: ERROR 062 [1]
 _script_version_string	TestVersionLine.test_version_first_line_names_number_commit_and_build	my-rollout release my-nimbie: ERROR 00248, no VERSION literal
 _script_version_string	TestNoVenvNeeded.test_help_and_version_need_no_venv_on_any_python	--version on a python without the venv
-_needs_venv	TestNoVenvNeeded.test_help_and_version_need_no_venv_on_any_python	--help asked by a daemon whose user has no venv
-_needs_venv	TestNoVenvNeeded.test_help_runs_in_the_venv_when_it_is_there	--help runs in the venv when it exists
-_needs_venv	TestNoVenvNeeded.test_create_config_prints_to_stdout_without_a_path	--create-config without a path: stdout
+_needs_usb	TestNoVenvNeeded.test_help_and_version_need_no_venv_on_any_python	--help asked by a daemon whose user has no venv
+_needs_usb	TestNoVenvNeeded.test_help_runs_in_the_venv_when_it_is_there	--help runs in the venv when it exists
+_needs_usb	TestNoVenvNeeded.test_create_config_prints_to_stdout_without_a_path	--create-config without a path: stdout
 main	TestErrCodes.test_usage_error_prints_its_code_and_rc_2	my-nimbie --no-such-flag: ERROR [2]
 main	TestDryRunCommands.test_each_command_runs_without_an_exception	my-nimbie --dry open-tray: TypeError on get_state(fatal=)
 main	TestNoVenvNeeded.test_help_and_version_need_no_venv_on_any_python	--help/--version dispatch
