@@ -1768,9 +1768,10 @@ class NimbieDevice:
         self.dev: UsbDevice | None = None
         self._kernel_detached = False
         self._drutil_drive_nr: str | None = None  # cached drutil drive number
-        # Mutex to prevent concurrent USB send+read from the status-JSON collector
-        # background thread and the main thread from interleaving their responses.
-        self._usb_lock = threading.Lock()
+        # Held from a command's write to the end of its read (send_and_read), so the
+        # status-JSON collector's GET_STATE never lands between them; reentrant,
+        # since get_state holds it across its send_and_read and its recovery.
+        self._usb_lock = threading.RLock()
 
     def connect(self) -> None:
         """Find and claim the Nimbie USB device."""
@@ -2009,11 +2010,13 @@ class NimbieDevice:
 
     def send_and_read(self, cmd_tuple: tuple[int, ...], description: str="", timeout: int=3000,
                        max_reads: int=20, wait_for_at: bool=False) -> list[str]:
-        """Send command and collect all responses."""
-        self._send_command(cmd_tuple, description)
-        time.sleep(0.3)
-        return self._read_responses(timeout=timeout, max_reads=max_reads,
-                                    wait_for_at=wait_for_at)
+        """Send command and collect all responses, holding _usb_lock from the
+        write to the end of the read, so no other thread's command lands between."""
+        with self._usb_lock:
+            self._send_command(cmd_tuple, description)
+            time.sleep(0.3)
+            return self._read_responses(timeout=timeout, max_reads=max_reads,
+                                        wait_for_at=wait_for_at)
 
     def find_at_response(self, responses: list[str]) -> str | None:
         """Find the most relevant AT+ response in a list of responses.
@@ -7671,6 +7674,39 @@ class TestNoStaleText(unittest.TestCase):
             if any(verb in ln.split() and word.search(ln) for ln in readme.splitlines()):
                 hits.append(f"{verb} {flag}: in README.md")
         self.assertEqual(hits, [])
+
+
+class TestUsbLock(unittest.TestCase):
+    """A second thread's GET_STATE (the status collector's) never lands between a
+    command's write and its reply, and get_state, which holds the lock across its
+    send_and_read, does not deadlock on it. Real time: this is a race."""
+
+    def test_a_get_state_waits_for_the_lift_reply(self) -> None:
+        s = scratch()
+        dev = FakeDev()
+        nimbie = NimbieDevice()
+        nimbie.dev = dev
+        others: list[threading.Thread] = []
+
+        def poll_meanwhile() -> None:
+            t = threading.Thread(target=nimbie.get_state, kwargs={"fatal": False}, name="collector", daemon=True)
+            others.append(t)
+            t.start()
+            time.sleep(0.5)   # the collector's chance to write while LIFT is read
+
+        dev.script(CMD_LIFT_DISC, FakeRead(b"OK", hook=poll_meanwhile), FakeRead(AT_TRAY_HAS.encode()))
+        lift = threading.Thread(target=nimbie.send_and_read, args=(CMD_LIFT_DISC, "LIFT_DISC"),
+                                kwargs={"timeout": 100}, name="main", daemon=True)
+        lift.start()
+        lift.join(5)
+        self.assertFalse(lift.is_alive(), "send_and_read did not return")
+        for t in others:
+            t.join(2)
+            self.assertFalse(t.is_alive(), "get_state deadlocked on the lock")
+        log = fakedev_log(s)
+        writes = [i for i, line in enumerate(log) if line.startswith("W ")]
+        self.assertEqual(len(writes), 2, log)
+        self.assertGreater(writes[1], log.index("R " + AT_TRAY_HAS.encode().hex()), log)
 
 
 class TestRunTestsStatePaths(unittest.TestCase):
