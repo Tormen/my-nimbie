@@ -159,14 +159,22 @@ my-nimbie --create-config ~/.my-nimbie.conf
 # 2. Edit the config file to set your mount point and commands
 vim ~/.my-nimbie.conf
 
-# 3. Check device status
+# 3. Check device status (moves nothing; the first run is not recorded yet)
 my-nimbie status
 
-# 4. Process one disc (test your setup)
+# 4. The first command that moves (any but status and unmount) moves nothing:
+#    it stops with ERROR 116 ("first 2.4 command on this machine") and names
+#    the look at the Nimbie; until step 5 every such command stops (ERROR 105)
 my-nimbie next readdvd
 
-# 5. Batch process all discs in the hopper
-my-nimbie batch readdvd --target-dir /Volumes/ext-data/
+# 5. After the look, with the hopper empty and ERROR dark: the marker's last exit
+my-nimbie reset --check-gripper
+
+# 6. Fill the hopper; process one disc (test your setup)
+my-nimbie next readdvd
+
+# 7. Batch process all discs in the hopper; -L: the output in the log too
+my-nimbie batch readdvd --target-dir /Volumes/ext-data/ -L
 ```
 
 ---
@@ -190,13 +198,19 @@ my-nimbie batch readdvd --target-dir /Volumes/ext-data/
 
 ### Global Options
 
+`-c`, `--dry`, `-V`, `-D` and `-L` go before or after the command; `--create-config`,
+`-v`, `-h` and `--run-tests` stand for a command and come before any other.
+
 | Option | Description |
 |--------|-------------|
 | `-c, --config FILE` | Use a specific config file |
 | `--create-config [PATH]` | Print the example config to stdout, or write it to PATH (never over an existing file) |
-| `-d, --dry` | Dry run: print what would be done without executing |
-| `-v, --verbose` | Verbose output |
+| `--dry` | Dry run: print what would be done without executing |
+| `-V, --verbose` | Verbose output |
 | `-D, --debug` | Debug output; `-DD` or `--deepdbg` for deep debug |
+| `-L [FILE], --log [FILE]` | Tee all output to FILE (default: `log_file` from the config, else `$LOG_BASE_DIR/<user>/my-nimbie.log`); on with `-D`. A FILE holds a `/` (`./x.log`) or is given as `--log=FILE`: `-L` never takes the command or its flavor |
+| `-v, --version` | Print the version and the copyleft |
+| `-h, --help [COMMAND]` | The help, or the help of COMMAND |
 | `--run-tests [FILTER]` | Run the built-in tests whose title (`Class.method`) holds FILTER, all without one; TAP output (no hardware needed) |
 | `--run-tests --titles FILE` / `--list` | Run exactly the titles FILE names, one per line / print `title TAB method` per test -- what `my-rollout gate` asks; `my-nimbie.py.tests.links` links the tests that run the tool as a program to the functions they exercise |
 
@@ -676,7 +690,7 @@ detect a double load.
 
 ```bash
 my-nimbie status              # Detects crashed process, shows disc location
-my-nimbie next --use-loaded   # Read the disc that is already loaded again
+my-nimbie <verb> <flavor> --use-loaded --offset <M>   # Read the disc in the drive again (<M>: its number - 1)
 my-nimbie eject go            # Or: the disc to the front bin, recorded UNVERIFIED
 my-nimbie reject go           # Or: the disc to the lower bin, recorded UNVERIFIED
 ```
@@ -692,7 +706,7 @@ my-nimbie status                    # Verify recovery
 
 ```bash
 my-nimbie reset --diagnostics     # Show state bits, DIAG values, LED status
-my-nimbie -v status               # Verbose status with hardware diagnostics
+my-nimbie -V status               # Verbose status with hardware diagnostics
 ```
 
 ---
@@ -873,7 +887,7 @@ known command uses more than 2.
 | `0x47` | `0x01` | `LIFT_DISC` | Lift disc from open tray with gripper | `"AT+O"` / `"AT+S00"` / `"AT+S03"` |
 | `0x49` | `0x00` | `DIAGNOSTICS` | Read internal timers and counters | `"OK"`, name/value pairs, `"AT+O"` |
 | `0x4A` | `0x00` | `COUNTERS` | Read pick/release counters | name/value pairs or `"AT+E09"` |
-| `0x52` | `0x01` | `PLACE_DISC` | Drop disc from hopper onto open tray | `"AT+O"`, then `"AT+S07"` |
+| `0x52` | `0x01` | `PLACE_DISC` | Drop disc from hopper onto open tray | `"OK"`, then `"AT+S07"` |
 | `0x52` | `0x02` | `ACCEPT` | Drop lifted disc into accept (done) pile | `"AT+O"` |
 | `0x52` | `0x03` | `REJECT` | Drop lifted disc into reject pile | `"AT+O"` |
 
@@ -916,10 +930,11 @@ All status responses are ASCII strings prefixed with `"AT+"`:
 | `AT+S14` | Hopper is empty (no disc in input queue) |
 | `AT+E09` | Hardware error / unknown command |
 
-**Important:** `AT+O` means "command accepted" -- it is the initial acknowledgment.
-For mechanical operations (`PLACE_DISC`, `LIFT_DISC`, `ACCEPT`, `REJECT`), the
-actual result arrives as a separate `AT+Sxx` or `AT+Exx` response after the
-mechanism completes. For `GET_STATE`, `AT+O` follows the state string.
+**Important:** a mechanical operation (`PLACE_DISC`, `LIFT_DISC`, `ACCEPT`,
+`REJECT`) answers `OK` first, then one `AT+` reply once the mechanism completes:
+`AT+S07` for a PLACE that landed (about 12.6 s later), `AT+O` for an ACCEPT that
+dropped a disc, an `AT+Sxx` or `AT+Exx` for a failure. For `GET_STATE`, `AT+O`
+follows the state string.
 
 ### State Bit String Format
 
@@ -1272,7 +1287,7 @@ name/value pairs:
 | `Release-N` | Release (drop disc) normal counter |
 | `Release-E` | Release error counter |
 
-Access via: `my-nimbie reset --diagnostics` or `my-nimbie -v status`
+Access via: `my-nimbie reset --diagnostics` or `my-nimbie -V status`
 
 ---
 
@@ -1651,9 +1666,10 @@ and nothing moves after it. Retrying hid the state the reply reported: an
 
 ```bash
 my-nimbie status         # confirm disc #205 data already written, tray open
-my-nimbie eject          # lift disc from open tray and drop to accept bin
-                         # (or: my-nimbie next --use-loaded  to re-process)
-my-nimbie batch readdvd --offset 205 --use-loaded   # continue from disc #206
+my-nimbie eject go       # lift disc #205 from the open tray, drop it to the front bin (UNVERIFIED)
+                         # (or: my-nimbie close-tray, then
+                         #  my-nimbie batch readdvd --use-loaded --offset 204  to read #205 again)
+my-nimbie batch readdvd --offset 205   # continue from disc #206
 ```
 
 Disc #205 did not need to be re-ripped.
