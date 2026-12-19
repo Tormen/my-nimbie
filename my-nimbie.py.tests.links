@@ -68,3 +68,5 @@ live_check	TestLiveness.test_g_status_beside_a_held_load_names_the_file_by_its_o
 first_run	TestLoadDisc.test_m_beside_a_load_in_place_with_run_deleted_a_second_load_is_refused	loaded load blocked in PLACE, run deleted: a second load refused (ERROR 112), no run created
 motion	TestLoadDisc.test_n_with_real_time_and_the_collector_nothing_is_written_between_place_and_s07	loaded next beside the collector: nothing written between 52 01 and AT+S07; then ERROR 130
 load_disc	TestLoadDisc.test_o_batch_offset_12s_first_disc_stops_n_13	loaded batch --offset 12, drutil status rc 1: ERROR 127, stop=127 N 13, the next names --offset 12
+cmd_next	TestEjectLift.test_b_next_and_batch_pass_the_discs_index	drop-args next --offset 6: eject_accept 7 (read ok), eject_reject 7 (nothing written)
+cmd_batch	TestEjectLift.test_b_next_and_batch_pass_the_discs_index	drop-args batch --offset 6: eject_accept 7 (read ok), eject_reject 7 (nothing written)

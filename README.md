@@ -1461,25 +1461,11 @@ after the backup completed.
 
 #### Fix applied
 
-A 3-retry loop with a 3-second delay between attempts was added for `AT+E09`
-responses from LIFT_DISC:
-
-```python
-# current code -- retry loop
-for attempt in range(3):
-    response = send_lift_disc()
-    if response != "AT+E09":
-        break
-    if attempt < 2:
-        log(f"LIFT_DISC returned AT+E09, retrying in 3s (attempt {attempt+1}/3)")
-        time.sleep(3)
-else:
-    err(f"LIFT_DISC returned AT+E09 after 3 attempts")
-```
-
-`AT+E09` from LIFT_DISC can be transient (hardware not yet ready, mechanical
-state unclear after a long drive operation). A short delay and retry resolves
-it in practice without requiring a full USB reset or user intervention.
+2.4 sends LIFT once; E09 and S12 stop. Any reply to LIFT other than `OK` and
+`AT+O` (`AT+S00`, `AT+S03`, `AT+E09`, `AT+S12`, none, or one out of shape) stops
+M: the disc may be in the mechanism, the reply is kept in the marker's `reply=`,
+and nothing moves after it. Retrying hid the state the reply reported: an
+`AT+S12` came with the disc already lifted.
 
 #### Recovery after this crash
 
