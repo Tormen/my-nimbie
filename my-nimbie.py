@@ -8977,6 +8977,26 @@ def _held_case(argv: list[str]) -> None:
 _CHILD_CASES["held"] = _held_case
 
 
+def _fakedev_case(argv: list[str]) -> None:
+    """main with ARGV as typed, no --config in front (the config search finds
+    <scratch>/conf), on a FakeDev, load_disc erring 999."""
+    from unittest import mock
+
+    def load(*_a: object) -> NoReturn:
+        err("999", "the test's load_disc")
+
+    def search(_site: Site) -> list[str]:
+        return [os.path.join(scratch(), "conf")]
+
+    sys.argv = ["my-nimbie", *argv]
+    with fake_usb(FakeDev()), mock.patch.object(NimbieDevice, "load_disc", load), \
+            mock.patch.object(sys.modules[__name__], "config_search_paths", search):
+        main()
+
+
+_CHILD_CASES["fakedev"] = _fakedev_case
+
+
 def _read_lines(path: str) -> list[str]:
     """PATH's lines, none when it does not exist."""
     try:
@@ -12767,6 +12787,69 @@ class TestDryRunCommands(unittest.TestCase):
                 logged = f.read()
             self.assertTrue(r.stdout.strip() and r.stdout.strip().splitlines()[-1] in logged, f"--dry {c}: {logged[-400:]}")
             self.assertEqual(os.listdir(os.path.join(s, "out")), [], f"--dry {c} created a target folder")
+
+
+class TestGlobalFlags(unittest.TestCase):
+    """A global flag after the verb goes in front of it with its value: the
+    owner's `my-nimbie batch readdvd --max 1 -DD -L` ended as a usage error,
+    rc 2 (the bare -L was moved in front alone and took `batch` as its FILE)."""
+
+    @staticmethod
+    def _child(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-B", os.path.realpath(__file__), *args],
+                              capture_output=True, text=True, timeout=120, env=test_env(scratch()))
+
+    @staticmethod
+    def _logged(path: str) -> str:
+        with open(path) as f:
+            return f.read()
+
+    @staticmethod
+    def _fakedev(*argv: str) -> tuple[int | None, str]:
+        """main with ARGV in a child on a FakeDev, load_disc erring 999: its rc and output."""
+        child = start_child_case("fakedev", *argv)
+        try:
+            child.wait(timeout=120)
+        finally:
+            if child.poll() is None:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait(10)
+        return child.returncode, child_output(scratch())
+
+    def test_a_the_owners_batch_with_a_bare_l_after_the_verb_runs_to_its_first_load(self) -> None:
+        rc, out = self._fakedev("batch", "readdvd", "--max", "1", "-DD", "-L")
+        self.assertEqual(rc, 1, out[-800:])
+        self.assertIn("ERROR 999 [1]: the test's load_disc", out)
+        logged = self._logged(test_state_paths(scratch())["DEFAULT_LOGFILE"])   # the bare -L: the config's log_file
+        self.assertIn("batch readdvd --max 1 -DD -L\n", logged)
+        self.assertIn("ERROR 999 [1]: the test's load_disc", logged)
+
+    def test_b_l_file_and_c_file_after_the_verb_and_a_bare_l_before_it_keep_their_values(self) -> None:
+        s = scratch()
+        conf = os.path.join(s, "conf")
+        after = os.path.join(s, "tests", "after.log")
+        r = self._child("--config", conf, "--dry", "status", "-L", after)
+        self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-800:])
+        self.assertIn(f"status -L {after}\n", self._logged(after))
+        c2, c2log = os.path.join(s, "conf2"), os.path.join(s, "tests", "c2.log")
+        text, n = re.subn(r"(?m)^    # log_file = .*$", f"    log_file = {c2log}", self._logged(conf))
+        self.assertEqual(n, 1)
+        with open(c2, "w") as f:
+            f.write(text)
+        r = self._child("--dry", "status", "-c", c2, "-L")
+        self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-800:])
+        self.assertIn(f"status -c {c2} -L\n", self._logged(c2log))   # -c's FILE gave -L its log_file
+        default = test_state_paths(s)["DEFAULT_LOGFILE"]
+        self.assertFalse(os.path.exists(default))
+        r = self._child("--config", conf, "--dry", "-L", "status")
+        self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-800:])
+        self.assertIn("-L status\n", self._logged(default))   # -L took no `status`: the verb ran
+
+    def test_c_a_flag_after_close_tray_moves_too(self) -> None:
+        rc, out = self._fakedev("close-tray", "-V", "-L")
+        self.assertNotIn("usage:", out)
+        self.assertNotEqual(rc, 2, out[-800:])
+        self.assertIn("close-tray -V -L\n", self._logged(test_state_paths(scratch())["DEFAULT_LOGFILE"]))
 
 
 class TestPoison(unittest.TestCase):
@@ -16654,7 +16737,8 @@ DETAILED HELP:
                         help="deep debug (same as -DD)")
     parser.add_argument("--log", "-L", nargs="?", const="", metavar="FILE",
                         help="tee all output (stdout+stderr, incl. subprocesses) to FILE "
-                             f"(default: log_file from config, else {LOG_FILE_HELP}). "
+                             f"(default: log_file from config, else {LOG_FILE_HELP}); "
+                             "a FILE holds a / (./x.log) or is given as --log=FILE. "
                              "Auto-enabled with -D / -DD. Watch with: tail -f FILE")
 
     _GLOBAL_EPILOG = f"""\
@@ -16663,7 +16747,8 @@ GLOBAL OPTIONS (place before or after subcommand):
   --dry                    dry run — print what would be done without executing
   -V, --verbose            verbose output
   -D, --debug              debug output (-DD or --deepdbg for deep debug)
-  -L [FILE], --log [FILE]  tee all output to FILE (default: {LOG_FILE_HELP}); auto with -D"""
+  -L [FILE], --log [FILE]  tee all output to FILE (default: {LOG_FILE_HELP}); auto with -D;
+                           a FILE holds a / (./x.log) or is given as --log=FILE"""
 
     sub = parser.add_subparsers(dest="command", title="commands",
                                 metavar="<command>", parser_class=_HelpfulParser)
@@ -17167,13 +17252,9 @@ def _main() -> None:
         if sig != signal.SIGHUP or signal.getsignal(sig) is not signal.SIG_IGN:
             signal.signal(sig, signal_handler)
 
-    # All known subcommands (including command-style "commands")
-    _all_subcommands = {
-        "load", "eject", "reject", "unmount", "status", "next", "batch",
-        "reset", "cancel", "monitor", "accept", "retry", "stop", "probe",
-        "pause", "unpause", "continue", "config", "create-config",
-        "version", "help", "run-tests",
-    }
+    # All known subcommands: the parser's (open-tray, close-tray and their aliases too)
+    parser = build_parser()
+    _all_subcommands = set(subcommand_parsers(parser))
 
     # Pre-process argv: normalize command-flags to subcommands, expand -DD → --deepdbg
     argv = list(sys.argv[1:])
@@ -17228,23 +17309,32 @@ def _main() -> None:
             expanded.append(arg)
     argv = expanded
 
-    # 4. Hoist global flags before the subcommand so argparse sees them first
-    global_flags = {"-D", "-V", "--debug", "--verbose", "--dry", "--deepdbg", "-DD",
-                    "-L", "--log", "-c", "--config"}
+    # 4. Global flags, before or after the subcommand, go in front of it, each
+    #    as one word with its value: -c FILE takes the next word; -L takes the
+    #    next word only when it is a path (holds a "/"), so it never takes the
+    #    verb or a verb's word (a flavor, `go`); a bare -L is --log=, the
+    #    config's log_file. -c=FILE, --log=FILE and the plain flags move as they are.
+    plain_flags = {"-D", "-V", "--debug", "--verbose", "--dry", "--deepdbg"}
     hoisted: list[str] = []
     rest: list[str] = []
-    found_subcmd = False
-    for arg in argv:
-        if not found_subcmd and arg in _all_subcommands:
-            found_subcmd = True
-            rest.append(arg)
-        elif found_subcmd and arg in global_flags:
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        word = argv[i + 1] if i + 1 < len(argv) else None
+        i += 1
+        if arg in ("-c", "--config") and word is not None:
+            hoisted.append(f"--config={word}")
+            i += 1
+        elif arg in ("-L", "--log"):
+            path = word is not None and "/" in word
+            hoisted.append(f"--log={word if path else ''}")
+            i += path
+        elif arg in plain_flags or arg.split("=", 1)[0] in ("-c", "--config", "-L", "--log"):
             hoisted.append(arg)
         else:
             rest.append(arg)
     final_argv = hoisted + rest
 
-    parser = build_parser()
     args = parser.parse_args(final_argv)
 
     if args.deepdbg:

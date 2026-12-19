@@ -105,3 +105,6 @@ check_point	TestStopRequest.test_f_debug_logs_the_signal_at_the_check_point	load
 _wait_if_paused	TestStopRequest.test_g_a_paused_batch_stops_n_at_one_signal	batch with the pause file, one SIGINT: still paused after 1 s
 _wait_for_pause_command	TestStopRequest.test_h_a_next_paused_on_error_stops_d_at_one_signal	next --pause-on-err after a failed read, one SIGINT: still paused after 1 s
 cmd_reset	TestStopRequest.test_i_sign_and_reset_finishes_06_then_stops	bl-sigint: SIGINT at 04's reply: 07, 07, 06, then the stop line, rc 130
+_main	TestGlobalFlags.test_a_the_owners_batch_with_a_bare_l_after_the_verb_runs_to_its_first_load	my-nimbie batch readdvd --max 1 -DD -L: usage error rc 2, the bare -L took batch as its FILE
+_main	TestGlobalFlags.test_b_l_file_and_c_file_after_the_verb_and_a_bare_l_before_it_keep_their_values	status -L FILE, status -c FILE -L, -L status: each flag with its value
+_main	TestGlobalFlags.test_c_a_flag_after_close_tray_moves_too	close-tray -V -L: close-tray was no subcommand to the hoisting
