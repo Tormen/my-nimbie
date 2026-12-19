@@ -345,6 +345,13 @@ the line says so. After a stop nothing is sent, by any thread: a stop in the
 status collector is raised by the run before its next USB write or `drutil tray`,
 and the collector writes nothing after a stop of the run.
 
+Ctrl-C (or `my-nimbie cancel`, which sends SIGINT to the run) during a read
+ends the reader and leaves the disc in the closed drive: the reader runs in its
+own session, so the signal reaches only the run, which sends SIGTERM to the
+reader's process group, and SIGKILL 10 s later if any of it still runs. The run
+then stops with `ERROR 079 [130]: stopped at the read`; the disc is not rejected.
+While the reader runs, a second Ctrl-C does not cut that short.
+
 ---
 
 ## Error Recovery

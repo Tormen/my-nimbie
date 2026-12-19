@@ -812,18 +812,21 @@ def _start_status_json_collector(nimbie: StateSource, status_json_path: str, int
 
 
 def signal_handler(_signum: int, _frame: FrameType | None) -> None:
+    """Sets `interrupted`; kills nothing. While a reader runs (batch or next) no
+    signal exits: the reader's watchdog ends the reader's group, its one owner,
+    and the run then stops D with rc 130. Otherwise a second signal, or a first
+    one outside a batch, exits 130 at once."""
     global interrupted
+    reader = _active_cmd_proc is not None
     if interrupted:
-        # Second signal — kill any active on_load child process, then abort
-        if _active_cmd_proc is not None:
-            try:
-                _active_cmd_proc.kill()
-            except Exception:
-                pass
+        if reader:
+            return
         print("\n  Aborting.", file=sys.stderr)
         sys.exit(130)
     interrupted = True
-    if batch_status:
+    if reader:
+        print("\n  Interrupted — ending the reader; the disc stays in the drive...", file=sys.stderr)
+    elif batch_status:
         print("\n  Interrupted — finishing current disc, then stopping...", file=sys.stderr)
     else:
         # Not in batch mode — exit immediately
@@ -3505,6 +3508,45 @@ class _ProgressMonitor:
         return self._last_progress
 
 
+READER_POLL_S: Final = 0.5    # how often the watchdog looks at `interrupted`
+READER_KILL_S: Final = 10.0   # SIGTERM to the reader's group, then SIGKILL this much later
+
+
+def _end_reader(proc: subprocess.Popen[str]) -> None:
+    """End the reader PROC's process group (its own session: pgid = its pid):
+    SIGTERM, then SIGKILL READER_KILL_S later while any of the group still runs."""
+    pgid = proc.pid
+    dbg(f"_end_reader: SIGTERM to the reader's group {pgid}")
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + READER_KILL_S
+    while time.monotonic() < deadline:
+        proc.poll()   # reaps the shell: a zombie leader does not count as running
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            dbg(f"_end_reader: the reader's group {pgid} ended after SIGTERM")
+            return
+        time.sleep(0.1)
+    dbg(f"_end_reader: SIGKILL to the reader's group {pgid}: it still ran {READER_KILL_S:g} s after SIGTERM")
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _reader_watchdog(proc: subprocess.Popen[str]) -> None:
+    """The one owner of the reader kill: while PROC runs, polls `interrupted`
+    every READER_POLL_S; once it is set, ends the reader's group (_end_reader)."""
+    while proc.poll() is None:
+        if interrupted:
+            _end_reader(proc)
+            return
+        time.sleep(READER_POLL_S)
+
+
 def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: str, dir_name: str,
                 status: BatchStatus | None=None) -> tuple[int, float]:
     """Run a shell command with variable expansion. Returns (exit_code, elapsed_secs).
@@ -3539,12 +3581,18 @@ def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: s
 
     start_time = time.time()
     proc: subprocess.Popen[str] | None = None
+    watchdog: threading.Thread | None = None
     try:
         dbg("run_command: executing via shell (streaming output)...")
+        # its own session: a Ctrl-C to the run's group does not reach it; the
+        # watchdog ends its group once `interrupted` is set
         proc = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True,
-                                bufsize=1)
+                                bufsize=1, start_new_session=True)
         assert proc.stdout is not None  # stdout=PIPE
+        dbg(f"run_command: reader pid {proc.pid}, its own session and group {proc.pid}")
+        watchdog = threading.Thread(target=_reader_watchdog, args=(proc,), name="reader-watchdog", daemon=True)
+        watchdog.start()
         # Track subprocess globally so signal_handler and cancel can kill it
         global _active_cmd_proc
         _active_cmd_proc = proc
@@ -3558,16 +3606,22 @@ def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: s
             # Clear progress line, print command output, then let monitor redraw
             print(f"\r    {line:<80}")
         proc.wait()
+        watchdog.join()
         elapsed = time.time() - start_time
         monitor.stop(success=(proc.returncode == 0))
         # Print final newline after progress line
         print()
         dbg(f"run_command: exit code {proc.returncode}, elapsed {elapsed:.1f}s")
+        if interrupted:   # before the rc: a read a signal ended is no failed read
+            stop("079", "the read", Place("D"),
+                 f"INTERRUPTED: a signal ended the reader (rc {proc.returncode})", rc=130)
         vrb(f"  Command exited with code {proc.returncode} in {int(elapsed // 60)}m {int(elapsed % 60):02d}s")
         return proc.returncode, elapsed
     except KeyboardInterrupt:
         if proc is not None:  # None: Ctrl-C came while Popen was starting it
-            proc.kill()
+            _end_reader(proc)
+        if watchdog is not None:
+            watchdog.join()
         monitor.stop()
         elapsed = time.time() - start_time
         warn("Command interrupted")
@@ -7202,7 +7256,9 @@ LOADED: Final = True   # what a prefix test's load_disc returns: a disc on the t
 def _stopped_case(argv: list[str]) -> None:
     """main with a FakeDev and load_disc replaced, as ARGV[0] says: `err` calls
     err("999"), `exit130` raises SystemExit(130) with no stop recorded (a
-    signal's exit), `plain` returns LOADED; ARGV[1:] follows --config."""
+    signal's exit), `plain` returns LOADED, `mounted` returns LOADED with the disc
+    mounted and the real drops (a REJECT or LIFT is written to the FakeDev);
+    ARGV[1:] follows --config."""
     from unittest import mock
     dev = FakeDev()
 
@@ -7230,6 +7286,9 @@ def _stopped_case(argv: list[str]) -> None:
         with open(os.path.join(s, "mounted"), "w") as f:
             f.write(os.path.join(s, "mnt") + "\n")
         drops = (moved, moved)
+    if argv[0] == "mounted":   # the disc mounts; the drops are FakeDev's
+        with open(os.path.join(s, "mounted"), "w") as f:
+            f.write(os.path.join(s, "mnt") + "\n")
     if argv[0] == "accept-err":   # the read succeeds, then the drop stops
         with open(os.path.join(s, "mounted"), "w") as f:
             f.write(os.path.join(s, "mnt") + "\n")
@@ -7362,12 +7421,14 @@ class TestRunCommandInterruptAtStart(unittest.TestCase):
             raise KeyboardInterrupt
 
         mod = sys.modules[__name__]
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(mod, "CMD_CHILD_PID_FILE", os.path.join(tmp, "child.pid")), \
-                 mock.patch.object(subprocess, "Popen", interrupted), \
-                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                rc, _ = run_command("true", tmp, 1, tmp, os.path.join(tmp, "out"))
+        tmp = scratch()
+        threads = threading.active_count()
+        with mock.patch.object(mod, "CMD_CHILD_PID_FILE", os.path.join(tmp, "child.pid")), \
+             mock.patch.object(subprocess, "Popen", interrupted), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc, _ = run_command("true", tmp, 1, tmp, os.path.join(tmp, "out"))
         self.assertEqual(rc, 130)
+        self.assertEqual(threading.active_count(), threads, "a watchdog thread outlived run_command")
 
 
 class TestStatusCrashedDiscInClosedDrive(unittest.TestCase):
@@ -8620,11 +8681,92 @@ class TestTrashTarget(unittest.TestCase):
                           f"read; cannot trash '{d}': rc 1, trash: cannot move it", out)
 
 
+class TestReaderInterrupt(unittest.TestCase):
+    """Ctrl-C during a read: v2.3 started the reader in the run's own process
+    group, so the terminal's SIGINT reached it too, and the read it cut short was
+    then rejected as a failed read; `next` exited at the first signal."""
+
+    VERBS: Final = (("batch", "--max", "1"), ("next",))
+    MOVES: Final = (TestStop.LIFT_W, "W " + bytes([0, 0, *CMD_REJECT, 0, 0, 0, 0]).hex())
+
+    @staticmethod
+    def _wait_for(cond: Callable[[], bool], what: str, timeout: float = 30.0) -> None:
+        deadline = time.monotonic() + timeout
+        while not cond():
+            if time.monotonic() > deadline:
+                raise AssertionError(f"timed out waiting for {what}")
+            time.sleep(0.05)
+
+    def _run(self, verb: tuple[str, ...], reader: str, signals: int) -> tuple[int, str]:
+        """Run VERB in the `mounted` case with READER as the reader; once it runs,
+        send SIGINT to the run's group SIGNALS times (the second right after the
+        handler's 'Interrupted'); the child's rc and its output."""
+        import contextlib
+        s = scratch()
+        for name in ("started", "sig", "pgid"):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(os.path.join(s, name))
+        write_fake_tool(s, "reader", reader)
+        start = len(child_output(s))
+        child = start_child_case("stopped", "mounted", *verb)
+        try:
+            self._wait_for(lambda: os.path.exists(os.path.join(s, "started")), f"{verb}'s reader")
+            os.killpg(child.pid, signal.SIGINT)
+            if signals > 1:
+                self._wait_for(lambda: "Interrupted" in child_output(s)[start:], "the handler's 'Interrupted'")
+                os.killpg(child.pid, signal.SIGINT)
+            child.wait(timeout=60)
+        finally:
+            if child.poll() is None:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+        return child.returncode, child_output(s)[start:]
+
+    def test_a_a_signal_ends_the_reader_and_stops_d(self) -> None:
+        s = scratch()
+        reader = ("trap 'echo INT >> {S}/sig' INT\ntrap 'echo TERM >> {S}/sig; exit 143' TERM\n"
+                  "echo $$ > {S}/started\nsleep 30 &\nwait\n")
+        for verb in self.VERBS:
+            log0 = len(fakedev_log(s))
+            rc, out = self._run(verb, reader, 1)
+            sig = _read_lines(os.path.join(s, "sig"))   # [] when the reader got no signal
+            self.assertEqual(sig, ["TERM"], f"{verb}: {out[-1500:]}")
+            for w in self.MOVES:
+                self.assertNotIn(w, fakedev_log(s)[log0:], f"{verb}: {out[-1500:]}")
+            self.assertEqual(rc, 130, f"{verb}: {out[-1500:]}")
+            self.assertIn("ERROR 079 [130]: stopped at the read: #1 in the closed drive, not known to be read; "
+                          "INTERRUPTED: a signal ended the reader (rc 143)", out)
+            self.assertTrue(_read_lines(DEFAULT_RESULT_FILE)[-1].endswith("  STOPPED 079"), out[-1500:])
+
+    def test_b_two_signals_leave_no_reader_behind(self) -> None:
+        s = scratch()
+        # TERM ignored (sleep inherits it): only the watchdog's SIGKILL ends the group
+        reader = "trap '' TERM\n/bin/ps -o pgid= -p $$ > {S}/pgid\necho $$ > {S}/started\nsleep 30 &\nwait\n"
+        for verb in self.VERBS:
+            rc, out = self._run(verb, reader, 2)
+            with open(os.path.join(s, "pgid")) as f:
+                pgid = int(f.read().strip())
+
+            def gone() -> bool:
+                try:
+                    os.killpg(pgid, 0)
+                except ProcessLookupError:
+                    return True
+                return False
+            try:
+                self._wait_for(gone, "the reader's group to end", 3.0)
+            finally:
+                if not gone():
+                    os.killpg(pgid, signal.SIGKILL)
+            self.assertEqual(rc, 130, f"{verb}: {out[-1500:]}")
+
+
 class TestDebugCalls(unittest.TestCase):
     """-D tells what happened: each unit that decides, stops or calls a tool logs
     through dbg or ddbg (the design's Debug list, by the row that adds to it)."""
 
     UNITS: Final = ("run_tool", "start_tool", "usb_find", "in_scratch", "stop", "end_stopped", "raise_recorded",
+                    "run_command",
                     "stop_collector")
 
     def test_each_listed_unit_calls_dbg(self) -> None:
@@ -9948,16 +10090,8 @@ def main() -> None:
             err("066", f"Process {pid} is not running (already dead).\n\n"
                 f"  Run 'my-nimbie status' to see crash details.")
         os.kill(pid, signal.SIGINT)
-        msg(f"Sent SIGINT to PID {pid} — batch/next should stop gracefully.")
-        # Also kill any active on_load child process (e.g. dvdbackup) so it
-        # doesn't become an orphan if the batch process exits before it finishes.
-        try:
-            with open(CMD_CHILD_PID_FILE) as f:
-                child_pid = int(f.read().strip())
-            os.kill(child_pid, signal.SIGTERM)
-            msg(f"Sent SIGTERM to on_load child PID {child_pid} (dvdbackup or similar).")
-        except Exception:
-            pass  # no child PID file, or child already gone — fine
+        msg(f"Sent SIGINT to PID {pid} — batch/next should stop gracefully; "
+            f"a running reader is ended by the run itself.")
         return
 
     # pause / unpause / continue — no USB needed
