@@ -9470,8 +9470,10 @@ class TestStatePaths(unittest.TestCase):
         self.assertEqual(paths["MARKER_FILE"], f"{data}/my-nimbie/disc-in-mechanism")
         self.assertEqual(paths["RUN_FILE"], f"{data}/my-nimbie/run")
         self.assertEqual(paths["CMD_CHILD_PID_FILE"], f"{data}/my-nimbie/cmd-child.pid")
+        # Under the site's two bases, not merely outside /tmp: the temp dir
+        # holding them is itself in /tmp where TMPDIR is /tmp (ada's gate).
         for name, path in paths.items():
-            self.assertFalse(path.startswith("/tmp/"), f"{name}: {path}")
+            self.assertTrue(path.startswith((f"{data}/", f"{log}/")), f"{name}: {path}")
         self.assertEqual(sorted(paths), sorted(self.KEYS))
 
     def test_no_site_file_neutral_bases(self) -> None:
