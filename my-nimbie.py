@@ -1593,7 +1593,7 @@ def generate_example_config():
     # Seconds to wait after loading before checking if disc mounted
     load_settle_time = 5        # default: 5
 
-    # Seconds to wait for disc to mount before giving up and rejecting
+    # Seconds to wait for disc to mount; then the run stops, the disc stays in the drive
     mount_timeout = 60          # default: 60
 
     # Seconds between mount-point polling checks
@@ -3073,11 +3073,9 @@ def wait_for_mount(mount_point: str, timeout: float, poll_interval: float) -> bo
         if interrupted:
             dbg("wait_for_mount: interrupted")
             return False
-        is_mount = mounted(mount_point)
-        has_video_ts = os.path.isdir(os.path.join(mount_point, "VIDEO_TS"))
-        ddbg(f"wait_for_mount: is_mount={is_mount}, has_video_ts={has_video_ts}, "
-             f"elapsed={time.time() - start:.1f}s")
-        if is_mount or has_video_ts:
+        is_mount = mounted(mount_point)   # a folder at the mount point is no mount
+        ddbg(f"wait_for_mount: is_mount={is_mount}, elapsed={time.time() - start:.1f}s")
+        if is_mount:
             dbg(f"wait_for_mount: mounted after {time.time() - start:.1f}s")
             vrb(f"  Disc mounted at {mount_point}")
             return True
@@ -3090,6 +3088,14 @@ def wait_for_mount(mount_point: str, timeout: float, poll_interval: float) -> bo
 
     dbg(f"wait_for_mount: timed out after {timeout}s")
     return False
+
+
+def unmounted_evidence(mount_point: str, timeout: float) -> str:
+    """Why wait_for_mount returned False, for the stop line of a disc that stays
+    in the drive: a timeout, or a signal that ended the wait."""
+    if interrupted:
+        return f"a signal ended the wait for the mount at {mount_point}"
+    return f"the disc did not mount at {mount_point} within {timeout:g} s"
 
 
 def _rotate_file(path: str) -> None:
@@ -3668,8 +3674,7 @@ def cmd_load(nimbie: NimbieDevice, config: configparser.ConfigParser, _args: arg
         time.sleep(settle_time)
 
         if not wait_for_mount(mount_point, mount_timeout, poll_interval):
-            warn(f"Disc did not mount at {mount_point} within {mount_timeout}s")
-            return False
+            stop("075", "the mount", Place("D"), unmounted_evidence(mount_point, mount_timeout))
 
     msg("  Disc loaded and mounted.")
     return has_more
@@ -5451,10 +5456,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
 
             dbg(f"cmd_next: waiting for mount at {mount_point}")
             if not wait_for_mount(mount_point, mount_timeout, poll_interval):
-                warn(f"Disc did not mount within {mount_timeout}s — rejecting")
-                dbg("cmd_next: mount timeout, rejecting disc")
-                nimbie.eject_reject()
-                return
+                stop("076", "the mount", Place("D"), unmounted_evidence(mount_point, mount_timeout))
             dbg("cmd_next: disc mounted successfully")
 
         # Clear DVD title cache for new disc
@@ -5804,16 +5806,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                     time.sleep(settle_time)
 
                 if not wait_for_mount(mount_point, mount_timeout, poll_interval):
-                    warn(f"Disc did not mount within {mount_timeout}s — rejecting")
-                    nimbie.eject_reject()
-                    total_elapsed = status.get_disc_total_elapsed()
-                    status.record_reject(index=index_val, dir_name="", source_size=0,
-                                         elapsed=0.0, rc=1, total_elapsed=total_elapsed,
-                                         result="FAILED", fail_reason="mount timeout")
-                    if not has_more:
-                        msg("  Hopper empty. Stopping.")
-                        break
-                    continue
+                    stop("077", "the mount", Place("D"), unmounted_evidence(mount_point, mount_timeout))
 
             # Clear DVD title cache for new disc
             _dvd_title_cache.clear()
@@ -8537,6 +8530,41 @@ class TestStop(unittest.TestCase):
         ended = [i for i, x in enumerate(lines) if "stop_collector: joined" in x and "(alive: False)" in x]
         summary = [i for i, x in enumerate(lines) if x.startswith("Summary:")]
         self.assertTrue(ended and summary and ended[0] < summary[0], out[-800:])
+
+
+class TestMountTimeout(unittest.TestCase):
+    """A disc that does not mount stays in the drive and the run stops (D): v2.3
+    rejected it unread (discs #215-#217, 2026-03-29, display sleep), `load`
+    returned rc 0, and a VIDEO_TS folder at the mount point passed for a mount."""
+
+    # v2.3's reject starts with LIFT; on a FakeDev it ends there (ERROR 027), so
+    # neither the LIFT nor the REJECT may be written
+    MOVES: Final = (TestStop.LIFT_W, "W " + bytes([0, 0, *CMD_REJECT, 0, 0, 0, 0]).hex())
+
+    def _stops_in_every_verb(self) -> None:
+        s = scratch()
+        conf = os.path.join(s, "conf")
+        with open(conf) as f:
+            text = f.read()
+        text = re.sub(r"(?m)^    mount_timeout = .*$", "    mount_timeout = 1", text)
+        text = re.sub(r"(?m)^    load_settle_time = .*$", "    load_settle_time = 0", text)
+        with open(conf, "w") as f:
+            f.write(text)
+        for verb, code, nr in (("batch", "077", "#1"), ("next", "076", "#1"), ("load", "075", "#?")):
+            start = len(fakedev_log(s))
+            rc, out = TestStop._child("plain", verb)   # pyright: ignore[reportPrivateUsage]
+            for move in self.MOVES:
+                self.assertNotIn(move, fakedev_log(s)[start:], f"{verb}: {out[-800:]}")
+            self.assertEqual(rc, 1, f"{verb}: {out[-800:]}")
+            self.assertIn(f"ERROR {code} [1]: stopped at the mount: {nr} in the closed drive", out)
+            self.assertIn(f"the disc did not mount at {s}/mnt within 1 s", out)
+
+    def test_a_a_disc_that_does_not_mount_stays_in_the_drive(self) -> None:
+        self._stops_in_every_verb()
+
+    def test_b_a_video_ts_folder_at_the_mount_point_is_no_mount(self) -> None:
+        os.makedirs(os.path.join(scratch(), "mnt", "VIDEO_TS"))
+        self._stops_in_every_verb()
 
 
 class TestDebugCalls(unittest.TestCase):

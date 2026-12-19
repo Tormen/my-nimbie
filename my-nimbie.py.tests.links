@@ -34,3 +34,7 @@ main	TestStop.test_i_a_join_that_expires_says_so_and_skips_disconnect	disconnect
 end_stopped	TestStop.test_j_an_unexpected_exception_is_its_own_stop_at_m	an exception that is no SystemExit in a run: a Traceback, no trailer
 cmd_next	TestStop.test_n_next_ends_its_collector_before_the_summary	next never stopped its status collector
 end_stopped	TestStop.test_p_a_stop_after_a_good_read_names_the_read	a stop in the drop after a good read lost its READ-OK evidence
+cmd_batch	TestMountTimeout.test_a_a_disc_that_does_not_mount_stays_in_the_drive	batch: a disc that did not mount within mount_timeout was rejected unread (#215-#217)
+cmd_next	TestMountTimeout.test_a_a_disc_that_does_not_mount_stays_in_the_drive	next: a disc that did not mount was rejected unread
+cmd_load	TestMountTimeout.test_a_a_disc_that_does_not_mount_stays_in_the_drive	load: a disc that did not mount ended with rc 0
+wait_for_mount	TestMountTimeout.test_b_a_video_ts_folder_at_the_mount_point_is_no_mount	a VIDEO_TS folder at the mount point passed for a mounted disc

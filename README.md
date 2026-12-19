@@ -1395,6 +1395,11 @@ Two defenses were added to `cmd_batch()`:
    `diskutil mount /dev/<disc>` explicitly, bypassing Disk Arbitration entirely.
    This covers edge cases where caffeinate fails to start or is killed.
 
+**2.4:** the disc stays in the drive and the run stops. When it has not mounted
+within `mount_timeout`, `batch`, `next` and `load` stop with the disc in the
+closed drive (rc 1) instead of rejecting it unread, and a folder at the mount
+point (a `VIDEO_TS` left there) no longer passes for a mounted disc.
+
 #### Unmount dissent (same batch run, disc #212)
 
 On the same day, `diskutil unmount` failed with:
