@@ -29,3 +29,8 @@ end_stopped	TestStop.test_g_a_signal_exit_with_no_record_stops_with_its_own_code
 cmd_status	TestStop.test_e_status_after_a_stop_sees_no_crash_and_cancel_no_run	status after a stopped run: CRASHED and a LIFT probe
 cmd_batch	TestStop.test_a_an_err_before_the_loop_prints_last_too	batch with a disc in the drive: ERROR 060, no summary, no stop= in STATUS_FILE
 _setup_log_tee	TestStop.test_a_an_err_in_a_run_prints_last_after_the_summary	-L with stdout a pipe: the buffered 'Config loaded from' reached the log after the stop line
+stop_collector	TestStop.test_i_the_stop_line_waits_for_the_collectors_read	the stop line printed while the collector's read was still in flight (a 1.0 s join)
+main	TestStop.test_i_a_join_that_expires_says_so_and_skips_disconnect	disconnect() ran under a collector read that had not ended
+end_stopped	TestStop.test_j_an_unexpected_exception_is_its_own_stop_at_m	an exception that is no SystemExit in a run: a Traceback, no trailer
+cmd_next	TestStop.test_n_next_ends_its_collector_before_the_summary	next never stopped its status collector
+end_stopped	TestStop.test_p_a_stop_after_a_good_read_names_the_read	a stop in the drop after a good read lost its READ-OK evidence
