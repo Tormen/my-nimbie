@@ -817,11 +817,11 @@ def lock_verb(args: argparse.Namespace) -> str:
 # The marker: a disc that may be in the mechanism, in the cross-user folder
 # ---------------------------------------------------------------------------
 Step = Literal["PLACE", "LIFT", "REJECT", "HAND"]
-Why = Literal["lift-failed", "from-place", "seen", "first-run", "replacement"]
+Why = Literal["lift-failed", "from-place", "seen", "first-run", "replacement", "crashed"]
 Motion = Literal["OPEN", "CLOSE", "PLACE", "LIFT", "ACCEPT", "REJECT", "RESET"]
 Unfinished = Literal["LIFT", "ACCEPT", "REJECT"]
 _STEPS: Final[tuple[Step, ...]] = ("PLACE", "LIFT", "REJECT", "HAND")
-_WHYS: Final[tuple[Why, ...]] = ("lift-failed", "from-place", "seen", "first-run", "replacement")
+_WHYS: Final[tuple[Why, ...]] = ("lift-failed", "from-place", "seen", "first-run", "replacement", "crashed")
 _MOTIONS: Final[tuple[Motion, ...]] = ("OPEN", "CLOSE", "PLACE", "LIFT", "ACCEPT", "REJECT", "RESET")
 _UNFINISHED: Final[tuple[Unfinished, ...]] = ("LIFT", "ACCEPT", "REJECT")
 PLACE_YOUNG_S: Final = 125    # PLACE's deadline: a PLACE marker's motion may run that long
@@ -869,7 +869,8 @@ class Marker:
 @dataclasses.dataclass(frozen=True)
 class Unreadable:
     """A marker file read_marker cannot parse (CONTENT, its MTIME), or cannot
-    read (its strerror, the time of the read)."""
+    read (its strerror, the lstat mtime of the path, 0 when that fails too),
+    so it ages as any other unreadable marker."""
     content: str
     mtime: float
 
@@ -924,10 +925,66 @@ def carried(m: Marker) -> Unfinished | None:
     return m.unfinished
 
 
+# The one list of every look: the look, U's, --sign-and-reset's refusal,
+# the first-run, crashed and unreadable texts.
+LOOK_LIST: Final = "look at the tray, the dropper, the gripper and the cam wheels and take out what you see"
+# What a disc may be doing when the motion named did not complete.
+_LOOK_CLAUSE: Final[dict[Unfinished, str]] = {
+    "LIFT": "may be half lifted or caught at the tray's edge",
+    "ACCEPT": "may still be in the gripper", "REJECT": "may still be in the gripper"}
+# The head of the look for a marker incomplete by its why alone.
+_LOOK_WHY_HEAD: Final[dict[Why, str]] = {
+    "first-run": "a v2.3 run may have stopped mid-motion",
+    "crashed": "an earlier run ended unfinished and may have stopped mid-motion",
+    "replacement": "the marker file could not be read"}
+
+
+def incomplete(m: Marker) -> bool:
+    """Whether M's last motion may not have completed, so a disc may be
+    half lifted, at the tray's edge or still held: never a PLACE marker;
+    any other with `reply=` or `unfinished=` set, a `motion` LIFT, ACCEPT or
+    REJECT (its process ended before that motion completed), or a `why`
+    first-run, replacement or crashed (a v2.3 run, a marker this version
+    could not read, or a run that ended unfinished). CLOSE, OPEN and RESET
+    alone are not: a rewrite over an incomplete motion keeps it in
+    `unfinished=`."""
+    if m.step == "PLACE":
+        return False
+    return (m.reply is not None or m.unfinished is not None
+            or m.motion == "LIFT" or m.motion == "ACCEPT" or m.motion == "REJECT"
+            or (m.why is not None and m.why in _LOOK_WHY_HEAD))
+
+
+def look_text(m: Marker | None, then: str) -> str:
+    """The look, asked once for M: for an incomplete M "<head>: <clause>:
+    <LOOK_LIST>; then <THEN>", its head and clause from the first of its
+    `motion` (LIFT, ACCEPT, REJECT), `unfinished=`, `reply=` and `why`;
+    for any other M, and None, "<LOOK_LIST>; then <THEN>"."""
+    tail = f"{LOOK_LIST}; then {then}"
+    if m is None or not incomplete(m):
+        return tail
+    n = f"#{'?' if m.nr is None else m.nr}"
+    if m.motion == "LIFT" or m.motion == "ACCEPT" or m.motion == "REJECT":
+        head = f"the {m.motion} of {n} did not complete (motion={m.motion})"
+        clause = f"{n} {_LOOK_CLAUSE[m.motion]}"
+    elif m.unfinished is not None:
+        head = f"the {m.unfinished} of {n} did not complete (unfinished={m.unfinished})"
+        clause = f"{n} {_LOOK_CLAUSE[m.unfinished]}"
+    elif m.reply is not None:
+        head = f"the last motion of {n} did not complete (reply={m.reply})"
+        clause = f"{n} may be half lifted, caught at the tray's edge, or still in the gripper"
+    else:
+        assert m.why is not None
+        head = _LOOK_WHY_HEAD[m.why]
+        clause = "a disc may be half lifted, caught at the tray's edge, or in the dropper, the gripper or the cam wheels"
+    return f"{head}: {clause}: {tail}"
+
+
 def read_marker() -> Marker | Unreadable | None:
     """The marker in MARKER_FILE; None when there is no file; Unreadable for
     content it cannot parse, and for any other failure to read it (its
-    strerror, now): it never raises."""
+    strerror, the path's lstat mtime, 0 when that fails too): it never
+    raises."""
     try:
         with open(MARKER_FILE, "rb") as f:
             data = f.read()
@@ -935,7 +992,11 @@ def read_marker() -> Marker | Unreadable | None:
     except FileNotFoundError:
         return None
     except OSError as e:
-        return Unreadable(e.strerror or str(e), time.time())
+        try:
+            lmtime = os.lstat(MARKER_FILE).st_mtime
+        except OSError:
+            lmtime = 0.0
+        return Unreadable(e.strerror or str(e), lmtime)
     content = data.decode("utf-8", "replace")
     m = parse_marker(content)
     return Unreadable(content, mtime) if m is None else m
@@ -8085,6 +8146,87 @@ cat '{pid_file}' > '{s}/pid-content'
 
     def test_table_cells(self) -> None:
         self.assertEqual(len(TABLE_CELLS), 51)
+
+    def test_incomplete(self) -> None:
+        hand = {"nr": None, "step": "HAND", "state": "-"}
+        for kw in ({"reply": "AT+S03"}, {"step": "HAND", "unfinished": "LIFT"}, {"motion": "LIFT"},
+                   {"motion": "ACCEPT"}, {"step": "REJECT", "motion": "REJECT"},
+                   {**hand, "why": "first-run"}, {**hand, "why": "replacement"}, {**hand, "why": "crashed"}):
+            self.assertTrue(incomplete(self._m(**kw)), kw)
+        for kw in ({"step": "PLACE", "motion": "PLACE"}, {"step": "PLACE", "reply": "AT+S14"},
+                   {"motion": "CLOSE"}, {"motion": "OPEN"}, {"motion": "RESET"},
+                   {"step": "HAND", "why": "lift-failed"}, {"step": "HAND", "why": "from-place"},
+                   {"step": "HAND", "why": "seen"}):
+            self.assertFalse(incomplete(self._m(**kw)), kw)
+
+    def test_look_text(self) -> None:
+        lst = "look at the tray, the dropper, the gripper and the cam wheels and take out what you see; then X"
+        hand = {"nr": None, "step": "HAND", "state": "-"}
+        cases: list[tuple[dict[str, Any], list[str], list[str]]] = [
+            ({"motion": "LIFT"}, ["the LIFT of #7 did not complete (motion=LIFT)",
+                                  "#7 may be half lifted or caught at the tray's edge"], []),
+            ({"step": "HAND", "unfinished": "ACCEPT"},
+             ["the ACCEPT of #7 did not complete (unfinished=ACCEPT)", "#7 may still be in the gripper"], []),
+            ({"step": "REJECT", "motion": "REJECT"}, ["the REJECT of #7", "#7 may still be in the gripper"], []),
+            ({"reply": "AT+S03"}, ["the last motion of #7 did not complete (reply=AT+S03)",
+                                   "#7 may be half lifted, caught at the tray's edge, or still in the gripper"], []),
+            ({**hand, "why": "first-run"}, ["a v2.3 run may have stopped mid-motion"], ["did not complete"]),
+            ({**hand, "why": "crashed"}, ["an earlier run ended unfinished"], ["did not complete"]),
+            ({**hand, "why": "replacement"}, ["the marker file could not be read"], ["did not complete"]),
+            ({"motion": "LIFT", "reply": "AT+S03"}, ["the LIFT of #7 did not complete (motion=LIFT)"],
+             ["the last motion"]),
+            ({"nr": None, "motion": "LIFT"}, ["the LIFT of #? did not complete", "#? may be half lifted"], ["#7"]),
+        ]
+        for kw, has, lacks in cases:
+            text = look_text(self._m(**kw), "X")
+            self.assertTrue(text.endswith(": " + lst), text)
+            for x in has:
+                self.assertIn(x, text)
+            for x in lacks:
+                self.assertNotIn(x, text)
+            if "why" in kw:
+                self.assertIn("a disc may be half lifted, caught at the tray's edge, "
+                              "or in the dropper, the gripper or the cam wheels: ", text)
+        for m in (self._m(step="PLACE", motion="PLACE"), None):
+            self.assertEqual(look_text(m, "X"), lst)
+
+    def test_a_marker_it_cannot_read_ages_from_its_files_time(self) -> None:
+        from unittest import mock
+        import errno
+        os.mkdir(MARKER_FILE)
+        back = time.time() - 200
+        os.utime(MARKER_FILE, (back, back))
+        got = read_marker()
+        self.assertIsInstance(got, Unreadable)
+        self.assertIsNone(marker_young(cast(Unreadable, got), time.time()))
+        self.assertEqual(got, Unreadable(os.strerror(errno.EISDIR), os.lstat(MARKER_FILE).st_mtime))
+        self.assertAlmostEqual(cast(Unreadable, got).mtime, back, delta=1)
+
+        def fails(*_a: object) -> NoReturn:
+            raise OSError(errno.EIO, "Input/output error")
+
+        with mock.patch.object(os, "lstat", fails):
+            got = read_marker()
+        self.assertEqual(got, Unreadable(os.strerror(errno.EISDIR), 0.0))
+        os.rmdir(MARKER_FILE)
+        write_marker(self._m())
+        os.utime(MARKER_FILE, (back, back))
+        os.chmod(MARKER_FILE, 0)
+        if os.access(MARKER_FILE, os.R_OK):
+            self.skipTest("running as root: mode 000 is still readable")
+        got = read_marker()
+        self.assertEqual(got, Unreadable(os.strerror(errno.EACCES), os.lstat(MARKER_FILE).st_mtime))
+        self.assertAlmostEqual(cast(Unreadable, got).mtime, back, delta=1)
+
+    def test_adding_looked_keeps_motion_and_since(self) -> None:
+        m = self._m(motion="LIFT")
+        write_marker(m)
+        write_marker(dataclasses.replace(m, looked=True))
+        got = read_marker()
+        self.assertIsInstance(got, Marker)
+        self.assertEqual(cast(Marker, got).motion, "LIFT")
+        self.assertEqual(cast(Marker, got).since, m.since)
+        self.assertTrue(cast(Marker, got).looked)
         self.assertEqual(len(set(TABLE_CELLS)), 51)
 
 
