@@ -4325,7 +4325,13 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         # Its packets go to the bootloader alone: a normal Nimbie on the bus stops it before any write
         if bl_dev is None or nimbie_dev is not None:
             bl, nb = f"{BL_VID:04x}:{BL_PID:04x}", f"{NIMBIE_VID:04x}:{NIMBIE_PID:04x}"
-            stop("084", "the bootloader check", Place("N"),
+            if bl_dev is None and nimbie_dev is not None:
+                nxt = "the Nimbie is in normal mode: nothing to recover; `my-nimbie status`"
+            elif bl_dev is not None:
+                nxt = "both 04D8:000B and 1723:0945 are enumerated: nothing is sent; `my-nimbie status`"
+            else:
+                nxt = "no Nimbie is enumerated: nothing is sent; `my-nimbie reset` names what to check"
+            stop("084", "the bootloader check", Place("N", next=nxt),
                  f"--sign-and-reset needs {bl} enumerated and {nb} not: {bl} "
                  f"{'enumerated' if bl_dev else 'absent'}, {nb} {'enumerated' if nimbie_dev else 'absent'}")
         msg("Bootloader recovery: PROGRAM_COMPLETE + SIGN_FLASH x2 + 60s wait + RESET_DEVICE")
@@ -8661,6 +8667,7 @@ class TestAllowedPackets(unittest.TestCase):
         rc, out = self._run(cmd_reset, ["reset", "--sign-and-reset"], FakeDev(bootloader=True), FakeDev())
         self.assertEqual((rc, self._writes(s)), (1, []), out)
         self.assertIn("ERROR 084 [1]: stopped at the bootloader check", out)
+        self.assertIn("; next: both 04D8:000B and 1723:0945 are enumerated: nothing is sent; `my-nimbie status`", out)
 
     def test_l_one_reset_names_one_action(self) -> None:
         s = scratch()
@@ -8699,6 +8706,45 @@ class TestAllowedPackets(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertNotIn("ERROR", out)
         self.assertIn("0/5  Idle", out)
+
+    def test_p_idle_status_refuses_a_place(self) -> None:
+        import contextlib, io
+        from unittest import mock
+        s = scratch()
+        with open(STATUS_FILE, "w") as f:
+            f.write("mode=batch\nstate=finished\npid=99999999\ndisc_nr=3\n")
+        get_state = NimbieDevice.get_state
+
+        def place_first(self: NimbieDevice, fatal: bool = True) -> NimbieState | None:
+            self._send_command(CMD_PLACE_DISC, "PLACE_DISC")   # pyright: ignore[reportPrivateUsage]
+            return get_state(self, fatal)
+
+        out = io.StringIO()
+        rc = 0
+        with mock.patch.object(NimbieDevice, "get_state", place_first), fake_usb(FakeDev()), \
+                mock.patch.object(sys, "argv", ["my-nimbie", "--config", os.path.join(s, "conf"), "status"]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                main()
+            except Stopped as e:
+                rc = e.stop.rc
+        self.assertEqual((rc, self._writes(s)), (1, []), out.getvalue())
+        self.assertIn("ERROR 081 [1]: stopped at a refused packet", out.getvalue())
+        self.assertIn("diagnostics refuses 0000520100000000", out.getvalue())
+
+    def test_q_sign_and_reset_in_normal_mode_names_status(self) -> None:
+        s = scratch()
+        rc, out = self._run(cmd_reset, ["reset", "--sign-and-reset"], FakeDev())
+        self.assertEqual((rc, self._writes(s)), (1, []), out)
+        self.assertIn("ERROR 084 [1]: stopped at the bootloader check", out)
+        self.assertIn("; next: the Nimbie is in normal mode: nothing to recover; `my-nimbie status`", out)
+        self.assertNotIn("stays in bootloader mode", out)
+
+    def test_r_sign_and_reset_with_no_nimbie_names_reset(self) -> None:
+        s = scratch()
+        rc, out = self._run(cmd_reset, ["reset", "--sign-and-reset"])
+        self.assertEqual((rc, self._writes(s)), (1, []), out)
+        self.assertIn("; next: no Nimbie is enumerated: nothing is sent; `my-nimbie reset` names what to check", out)
 
 
 class TestReaderInterrupt(unittest.TestCase):
@@ -10201,8 +10247,8 @@ def main() -> None:
         cmd_probe(None, config, args)
         return
 
-    # Create device: the verbs that move
-    nimbie = _make_device(config, "run")
+    # Create device: the verbs that move, and `status`, which moves nothing
+    nimbie = _make_device(config, "diagnostics" if args.command == "status" else "run")
 
     # Connect
     nimbie.connect()

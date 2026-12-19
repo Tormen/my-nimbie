@@ -895,11 +895,9 @@ denied first: normal byte 2 in {55, 56, 4A}; normal bytes 2-3 in
   {52 90, 52 99, 47 99}; bootloader byte 0 in {01, 02, 03}
 ```
 
-- `run`: the verbs that move (`load`, `eject`, `reject`, `next`, `batch`, ...), and
-  `status` with no crashed run.
-- `diagnostics`: `status` after a crashed run, `status -V`'s diagnostics,
-  `reset --diagnostics`, plain `reset`, `probe --raw` and the bootloader
-  research flags. A motion command is in no diagnostics set, so `probe --raw`
+- `run`: the verbs that move (`load`, `eject`, `reject`, `next`, `batch`, ...).
+- `diagnostics`: `status` (plain and `-V`), `reset --diagnostics`, plain
+  `reset`, `probe --raw` and the bootloader research flags. A motion command is in no diagnostics set, so `probe --raw`
   cannot send one; `--bl-scan` sends QUERY (`00`) and stops at `01`; `--bl-raw`
   passes only `00`; `--bl-read-*` and `--jump-to-app` are refused.
 - `sign-and-reset`: `reset --sign-and-reset` alone, and only while the bootloader
