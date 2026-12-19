@@ -107,12 +107,30 @@ it. Without the folder a verb that opens USB or runs `drutil` or `diskutil` stop
 with ERROR 086 and this command, its group and path filled in; `status` prints it
 and skips its USB look.
 
-Before the first 2.4 verb that moves, check that `ps -axo pid,pgid,command` lists no
-reader a v2.3 run left (a `dvdbackup`, `cdparanoia` or your `on_load` command): 2.4
-does not see one, since its pid file is in the old user folder and its group was the
-dead run's. A live v2.3 `batch` or `next` (its status file unfinished, its pid running
-my-nimbie) refuses every 2.4 verb that opens USB with ERROR 096, naming how to stop it;
-`status` prints its status file and skips its USB look.
+Before the first 2.4 command, stop every user's v2.3 run and every `monitor`, as its
+user. A v2.3 run: end it as its user: first, if any of its processes is stopped (a T
+in the STAT column of `ps -axo pid,pgid,stat,command`: Ctrl-Z, or v2.3's `pause` on
+its reader): `kill -CONT` on its group (its pgid with a minus sign before it); then
+`kill -INT` on its pid once: a v2.3 next or hand verb (load, eject, reject, reset)
+exits at once, wherever the disc is; a running v2.3 batch finishes its disc, then
+stops (wait while `ps -p` on that pid lists it and its status file
+(`my-nimbie status`, as its user) does not say paused; a reader that does not end:
+`kill -TERM` on each process of its `on_load` command (the `sh -c` and what it
+started), and the batch then rejects that disc and stops (under `--pause-on-err`:
+pauses); while it loads, settles or waits for the mount it rejects that disc unread,
+to the lower bin: read it again); a v2.3 batch whose status file says paused exits
+only at a second `kill -INT`; then check that `ps -axo pid,pgid,stat,command` lists
+no reader it left (its `on_load` command): if one is listed, wait for it to end, or,
+as its user, `kill -TERM` on its group (its pgid with a minus sign before it) once
+`ps` lists no other process of that group, else on the reader's pid (a T in its STAT
+column: `kill -CONT` on the same target right after the `kill -TERM`), and check
+again; never open the tray (`my-nimbie open-tray` or an eject) while one is listed;
+then look at the tray, the dropper, the gripper and the cam wheels, take out what you
+see, and run `my-nimbie reset --check-gripper` (hopper empty). 2.4 does not see a
+reader a v2.3 run left: its pid file is in the old user folder, and its group was the
+dead run's. A live v2.3 `batch` or `next` refuses every 2.4 verb that opens USB with
+ERROR 096, naming how to stop it; `status` prints its status file and skips its USB
+look.
 
 ---
 

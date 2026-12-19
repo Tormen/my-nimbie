@@ -1140,9 +1140,13 @@ class RunRefusal:
 def held_refusal(content: str) -> RunRefusal:
     """The refusal beside the LOCK_EX holder whose content is CONTENT; an
     empty one is a holder between its flock and its content write, or at its
-    release, which empties it before the close."""
+    release, which empties it before the close, or one whose content write
+    failed (it keeps the lock): `lsof` names its pid."""
     if not content.strip():
-        return RunRefusal("held", "a my-nimbie verb that moves is starting or ending", "the command again in a second",
+        return RunRefusal("held", "a my-nimbie verb that moves is starting or ending, or could not write its name",
+                          f"the command again in a second; refused again: `lsof {RUN_FILE}` names the pid that "
+                          f"holds it: wait for it, or `kill -INT` on that pid, as its user (stopped, a T in the STAT "
+                          f"column of `ps -axo pid,stat,command`: `kill -CONT` on it first, or `fg`)",
                           "a run is starting or ending")
     h = parse_holder(content)
     return RunRefusal("held", f"{h.verb} by {h.user} since {h.since}", f"wait, or `my-nimbie cancel` as {h.user}",
@@ -1357,10 +1361,31 @@ def refuse_run(verb: str, r: RunRefusal) -> str:
 # reader its parent left (live_reader) are asked of ps
 # ---------------------------------------------------------------------------
 _INTERPRETERS: Final = ("dash", "sh", "Python")
+# How a v2.3 run is ended, and the check for the reader it left: the one owner of
+# both, printed by 096, 095, 064, err 022 and README "Upgrading from 2.3". v2.3's
+# signal handler lets only a running `batch` finish its disc (`next` and the hand
+# verbs exit mid-motion; a paused batch exits at the second signal); a Ctrl-Z
+# stops the whole job group, the reader with it, so the CONT goes first, to the group.
+V23_READER_CHECK: Final = ("check that `ps -axo pid,pgid,stat,command` lists no reader it left (its `on_load` "
+                           "command): if one is listed, wait for it to end, or, as its user, `kill -TERM` on its "
+                           "group (its pgid with a minus sign before it) once `ps` lists no other process of that "
+                           "group, else on the reader's pid (a T in its STAT column: `kill -CONT` on the same target "
+                           "right after the `kill -TERM`), and check again; never open the tray (`my-nimbie "
+                           "open-tray` or an eject) while one is listed")
+V23_STOP_TEXT: Final = ("as its user: first, if any of its processes is stopped (a T in the STAT column of `ps -axo "
+                        "pid,pgid,stat,command`: Ctrl-Z, or v2.3's `pause` on its reader): `kill -CONT` on its group "
+                        "(its pgid with a minus sign before it); then `kill -INT` on its pid once: a v2.3 next or "
+                        "hand verb (load, eject, reject, reset) exits at once, wherever the disc is; a running v2.3 "
+                        "batch finishes its disc, then stops (wait while `ps -p` on that pid lists it and its status "
+                        "file (`my-nimbie status`, as its user) does not say paused; a reader that does not end: "
+                        "`kill -TERM` on each process of its `on_load` command (the `sh -c` and what it started), and "
+                        "the batch then rejects that disc and stops (under `--pause-on-err`: pauses); while it loads, "
+                        "settles or waits for the mount it rejects that disc unread, to the lower bin: read it "
+                        "again); a v2.3 batch whose status file says paused exits only at a second `kill -INT`; "
+                        "then " + V23_READER_CHECK)
 # the text after a v2.3 run's way to stop it, as err 022 ends
 _V23_TAIL: Final = ("then look at the tray, the dropper, the gripper and the cam wheels, take out what you see, "
-                    "check that `ps -axo pid,pgid,command` lists no reader it left, and run `my-nimbie reset "
-                    "--check-gripper` (hopper empty)")
+                    "and run `my-nimbie reset --check-gripper` (hopper empty)")
 
 
 def runs_my_nimbie(command: str) -> bool:
@@ -1394,28 +1419,16 @@ class V23:
     mode: Literal["batch", "next"]
 
     def running(self) -> tuple[str, str]:
-        """The refusal beside it: its evidence and its next (v2.3's handler:
-        only `batch` finishes its disc at the first signal)."""
-        p = self.pid
-        if self.mode == "batch":
-            how = (f"wait for it, or stop it with `kill -INT {p}` (it finishes its disc, then stops; a paused one "
-                   f"exits only at a second `kill -INT {p}`, rc 130, the disc where it is; one stopped by Ctrl-Z: "
-                   f"`kill -CONT {p}` first, or `fg`)")
-        else:
-            how = (f"wait for it, or stop it with `kill -INT {p}` (it exits at once, rc 130, wherever the disc "
-                   f"is; one stopped by Ctrl-Z: `kill -CONT {p}` first, or `fg`)")
-        return f"a v2.3 {self.mode} (pid {p}) is running", f"{how}; {_V23_TAIL}"
+        """The refusal beside it: its evidence and its next (V23_STOP_TEXT
+        names what each mode does at the signal)."""
+        return (f"a v2.3 {self.mode} (pid {self.pid}) is running",
+                f"wait for it to end, or end it: {V23_STOP_TEXT}; {_V23_TAIL}")
 
     def paused(self) -> tuple[str, str]:
         """The pause answer's refusal beside it: its evidence and its next."""
-        p = self.pid
-        if self.mode == "batch":
-            return (f"a v2.3 batch (pid {p}) is paused",
-                    f"stop it with `kill -INT {p}` twice (a paused v2.3 batch exits only at the second, rc 130, "
-                    f"v2.3's 672-680, the disc where it is); {_V23_TAIL}")
-        return (f"a v2.3 next (pid {p}) waits for an answer",
-                f"stop it with `kill -INT {p}` (it exits at once, rc 130, v2.3's 684-687, the disc where it is); "
-                f"{_V23_TAIL}")
+        evidence = (f"a v2.3 batch (pid {self.pid}) is paused" if self.mode == "batch"
+                    else f"a v2.3 next (pid {self.pid}) waits for an answer")
+        return evidence, f"end it: {V23_STOP_TEXT}; {_V23_TAIL}"
 
 
 def v23_run() -> V23 | None:
@@ -2754,11 +2767,24 @@ def cmd_create_config(path: str | None) -> None:
     msg(f"  Edit it to match your setup, then run: my-nimbie batch")
 
 
+def wrap_kept(text: str, width: int, first: str, rest: str) -> list[str]:
+    """TEXT wrapped to WIDTH columns, the first line prefixed FIRST and the
+    others REST, with no backtick span (a command) split across lines and no
+    break at a hyphen (`--sign-and-reset` stays whole)."""
+    kept = re.sub(r"`[^`]*`", lambda m: m.group(0).replace(" ", "\u00a0"), text)
+    lines = textwrap.wrap(kept, width, initial_indent=first, subsequent_indent=rest,
+                          break_on_hyphens=False, break_long_words=False)
+    return [line.replace("\u00a0", " ") for line in lines]
+
+
 # U's no-Nimbie text: what a person does when no Nimbie is enumerated, before the command again
 NO_NIMBIE_TEXT: Final = ("look at the tray, the dropper, the gripper and the cam wheels and take out what you see; "
                          "then, if ERROR is lit or flashes, it reports a hardware error (README \"ERROR LED State — "
                          "Not Yet Readable\"): do not touch its switch or the cable; 2.4 cannot clear this: nothing "
-                         "else to send, and nothing below applies. Else: if all four LEDs stay dark for 5 s it is "
+                         "else to send; never switch it off while a disc may be in it; nothing below applies (all "
+                         "four LEDs solid and `system_profiler SPUSBDataType` lists a device with Vendor ID 0x04d8 "
+                         "and Product ID 0x000b: bootloader mode instead: `my-nimbie reset --sign-and-reset`, then "
+                         "the command again). Else: if all four LEDs stay dark for 5 s it is "
                          "off: (hopper empty) switch it on (the cam wheels may spin) and wait 36 s; if LINK is dark "
                          "and READY is on or flashes (ERROR dark), it is on and sees no USB link: do not touch its "
                          "switch; replug the cable at both ends, or try another cable or port (`system_profiler "
@@ -3192,20 +3218,16 @@ class NimbieDevice:
                     dbg("claim_interface busy, retrying...")
                 _time_usb.sleep(0.1)
         if not claimed:
-            err("022", f"Cannot claim Nimbie USB interface after 5s\n\n"
-                f"  Possible reasons:\n"
-                f"    - Another program is holding the device\n"
-                f"    - macOS security is blocking USB access\n"
-                f"      Check: System Settings → Privacy & Security → USB\n"
-                f"    - another program holds the interface (a my-nimbie verb, an older copy, or another\n"
-                f"      tool; `pgrep -lf my-nimbie` lists the my-nimbie ones; `ps -axo pid,user,command` lists\n"
-                f"      every process): wait for it to end (a stopped one: `kill -CONT` on its pid; a v2.3 run:\n"
-                f"      `kill -INT` on its pid once, as its user: a running v2.3 batch finishes its disc, then\n"
-                f"      stops (wait while `ps -p` on that pid lists it); a v2.3 next exits at once; a second\n"
-                f"      `kill -INT` only when its status file says paused); then look at the tray, the dropper,\n"
-                f"      the gripper and the cam wheels, take out what you see, check that\n"
-                f"      `ps -axo pid,pgid,command` lists no reader it left, and run\n"
-                f"      `my-nimbie reset --check-gripper` (hopper empty)")
+            reason = ("another program holds the interface (a my-nimbie verb, an older copy, or another tool; "
+                      "`pgrep -lf my-nimbie` lists the my-nimbie ones; `ps -axo pid,user,command` lists every "
+                      "process): wait for it to end (a stopped one that is no v2.3 run: `kill -CONT` on its pid; "
+                      f"a v2.3 run: {V23_STOP_TEXT}); {_V23_TAIL}")
+            err("022", "Cannot claim Nimbie USB interface after 5s\n\n"
+                "  Possible reasons:\n"
+                "    - Another program is holding the device\n"
+                "    - macOS security is blocking USB access\n"
+                "      Check: System Settings → Privacy & Security → USB\n"
+                + "\n".join(wrap_kept(reason, 96, "    - ", "      ")))
 
         # Drain any stale data from the IN endpoint (max 10 reads)
         ddbg("Draining stale IN endpoint data...")
@@ -5416,10 +5438,12 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         if bl_dev is None or nimbie_dev is not None:
             bl, nb = f"{BL_VID:04x}:{BL_PID:04x}", f"{NIMBIE_VID:04x}:{NIMBIE_PID:04x}"
             if bl_dev is None and nimbie_dev is not None:
-                nxt = "the Nimbie is in normal mode: nothing to recover; `my-nimbie status`"
+                nxt = ("the Nimbie is in normal mode: nothing to recover; if ERROR is lit or flashes: nothing "
+                       "else to send; else `my-nimbie status`")
             elif bl_dev is not None:
-                nxt = ("both 04D8:000B and 1723:0945 are enumerated: nothing is sent; wait 60 s, then "
-                       "`my-nimbie status`; if it stays, the normal-mode verbs work")
+                nxt = ("both 04D8:000B and 1723:0945 are enumerated: nothing is sent; if ERROR is lit or flashes: "
+                       "nothing else to send; else wait 60 s, then `my-nimbie status`; if it stays, the normal-mode "
+                       "verbs work")
             else:
                 nxt = "no Nimbie is enumerated: nothing is sent; `my-nimbie reset` names what to check"
             stop("084", "the bootloader check", Place("N", next=nxt),
@@ -5710,8 +5734,8 @@ def _no_nimbie(ts: str) -> None:
     no-Nimbie text; the caller prints its `my-nimbie status` line."""
     msg(f"{ts}  no Nimbie is enumerated (neither 1723:0945 nor 04D8:000B)")
     msg("")
-    for line in textwrap.wrap(f"{NO_NIMBIE_TEXT}; then run:", 76):
-        msg(f"  {line}")
+    for line in wrap_kept(f"{NO_NIMBIE_TEXT}; then run:", 76, "  ", "  "):
+        msg(line)
 
 
 def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _args: argparse.Namespace,
@@ -9341,8 +9365,12 @@ class TestLiveness(_HeldRun):
             dev = FakeDev()
             rc, out = self._main(["load"], dev)
             self.assertEqual(rc, 1, out)
+            flat = " ".join(out.split())
             self.assertIn("ERROR 087 [1]: stopped at the run lock: nothing moved, nothing in hand; a my-nimbie verb "
-                          "that moves is starting or ending; next: the command again in a second", out)
+                          "that moves is starting or ending, or could not write its name; next: the command again "
+                          "in a second; refused again: ", flat)
+            self.assertIn(f"`lsof {RUN_FILE}` names the pid that holds it", flat)
+            self.assertIn("`kill -CONT` on it first", flat)
             self.assertNotIn("? by ?", out)
             self.assertEqual(dev.writes, [])
             rc, out = self._main(["status"], FakeDev())
@@ -9377,10 +9405,9 @@ class TestLiveness(_HeldRun):
         self.assertEqual(rc, 1, out)
         flat = " ".join(out.split())
         self.assertIn(f"ERROR 096 [1]: stopped at the live-run check: nothing moved, nothing in hand; a v2.3 batch "
-                      f"(pid {pid}) is running; next: wait for it, or stop it with `kill -INT {pid}` (it finishes "
-                      f"its disc, then stops;", flat)
-        self.assertIn("check that `ps -axo pid,pgid,command` lists no reader it left, and run `my-nimbie reset "
-                      "--check-gripper` (hopper empty)", flat)
+                      f"(pid {pid}) is running; next: wait for it to end, or end it: as its user: first, if any of "
+                      f"its processes is stopped", flat)
+        self._assert_v23_text(flat)
         self.assertEqual(dev.writes, [])
         dev = FakeDev()
         rc, out = self._main(["-V", "status"], dev)
@@ -9403,38 +9430,46 @@ class TestLiveness(_HeldRun):
         self.assertIn(f"USB look skipped: a live run {pid} (batch)", out)
         rc, out = self._main(["cancel"])
         self.assertEqual(rc, 1, out)
+        flat = " ".join(out.split())
         self.assertIn(f"ERROR 064 [1]: no running 2.4 run (nothing holds the lock); a v2.3 batch (pid {pid}) is "
-                      f"running: wait for it, or stop it with `kill -INT {pid}`", " ".join(out.split()))
+                      f"running: wait for it to end, or end it: as its user:", flat)
+        self._assert_v23_text(flat)
         pid = self._v23("batch", "running", "-e")
         rc, out = self._main(["load"], FakeDev())
         self.assertEqual(rc, 1, out)
         self.assertIn(f"a v2.3 batch (pid {pid}) is running", out)
 
-    def test_d_a_v23_runs_text_follows_its_mode(self) -> None:
+    def _assert_v23_text(self, flat: str) -> None:
+        """FLAT, a v2.3 refusal with its whitespace collapsed, holds V23_STOP_TEXT
+        and _V23_TAIL, and no v2.3 line number and none of 7c's Ctrl-Z clause."""
+        self.assertIn(f"{' '.join(V23_STOP_TEXT.split())}; {' '.join(_V23_TAIL.split())}", flat)
+        self.assertNotIn("v2.3's 6", flat)
+        self.assertNotIn("stopped by Ctrl-Z", flat)
+
+    def test_d_a_v23_runs_evidence_follows_its_mode(self) -> None:
         pid = self._v23("batch", "PAUSED — command failed, waiting for: accept / reject / retry")
         rc, out = self._main(["stop"])
         self.assertEqual(rc, 1, out)
         flat = " ".join(out.split())
         self.assertIn(f"ERROR 095 [1]: stopped at the pause answer: nothing moved, nothing in hand; the paused run "
                       f"{pid} is not a running 2.4 run (it holds no lock); a v2.3 batch (pid {pid}) is paused; next: "
-                      f"stop it with `kill -INT {pid}` twice", flat)
-        self.assertIn("`my-nimbie reset --check-gripper` (hopper empty)", flat)
+                      f"end it: as its user: first,", flat)
+        self.assertIn("exits only at a second `kill -INT`", flat)
+        self._assert_v23_text(flat)
         self.assertFalse(os.path.exists(COMMAND_FILE))
         self._status_file(pid, "next", "PAUSED — command failed, waiting for: accept / reject / retry")
         rc, out = self._main(["stop"])
         self.assertEqual(rc, 1, out)
         flat = " ".join(out.split())
-        self.assertIn(f"a v2.3 next (pid {pid}) waits for an answer; next: stop it with `kill -INT {pid}` (it exits "
-                      f"at once", flat)
-        self.assertNotIn("twice", flat)
+        self.assertIn(f"a v2.3 next (pid {pid}) waits for an answer; next: end it: as its user:", flat)
+        self._assert_v23_text(flat)
         self.assertFalse(os.path.exists(COMMAND_FILE))
         self._status_file(pid, "next")
         rc, out = self._main(["load"], FakeDev())
         self.assertEqual(rc, 1, out)
         flat = " ".join(out.split())
-        self.assertIn(f"a v2.3 next (pid {pid}) is running; next: wait for it, or stop it with `kill -INT {pid}` (it "
-                      f"exits at once", flat)
-        self.assertNotIn("finishes its disc", flat)
+        self.assertIn(f"a v2.3 next (pid {pid}) is running; next: wait for it to end, or end it: as its user:", flat)
+        self._assert_v23_text(flat)
 
     def test_e_a_pid_that_runs_no_my_nimbie_is_no_live_run(self) -> None:
         s = scratch()
@@ -10445,6 +10480,15 @@ class TestResetCommand(unittest.TestCase):
         self.assertIn("moves nothing", out.getvalue())
 
 
+def readme_or_skip(case: unittest.TestCase) -> str:
+    """README.md beside this file; CASE is skipped without one (a deployed copy)."""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "README.md")
+    if not os.path.isfile(path):
+        case.skipTest("no README.md beside the file (a deployed copy)")
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
 class TestNoStaleText(unittest.TestCase):
     """No removed flag and no falsified phrase is left in README.md, the help, the
     usage, the completion or the code (this class's own source aside)."""
@@ -10457,7 +10501,9 @@ class TestNoStaleText(unittest.TestCase):
                             "Try unplugging and reconnecting", "NVM write commit time", "finds valid app, runs it",
                             "end it only when it is", "if READY flashes and LINK is dark",
                             "if ERROR flashes, it reports", "a paused v2.3 run: `kill -INT <pid>` twice",
-                            "and again while `ps -p` lists it", "do not touch its switch; 2.4 cannot clear this"]
+                            "and again while `ps -p` lists it", "do not touch its switch; 2.4 cannot clear this",
+                            "only when its status file says paused", ", and nothing below applies",
+                            "twice (a paused v2.3 batch"]
     # in any case, on word boundaries; in README only above the protocol reference,
     # which records what was done, dated
     FALSIFIED_ANY_CASE: list[str] = ["switch off", "turn off", "turning off", "power cycle if needed",
@@ -10465,11 +10511,7 @@ class TestNoStaleText(unittest.TestCase):
     PROTOCOL_HEADING: Final = "## Nimbie NB21 USB Protocol Reference"
 
     def _readme(self) -> str:
-        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "README.md")
-        if not os.path.isfile(path):
-            self.skipTest("no README.md beside the file (a deployed copy)")
-        with open(path, encoding="utf-8") as f:
-            return f.read()
+        return readme_or_skip(self)
 
     def test_no_falsified_phrase_anywhere(self) -> None:
         import inspect
@@ -10530,7 +10572,12 @@ class TestNoPowerCycle(unittest.TestCase):
     LOOK: Final = ("stay dark for 5 s", "(hopper empty) switch it on", "READY is on or flashes", "(ERROR dark)",
                    "if ERROR is lit or flashes, it reports a hardware error", "or the cable", "nothing below applies",
                    "do not touch its switch", "2.4 cannot clear this: nothing else to send",
-                   "system_profiler SPUSBDataType")
+                   "system_profiler SPUSBDataType", "never switch it off while a disc may be in it; nothing below applies",
+                   "Vendor ID 0x04d8 and Product ID 0x000b")
+
+    def _assert_spans_whole(self, lines: list[str]) -> None:
+        """No command (a backtick span) of LINES is split across two of them."""
+        self.assertEqual([x for x in lines if x.count("`") % 2], [], "\n".join(lines))
 
     def _assert_look(self, out: str) -> None:
         flat = " ".join(out.split())
@@ -10574,11 +10621,11 @@ class TestNoPowerCycle(unittest.TestCase):
         self.assertIn("`pgrep -lf my-nimbie`", out)
         self.assertNotIn("unplugging", out)
         flat = " ".join(out.split())
-        self.assertIn("wait for it to end (a stopped one: `kill -CONT` on its pid", flat, out)
-        self.assertIn("once, as its user", flat, out)
-        self.assertIn("only when its status file says paused", flat, out)
-        self.assertIn("lists no reader it left", flat, out)
+        self.assertIn("wait for it to end (a stopped one that is no v2.3 run: `kill -CONT` on its pid", flat, out)
+        self.assertIn("`kill -INT` on its pid once", flat, out)
+        self.assertIn(f"a v2.3 run: {' '.join(V23_STOP_TEXT.split())}); {' '.join(_V23_TAIL.split())}", flat, out)
         self.assertNotIn("again while", flat, out)
+        self._assert_spans_whole(out[out.index("ERROR 022"):].splitlines())
         self.assertIn("`ps -axo pid,user,command`", flat, out)
         self.assertIn("then look at the tray", flat, out)
         self.assertNotIn("end it", flat, out)
@@ -10612,6 +10659,7 @@ class TestNoPowerCycle(unittest.TestCase):
         self.assertIn(" ".join(NO_NIMBIE_TEXT.split()), " ".join(out.split()))
         self.assertIn("switch it on", out)
         self._assert_look(out)
+        self._assert_spans_whole(out[out.index("no Nimbie is enumerated"):].splitlines())
         self.assertNotRegex(out, r"ERROR \d{3}")   # no ERROR line; the look names the ERROR LED
         self.assertEqual(self._any_case(out), [], out)
 
@@ -10642,6 +10690,56 @@ class TestNoPowerCycle(unittest.TestCase):
         self.assertEqual([x for x in fakedev_log(s) if x.startswith("W ")], [], out)
         self.assertIn("  my-nimbie reset --sign-and-reset", out)
         self.assertNotIn("Traceback", out)
+
+    def test_j_readme_upgrading_names_how_to_end_a_v23_run(self) -> None:
+        section = readme_or_skip(self).split("## Upgrading from 2.3", 1)[1].split("\n## ", 1)[0]
+        self.assertIn(" ".join(V23_STOP_TEXT.split()), " ".join(section.split()))
+
+
+class TestWrapKept(unittest.TestCase):
+    """wrap_kept splits no command (a backtick span) across lines: plain
+    textwrap ended a line inside one, `my-nimbie reset` apart from its
+    `--sign-and-reset`."""
+
+    def test_a_a_span_that_does_not_fit_moves_whole(self) -> None:
+        lines = wrap_kept("a" * 80 + " `ps -axo pid,pgid,stat,command` end", 96, "    - ", "      ")
+        self.assertEqual(lines, ["    - " + "a" * 80, "      `ps -axo pid,pgid,stat,command` end"])
+
+
+class TestOneOwner(unittest.TestCase):
+    """A text with one owner is written once in the code: a second copy of
+    how a v2.3 run is ended drifts from the first (022 and 096 differed)."""
+
+    @staticmethod
+    def texts() -> list[tuple[int, str]]:
+        """Every str constant of this file outside the tests (Test classes,
+        the child cases) as (line, text): a constant that is no part of an
+        f-string, and each f-string's literal parts joined as one."""
+        import ast
+        with open(os.path.realpath(__file__), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        found: list[tuple[int, str]] = []
+
+        def walk(node: ast.AST) -> None:
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.ClassDef)) and (child.name.startswith("Test")
+                                                                           or child.name.endswith("_case")):
+                    continue
+                if isinstance(child, ast.JoinedStr):
+                    found.append((child.lineno, "".join(v.value for v in child.values
+                                                        if isinstance(v, ast.Constant) and isinstance(v.value, str))))
+                elif isinstance(child, ast.Constant) and isinstance(child.value, str):
+                    found.append((child.lineno, child.value))
+                else:
+                    walk(child)
+        walk(tree)
+        return found
+
+    def test_a_how_to_end_a_v23_run_is_written_once(self) -> None:
+        texts = self.texts()
+        for phrase in ("on its pid once", "lists no reader it left"):
+            self.assertEqual(sum(t.count(phrase) for _, t in texts), 1,
+                             f"{phrase!r} at lines {[line for line, t in texts if phrase in t]}")
 
 
 class TestUsbLock(unittest.TestCase):
@@ -11428,8 +11526,9 @@ class TestAllowedPackets(unittest.TestCase):
         rc, out = self._run(cmd_reset, ["reset", "--sign-and-reset"], FakeDev(bootloader=True), FakeDev())
         self.assertEqual((rc, self._writes(s)), (1, []), out)
         self.assertIn("ERROR 084 [1]: stopped at the bootloader check", out)
-        self.assertIn("; next: both 04D8:000B and 1723:0945 are enumerated: nothing is sent; wait 60 s, then "
-                      "`my-nimbie status`; if it stays, the normal-mode verbs work", out)
+        self.assertIn("; next: both 04D8:000B and 1723:0945 are enumerated: nothing is sent; if ERROR is lit or "
+                      "flashes: nothing else to send; else wait 60 s, then `my-nimbie status`; if it stays, the "
+                      "normal-mode verbs work", out)
 
     def test_l_one_reset_names_one_action(self) -> None:
         s = scratch()
@@ -11499,7 +11598,8 @@ class TestAllowedPackets(unittest.TestCase):
         rc, out = self._run(cmd_reset, ["reset", "--sign-and-reset"], FakeDev())
         self.assertEqual((rc, self._writes(s)), (1, []), out)
         self.assertIn("ERROR 084 [1]: stopped at the bootloader check", out)
-        self.assertIn("; next: the Nimbie is in normal mode: nothing to recover; `my-nimbie status`", out)
+        self.assertIn("; next: the Nimbie is in normal mode: nothing to recover; if ERROR is lit or flashes: nothing "
+                      "else to send; else `my-nimbie status`", out)
         self.assertNotIn("stays in bootloader mode", out)
 
     def test_r_sign_and_reset_with_no_nimbie_names_reset(self) -> None:
