@@ -773,7 +773,8 @@ recoverable.
 **Root cause:** Command `0x56` invalidates the application validity signature in
 NVM. On every subsequent power-on, the bootloader checks that signature, finds it
 invalid, and stays in bootloader mode instead of running the firmware. A plain power
-cycle does NOT fix this -- the signature must be re-written before power cycling.
+cycle does NOT fix this -- the signature must be re-written: `my-nimbie reset
+--sign-and-reset` ("Recovery Procedure"; no power cycle).
 
 ### Bootloader Device Identity
 

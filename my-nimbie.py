@@ -2018,8 +2018,9 @@ NO_NIMBIE_TEXT: Final = ("look at the tray, the dropper, the gripper and the cam
                          "wheels may spin) and wait 36 s; if LINK is dark and READY is on or flashes (ERROR dark), "
                          "it is on and sees no USB link: do not touch its switch; replug the cable at both ends, or "
                          "try another cable or port (`system_profiler SPUSBDataType` lists what the Mac sees), and "
-                         "wait 36 s; if ERROR flashes, it reports a hardware error: do not touch its switch (README "
-                         "\"ERROR LED State — Not Yet Readable\"); else unplug and replug the USB cable (the cam "
+                         "wait 36 s; if ERROR is lit or flashes, it reports a hardware error: do not touch its "
+                         "switch; 2.4 cannot clear this: nothing else to send (README \"ERROR LED State — Not Yet "
+                         "Readable\"); else unplug and replug the USB cable (the cam "
                          "wheels may spin) and wait 36 s; never switch the Nimbie off while a disc may be in it")
 
 
@@ -2454,8 +2455,10 @@ class NimbieDevice:
                 f"    - macOS security is blocking USB access\n"
                 f"      Check: System Settings → Privacy & Security → USB\n"
                 f"    - another program holds the interface (a my-nimbie verb, an older copy, or another\n"
-                f"      tool; `pgrep -lf my-nimbie` lists the my-nimbie ones): wait for it to end (a stopped\n"
-                f"      one: `kill -CONT <pid>`; a paused v2.3 run: `kill -INT <pid>` twice, as its user); then\n"
+                f"      tool; `pgrep -lf my-nimbie` lists the my-nimbie ones; `ps -axo pid,user,command` lists\n"
+                f"      every process): wait for it to end (a stopped one: `kill -CONT` on its pid; a v2.3 run:\n"
+                f"      `kill -INT` on its pid, as its user, and again while `ps -p` lists it (a paused v2.3\n"
+                f"      batch exits only at the second, a v2.3 next at the first)); then\n"
                 f"      look at the tray, the dropper, the gripper and the cam wheels, take out what you see,\n"
                 f"      and run `my-nimbie reset --check-gripper` (hopper empty)")
 
@@ -8563,7 +8566,8 @@ class TestNoStaleText(unittest.TestCase):
     FALSIFIED: list[str] = ["--usb-reset", "drops any held disc", "same-size directories are skipped",
                             "scans all command bytes", "Scan USB command space", "Scan Nimbie USB command space",
                             "Try unplugging and reconnecting", "NVM write commit time", "finds valid app, runs it",
-                            "end it only when it is", "if READY flashes and LINK is dark"]
+                            "end it only when it is", "if READY flashes and LINK is dark",
+                            "if ERROR flashes, it reports", "a paused v2.3 run: `kill -INT <pid>` twice"]
     # in any case, on word boundaries; in README only above the protocol reference,
     # which records what was done, dated
     FALSIFIED_ANY_CASE: list[str] = ["switch off", "turn off", "turning off", "power cycle if needed",
@@ -8634,7 +8638,8 @@ class TestNoPowerCycle(unittest.TestCase):
 
     # U's no-Nimbie look, each after "what you see": literals, not NO_NIMBIE_TEXT
     LOOK: Final = ("stay dark for 5 s", "(hopper empty) switch it on", "READY is on or flashes", "(ERROR dark)",
-                   "if ERROR flashes", "do not touch its switch", "system_profiler SPUSBDataType")
+                   "if ERROR is lit or flashes", "do not touch its switch", "2.4 cannot clear this: nothing else to send",
+                   "system_profiler SPUSBDataType")
 
     def _assert_look(self, out: str) -> None:
         flat = " ".join(out.split())
@@ -8677,8 +8682,9 @@ class TestNoPowerCycle(unittest.TestCase):
         self.assertIn("`pgrep -lf my-nimbie`", out)
         self.assertNotIn("unplugging", out)
         flat = " ".join(out.split())
-        self.assertIn("wait for it to end (a stopped one: `kill -CONT <pid>`", flat, out)
-        self.assertIn("`kill -INT <pid>` twice, as its user", flat, out)
+        self.assertIn("wait for it to end (a stopped one: `kill -CONT` on its pid", flat, out)
+        self.assertIn("again while `ps -p` lists it", flat, out)
+        self.assertIn("`ps -axo pid,user,command`", flat, out)
         self.assertIn("then look at the tray", flat, out)
         self.assertNotIn("end it", flat, out)
 
