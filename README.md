@@ -220,7 +220,7 @@ my-nimbie batch readdvd --target-dir /Volumes/ext-data/
 |--------|-------------|
 | (none) | Normal mode: prints the device state, moves nothing (to move a disc: `eject go`, `reject go`, `close-tray`). Bootloader mode: prints `my-nimbie reset --sign-and-reset`, sends nothing |
 | `--diagnostics` | Show device diagnostics (state, DIAG values, bootloader info) |
-| `--check-gripper` | With the hopper empty and no lit or flashing ERROR: looks at the tray and the drive, then sends ACCEPT (`52 02`) once and says where the disc went (see "Monitoring") |
+| `--check-gripper` | With the hopper empty and no lit or flashing ERROR: looks at the tray and the drive, then sends ACCEPT (`52 02`) once and says where the disc went (see "Error Recovery") |
 | `--sign-and-reset` | Bootloader recovery: PROGRAM_COMPLETE, SIGN_FLASH twice, 60 s, RESET_DEVICE |
 
 One `reset` runs one action: its action flags exclude each other. The bootloader
@@ -339,7 +339,7 @@ the log (`-L`) is `$LOG_BASE_DIR/<user>/my-nimbie.log`. What every user shares, 
 there is one machine, lives in `$DATA_BASE_DIR/my-nimbie/` (mode 2770, the group of
 `$DATA_BASE_DIR`; see "Upgrading from 2.3"): `cmd-child.pid`, the running reader's
 pid, `run`, the lock every verb that opens USB or runs `drutil` or `diskutil`
-holds (see "Monitoring"), and `disc-in-mechanism`, the marker (see "Monitoring"). Both bases
+holds (see "Monitoring"), and `disc-in-mechanism`, the marker (see "Error Recovery"). Both bases
 come from `/LINKS/default/site.conf` (`DATA_BASE_DIR`, `LOG_BASE_DIR`); without it
 they are `/var/db` and `/var/log`. `<user>` is the user my-nimbie runs as.
 A missing `<base>/<user>` stops the run with ERROR 068 and the one root command that
@@ -440,7 +440,140 @@ running) refuses the next verb that moves, and `unmount`, with ERROR 097: "a rea
 `status` prints that line. `pause` sets the pause flag and stops the reader's group,
 `unpause` removes the flag and resumes it; with no live reader each says so ("no
 reader to suspend (<why>)"), rc 0. Both act only on the invoking user's run (ERROR
-099 otherwise). `status` prints the marker first, `marker <path>: #N since <t> at
+099 otherwise). In 2.4 `pause` holds before the next load only: the disc just read
+is still dropped; touch a bin only once the batch prints `*** BATCH PAUSED ***`.
+
+The marker, its exits and `reset --check-gripper` are in "Error Recovery".
+
+---
+
+## Error Recovery
+
+A disc a v2.3 run may have left in the mechanism is asked for by the first 2.4
+command on a machine: "Upgrading from 2.3".
+
+### Exit codes
+
+| rc | Meaning |
+|----|---------|
+| 0 | done |
+| 1 | a stop or an error (its `ERROR <code> [1]` line) |
+| 2 | usage: a verb, flag or value my-nimbie does not take |
+| 130 | a signal: Ctrl-C, SIGTERM, SIGHUP or `my-nimbie cancel` (below) |
+
+### Ctrl-C and other signals
+
+Ctrl-C finishes the motion in progress, then stops (rc 130); its line can come up
+to 125 s late, during PLACE's USB read; run under nohup or tmux. This holds for SIGINT,
+SIGTERM and SIGHUP in every verb that moves (a SIGHUP ignored at the start, as under
+nohup, stays ignored; on a SIGHUP the output goes on into the log file of `-L`, else
+nowhere); the run writes `stop requested: finishing <what>` at once and stops at
+its next check point: before its first motion and after its last, between the
+open and PLACE (the empty tray closed first), before each reader, in the pause
+waits, and in the wait for the mount. Every other verb exits 130 at once.
+
+Ctrl-C (or `my-nimbie cancel`, which sends SIGINT to the run) during a read
+ends the reader and leaves the disc in the closed drive: the reader runs in its
+own session, so the signal reaches only the run, which sends SIGTERM to the
+reader's process group, and SIGKILL 10 s later if any of it still runs. The run
+then stops with `ERROR 079 [130]: stopped at the read`; the disc is not rejected.
+While the reader runs, a second Ctrl-C does not cut that short.
+
+### Where the disc is, and what comes next
+
+A stop line names one of eight places, then one `next:`. In a run it names the
+run's command again, with `--offset <M>` (M = N - 1, so it starts at #N); `#?` is a
+disc whose number is not known. Every next that sends you to check-gripper reads,
+in full, "(hopper empty; if ERROR is lit or flashes: nothing else to send)
+`my-nimbie reset --check-gripper`".
+
+| Place | Where | `next:` |
+|-------|-------|---------|
+| D | #N in the closed drive, not known to be read | `my-nimbie <verb> <flavor> --use-loaded --offset <M>` reads it again; or `my-nimbie eject go`: front bin, recorded UNVERIFIED |
+| T | #N on the open tray, nothing held | `my-nimbie eject go` (front bin, UNVERIFIED); or `my-nimbie close-tray`, then `... --use-loaded --offset <M>` |
+| G | #N must be taken out by hand; a HAND marker is kept | take #N off the tray or out of the drive (`my-nimbie open-tray` first), look at the dropper and the cam wheels and take out what you see; then `my-nimbie close-tray` and check-gripper |
+| M | #N may be in the mechanism; a marker, if any, is kept | wait until the time it names while the marker is young; look at the gripper, the dropper and the cam wheels and take out what you see; with the tray out, `my-nimbie close-tray`; then check-gripper |
+| H | bit 4 reads 1 and nothing explains it; a HAND marker is written | take out by hand what you see on the tray, in the dropper or the cam wheels; then, the tray closed, check-gripper |
+| U | a USB write or read failed (or no Nimbie is enumerated) | the look first; a lit or flashing ERROR: nothing else to send; in bootloader mode `my-nimbie reset --sign-and-reset`; else the LED checks and the replug, then 36 s; then, with a marker, check-gripper, else the command again |
+| R | #N went to the lower bin by the owner's REJECT; a REJECT marker is kept | empty the hopper; check-gripper; look that #N lies in the lower bin; refill; then the run's command with `--offset <N>` |
+| N | nothing moved, nothing in hand | fix what the line names; then the command again |
+
+No text says to switch the Nimbie off while a disc may be in it; only check-gripper's
+two cases of bit 4 still reading 1 (below) say to switch it off and on, with the
+Nimbie emptied and looked at.
+
+### What a verb that moves does, by what it finds
+
+Before any motion, `load` (its first step) and `eject go` / `reject go` decide by
+the marker and the state, top down, the first match deciding:
+
+- a PLACE, LIFT or REJECT marker: refused before USB (M); a HAND marker: refused (G);
+- the state read fails: U; a reply out of shape: M, a HAND `#?` marker written;
+- bit 4 reads 1: H, a HAND marker written;
+- the tray closed and no disc seen: `load` goes on; `eject go` and `reject go` stop
+  N (the drive shows no disc: `my-nimbie open-tray` first if one is there);
+- the tray closed and a disc seen: `load` stops D; `eject go` and `reject go` open
+  the tray and lift it;
+- the tray out with a disc on it: `load` stops N (`my-nimbie close-tray`, then
+  `--use-loaded`); `eject go` and `reject go` lift it;
+- the tray out and empty: both stop N.
+
+A disc is *seen* on the open tray at bit 3; in the closed drive when bit 3 reads 1
+or `drutil status` shows media: `load` and check-gripper ask it once bit 5 has held
+0 for `load_settle_time`, twice, 1 s apart; `eject go` and `reject go` once. A failed
+`drutil status` stops N.
+
+`load` then opens the tray and polls bit 3 for 5 s (a disc on it: T; bit 4: H).
+With the hopper empty it closes the tray and stops N (ERROR 134; later in a batch
+the run ends, rc 0). Else it writes the PLACE marker and sends PLACE once, never
+again, reading its reply for up to 125 s: `AT+S07` with the disc on the tray
+removes the marker and closes the tray; anything else stops M, the marker kept and
+the tray out.
+
+`eject go` and `reject go` then poll bit 3 for 5 s (no disc: G, a HAND marker),
+write the LIFT marker and send LIFT. `AT+O` with bit 3 then reading 0 lifted the
+disc: the tray closes, the drop follows (ACCEPT to the front bin, REJECT to the
+lower one) and bit 4 is polled for 10 s: 0 ends it (ACCEPT removes the marker,
+REJECT keeps its own), still 1 stops M. `AT+O` with the disc still on the tray stops
+G (HAND `lift-failed`); any other reply M; a USB error U.
+
+`batch` does not start with the tray out (ERROR 159: look, then `my-nimbie
+close-tray`). Under `--use-loaded`, `next` with a disc on the open tray stops T
+(ERROR 160); `batch`'s remount of a disc in the drive that is not mounted runs only
+with bit 4 reading 0 and media, and closes only once bit 3 shows the disc on the
+open tray (else G, ERROR 162, a HAND marker).
+
+`open-tray`, `close-tray` and `reset --check-gripper` decide by the marker (below).
+
+### The close rule
+
+2.4 closes the tray by itself only with bit 4 just read 0 (or 1 explained by a
+marker) and bit 3 0, or 1 for the disc it just placed or opened out: in `load` once
+the hopper read empty and after `AT+S07`; in `eject go` and `reject go` after the
+lift, before the drop; in `batch --use-loaded`'s remount; and at a stop request
+between the open and PLACE. Every other close is `my-nimbie close-tray`, your act.
+
+### Bit 4
+
+Bit 4 is read as "a disc may be held"; what it reads after a normal LIFT is not
+observed, so 2.4 never places on bit 4 reading 0 alone: with no marker, the last
+motion of the gripper was a drop that answered `AT+O`, or check-gripper's ACCEPT.
+Bit 4 reading 1 is explained by a LIFT, REJECT or HAND marker with no disc seen.
+Every decision read that shows bit 4 reading 1 with no marker writes a HAND marker
+(`#N`, else `#?`) before any motion, and no verb that moves runs on it again before
+check-gripper. The status collector's reads write nothing.
+
+### The marker
+
+The marker `disc-in-mechanism` lives in the folder every user shares
+(`$DATA_BASE_DIR/my-nimbie/`, see "State and log files"): there is one mechanism,
+so one user's marker holds every user's verbs. It is one line: the disc (`#N`, or
+`#?`), its time, its step (PLACE, LIFT, REJECT or HAND, with why a HAND was
+written), the state read, the writer's pid, and `motion=` while a motion runs. A
+PLACE marker goes once the disc landed, a LIFT marker once the drop answered and bit 4 reads 0;
+REJECT and HAND markers stay until check-gripper.
+
+`status` prints the marker first, `marker <path>: #N since <t> at
 <step>`, followed by "; in flight: <verb> pid <P>" beside a live run, by "; wait
 until <t>" while the motion it names may still run, by the ahead text while its
 time lies ahead of the clock, else by "; next: (hopper empty; if ERROR is lit or
@@ -477,6 +610,8 @@ writes HAND `#?` first. Each rewrites the marker with `motion=OPEN` or
 clears the last run's recorded stop. With a marker and no Nimbie enumerated, a verb
 that connects to the Nimbie stops U (ERROR 152), the marker kept.
 
+### `reset --check-gripper`
+
 `reset --check-gripper` is the marker's last exit, and the one next of every
 stop that leaves a disc in the mechanism (M, G, H, U with a marker, R). It wants
 the hopper empty and no lit or flashing ERROR (then nothing else is sent: what
@@ -505,35 +640,6 @@ A U stop whose Nimbie is enumerated asks whether `04D8:000B` is (it only
 enumerates): then its next names the bootloader and `reset --sign-and-reset`
 instead of the ERROR LED's branch and the replug.
 
-`batch` does not start with the tray out (ERROR 159: look, then `my-nimbie
-close-tray`). Under `--use-loaded`, `next` with a disc on the open tray stops T
-(ERROR 160); `batch`'s remount of a disc in the drive that is not mounted runs only
-with bit 4 reading 0 and media, and closes only once bit 3 shows the disc on the
-open tray (else G, ERROR 162, a HAND marker).
-
-Ctrl-C (or `my-nimbie cancel`, which sends SIGINT to the run) during a read
-ends the reader and leaves the disc in the closed drive: the reader runs in its
-own session, so the signal reaches only the run, which sends SIGTERM to the
-reader's process group, and SIGKILL 10 s later if any of it still runs. The run
-then stops with `ERROR 079 [130]: stopped at the read`; the disc is not rejected.
-While the reader runs, a second Ctrl-C does not cut that short.
-
----
-
-## Error Recovery
-
-A disc a v2.3 run may have left in the mechanism is asked for by the first 2.4
-command on a machine: "Upgrading from 2.3".
-
-Ctrl-C finishes the motion in progress, then stops (rc 130); its line can come up
-to 125 s late, during PLACE's USB read; run under nohup or tmux. This holds for SIGINT,
-SIGTERM and SIGHUP in every verb that moves (a SIGHUP ignored at the start, as under
-nohup, stays ignored; on a SIGHUP the output goes on into the log file of `-L`, else
-nowhere); the run writes `stop requested: finishing <what>` at once and stops at
-its next check point: before its first motion and after its last, between the
-open and PLACE (the empty tray closed first), before each reader, in the pause
-waits, and in the wait for the mount. Every other verb exits 130 at once.
-
 ### Double Disc Loading — Prevention
 
 The Nimbie has **no hardware detection** for double-loaded discs. Two discs can
@@ -561,7 +667,8 @@ to only load one disc at a time — look out for discs that are stuck together."
 ends the reader and stops with the discs in the drive; then `my-nimbie open-tray`,
 take both off by hand, `my-nimbie close-tray`, put them on top of the hopper one
 at a time, and run again with the stop line's `--offset` (without `--use-loaded`).
-2.4 does not detect a double load.
+Switch the Nimbie off only if the rattling goes on after Ctrl-C. 2.4 does not
+detect a double load.
 
 ---
 
