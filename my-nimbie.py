@@ -2252,10 +2252,14 @@ verbose = False
 debug = False
 deepdebug = False
 dry_run = False
-interrupted = False
+interrupted = False   # a stop request (signal_handler): the verb that moves stops at its next check point
 batch_status = None  # set to BatchStatus instance during batch runs
 _debug_log_fh = None  # set when -DD active: dbg/ddbg write here only (not tee'd to terminal)
 _active_cmd_proc = None  # subprocess.Popen of the currently running on_load command
+_mover = False   # main: the verb run moves (LOCK_EX_VERBS), so a signal is a stop request, never an exit
+_signal_nr: int | None = None   # the signal of the stop request, for check_point's dbg
+_motion_name = ""   # the motion in flight (NimbieDevice.motion), named by signal_handler's line
+_log_path: str | None = None   # the log the tee writes (-L, log_file): where SIGHUP points fds 1 and 2
 
 
 # ---------------------------------------------------------------------------
@@ -2345,27 +2349,58 @@ def _start_status_json_collector(nimbie: StateSource, status_json_path: str, int
 
 
 
-def signal_handler(_signum: int, _frame: FrameType | None) -> None:
-    """Sets `interrupted`; kills nothing. While a reader runs (batch or next) no
-    signal exits: the reader's watchdog ends the reader's group, its one owner,
-    and the run then stops D with rc 130. Otherwise a second signal, or a first
-    one outside a batch, exits 130 at once."""
-    global interrupted
-    reader = _active_cmd_proc is not None
-    if interrupted:
-        if reader:
-            return
-        print("\n  Aborting.", file=sys.stderr)
-        sys.exit(130)
-    interrupted = True
-    if reader:
-        print("\n  Interrupted — ending the reader; the disc stays in the drive...", file=sys.stderr)
-    elif batch_status:
-        print("\n  Interrupted — finishing current disc, then stopping...", file=sys.stderr)
-    else:
-        # Not in batch mode — exit immediately
+def signal_handler(signum: int, _frame: FrameType | None) -> None:
+    """The one handler of SIGINT, SIGTERM and SIGHUP (main installs it). In a
+    verb that moves (`_mover`) a signal is a stop request: it sets
+    `interrupted` and writes one line to fd 2, once; the verb finishes the
+    motion in progress and stops with rc 130 at its next check point
+    (check_point), and a running reader is ended by its watchdog. It never
+    exits, touches no USB and calls no dbg (buffered streams are not
+    reentrant): os.write, its OSError ignored. A SIGHUP first points fds 1 and
+    2 at the log the tee writes (else /dev/null), so no later write meets the
+    hung-up terminal. Any other verb exits 130 at once."""
+    global interrupted, _signal_nr
+    if not _mover:
         print("", file=sys.stderr)
         sys.exit(130)
+    if signum == signal.SIGHUP:
+        for path in (_log_path, os.devnull):
+            if path is None:
+                continue
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+            except OSError:
+                continue
+            try:
+                os.dup2(fd, 1)
+                os.dup2(fd, 2)
+            except OSError:
+                pass
+            os.close(fd)
+            break
+    if interrupted:
+        return
+    interrupted = True
+    _signal_nr = signum
+    what = ("the read: its reader is ended, the disc stays in the drive" if _active_cmd_proc is not None
+            else _motion_name or "the current step")
+    try:
+        os.write(2, f"\n  stop requested: finishing {what}\n".encode())
+    except OSError:
+        pass
+
+
+def check_point(code: str, place: Place, when: str) -> None:
+    """A check point of a verb that moves, CODE its own: a stop another thread
+    recorded is raised here (raise_recorded); a stop request (signal_handler)
+    stops at PLACE with rc 130, WHEN naming the point, and the signal is
+    logged here, the handler logging nothing."""
+    raise_recorded()
+    if not interrupted:
+        return
+    name = signal.Signals(_signal_nr).name if _signal_nr is not None else "a signal"
+    dbg(f"check_point: {name} asked for a stop; it stops here, {when}: {code} at {place.letter}")
+    stop(code, "the stop request", place, f"INTERRUPTED: {name} {when}", rc=130)
 
 
 def sigusr1_handler(_signum: int, _frame: FrameType | None) -> None:
@@ -2737,6 +2772,7 @@ def _wait_for_pause_command(status: BatchStatus) -> str:
 
     status.update("PAUSED — command failed, waiting for: accept / retry / stop")
     while True:
+        check_point("185", Place("D"), "while paused on the failed read")
         time.sleep(0.5)
         try:
             with open(COMMAND_FILE) as f:
@@ -2754,16 +2790,19 @@ def _wait_for_pause_command(status: BatchStatus) -> str:
 def _wait_if_paused(status: BatchStatus) -> None:
     """If PAUSE_FILE exists, block until it is removed (unpause/continue).
 
-    Called at the start of each disc loop iteration in cmd_batch/cmd_next so
-    that 'my-nimbie pause' takes effect between discs.  The running command
-    child process is suspended separately via SIGSTOP by cmd_pause().
+    Called at the start of each disc loop iteration in cmd_batch so that
+    'my-nimbie pause' takes effect between discs, a check point before and
+    while it waits.  The running command child process is suspended
+    separately via SIGSTOP by cmd_pause().
     """
+    check_point("186", Place("N"), "before the next load")
     if not os.path.exists(PAUSE_FILE):
         return
     msg(f"\n  *** BATCH PAUSED *** — use 'my-nimbie unpause' to resume.")
     if status:
         status.update("paused — waiting for unpause")
     while os.path.exists(PAUSE_FILE):
+        check_point("187", Place("N"), "while paused before the next load")
         time.sleep(1)
     msg("  Resumed.")
     if status:
@@ -2924,7 +2963,7 @@ def _setup_log_tee(logpath: str) -> None:
     After this call 'tail -f <logpath>' from another terminal shows live output.
     """
     import atexit
-    global _TEE_PROC
+    global _TEE_PROC, _log_path
 
     try:
         # What was printed before stays before: a pipe's buffered stdout would
@@ -2944,6 +2983,7 @@ def _setup_log_tee(logpath: str) -> None:
         )
         os.close(orig_stdout_fd)
         _TEE_PROC = tee_proc  # pyright: ignore[reportConstantRedefinition]
+        _log_path = logpath
 
         # Point fd 1 and fd 2 of this process at tee's stdin pipe.
         # From now on every write to stdout or stderr (Python or subprocess)
@@ -4234,28 +4274,35 @@ class NimbieDevice:
         the packets read until the first `AT+` one, or DEADLINE_S (monotonic)
         after the write, when the reads time out (is_usb_timeout). Empty packets
         are skipped. The write goes through _send_command, so check_write runs
-        first; any other USB error stops U (133). The caller applies rule R."""
+        first; any other USB error stops U (133). The caller applies rule R.
+        While it runs, signal_handler's line names DESCRIPTION."""
+        global _motion_name
         with self._usb_lock:
-            self._send_command(packet, description)
-            end = time.monotonic() + deadline_s
-            self.moved = True
+            _motion_name = description
             packets: list[str] = []
-            while True:
-                left_ms = (end - time.monotonic()) * 1000
-                if left_ms <= 0 or self.dev is None:
-                    break
-                try:
-                    raw = bytes(self.dev.read(EP_IN, 64, timeout=max(1, math.ceil(left_ms))))   # 0 waits for ever
-                except OSError as e:
-                    if is_usb_timeout(e):
+            end = time.monotonic() + deadline_s
+            try:
+                self._send_command(packet, description)
+                end = time.monotonic() + deadline_s
+                self.moved = True
+                while True:
+                    left_ms = (end - time.monotonic()) * 1000
+                    if left_ms <= 0 or self.dev is None:
                         break
-                    stop("133", description, Place("U"), f"the read of its reply failed: {e} (read: {packets})")
-                text = raw.rstrip(b"\x00").decode("ascii", errors="replace")
-                if not text:
-                    continue
-                packets.append(text)
-                if text.startswith("AT+"):
-                    break
+                    try:
+                        raw = bytes(self.dev.read(EP_IN, 64, timeout=max(1, math.ceil(left_ms))))   # 0 waits for ever
+                    except OSError as e:
+                        if is_usb_timeout(e):
+                            break
+                        stop("133", description, Place("U"), f"the read of its reply failed: {e} (read: {packets})")
+                    text = raw.rstrip(b"\x00").decode("ascii", errors="replace")
+                    if not text:
+                        continue
+                    packets.append(text)
+                    if text.startswith("AT+"):
+                        break
+            finally:
+                _motion_name = ""
             dbg(f"motion: {description}: {packets} after {deadline_s - max(0.0, end - time.monotonic()):.1f} s")
             return packets
 
@@ -4285,6 +4332,7 @@ class NimbieDevice:
         PLACE is sent once, never retried, and its reply read under the RLock
         (motion); every other case stops."""
         self._load_step1(nr, settle_s, flavor, verb)
+        check_point("174", Place("N", nr, flavor, verb), "before the open")
         # 2. open, TRAY_OPEN_OK, bit 3 for BIT3_WAIT_S, then one read
         vrb("  Opening tray...")
         self.open_tray(Place("N", nr))
@@ -4305,6 +4353,9 @@ class NimbieDevice:
             dbg(f"load_disc: bit 1 reads 0 ({state['raw']}): the hopper is empty")
             self.close_tray(Place("N", nr))
             return "empty"
+        if interrupted:   # the close rule: the tray goes back in empty before the stop
+            self.close_tray(Place("N", nr))
+        check_point("175", Place("N", nr, flavor, verb), "after the open, before PLACE; the empty tray closed")
         # 3. the marker, then PLACE
         try:
             write_marker(Marker(nr, int(time.time()), "PLACE", state["raw"], os.getpid(), motion="PLACE"))
@@ -4644,9 +4695,8 @@ def wait_for_mount(mount_point: str, timeout: float, poll_interval: float) -> bo
 
 def unmounted_evidence(mount_point: str, timeout: float) -> str:
     """Why wait_for_mount returned False, for the stop line of a disc that stays
-    in the drive: a timeout, or a signal that ended the wait."""
-    if interrupted:
-        return f"a signal ended the wait for the mount at {mount_point}"
+    in the drive: a timeout (a signal that ended the wait stopped at the
+    caller's check_point before)."""
     return f"the disc did not mount at {mount_point} within {timeout:g} s"
 
 
@@ -5256,13 +5306,16 @@ def cmd_load(nimbie: NimbieDevice, config: configparser.ConfigParser, _args: arg
         if nimbie.moved:   # PLACE was written: the recorded stop no longer says where a disc is
             BatchStatus.clear_stop()
     if loaded == "empty":
+        check_point("177", Place("N"), "after the empty tray closed")
         hopper_empty()
+    check_point("176", Place("D"), "after the load")
 
     if not dry_run:
         vrb(f"  Waiting {settle_time}s for disc to settle...")
         time.sleep(settle_time)
 
         if not wait_for_mount(mount_point, mount_timeout, poll_interval):
+            check_point("178", Place("D"), "during the wait for the mount")
             stop("075", "the mount", Place("D"), unmounted_evidence(mount_point, mount_timeout))
 
     msg("  Disc loaded and mounted.")
@@ -5464,6 +5517,7 @@ def cmd_open_tray(nimbie: NimbieDevice, _config: configparser.ConfigParser, _arg
             _from_place(m, state, state["disc_in_tray"])
         if m is not None and incomplete(m) and not m.looked:
             _look_once(m, "`my-nimbie open-tray` again")
+        check_point("194", Place("N"), "before the open")
         msg("Opening tray...")
         _tray_move(nimbie, "OPEN", m, Place("N"))
         if not dry_run:
@@ -5471,6 +5525,7 @@ def cmd_open_tray(nimbie: NimbieDevice, _config: configparser.ConfigParser, _arg
         msg("Tray open.")
     if m is not None and state["disc_lifted"]:
         _bit4_line(m)
+    check_point("195", Place("N"), "after the tray verb")
 
 
 def cmd_close_tray(nimbie: NimbieDevice, _config: configparser.ConfigParser, _args: argparse.Namespace) -> None:
@@ -5490,6 +5545,7 @@ def cmd_close_tray(nimbie: NimbieDevice, _config: configparser.ConfigParser, _ar
                 _seen_on_tray(m, f"bit 3 reads 1 with the tray out ({state['raw']})")
             if not m.looked:
                 _look_once(m, "`my-nimbie close-tray` again")
+        check_point("196", Place("N"), "before the close")
         msg("Closing tray...")
         _tray_move(nimbie, "CLOSE", m, Place("N"))
         if not dry_run:
@@ -5497,6 +5553,7 @@ def cmd_close_tray(nimbie: NimbieDevice, _config: configparser.ConfigParser, _ar
         msg("Tray closed.")
     if m is not None and state["disc_lifted"]:
         _bit4_line(m)
+    check_point("197", Place("N"), "after the tray verb")
 
 
 def _gripper_seen(nimbie: NimbieDevice, state: NimbieState, settle_s: float) -> tuple[NimbieState, str]:
@@ -5562,6 +5619,7 @@ def cmd_check_gripper(config: configparser.ConfigParser) -> None:
     try:
         _check_gripper(nimbie, config.getfloat("batch", "load_settle_time"),
                        config.get("batch", "result_file", fallback=DEFAULT_RESULT_FILE))
+        check_point("199", Place("N"), "after check-gripper")
     finally:
         if nimbie.moved:
             BatchStatus.clear_stop()
@@ -5615,6 +5673,7 @@ def _accept(nimbie: NimbieDevice, m0: Marker | None, state: NimbieState, result_
     ACCEPT (52 02, MOTION_DEADLINE_S, sent once), DROP_SETTLE_S, bit 4
     polled (1 s) for BIT4_CLEAR_S, DIAG again; then the e-rows. A write that
     fails: the marker's letter, the old marker kept, nothing sent."""
+    check_point("198", Place("N"), "before ACCEPT")
     m = m0
     if m is None:
         m = Marker(None, int(time.time()), "HAND", state["raw"], os.getpid())
@@ -5767,6 +5826,7 @@ def _drop_by_hand(nimbie: NimbieDevice, config: configparser.ConfigParser, accep
             if accept:
                 err("040", text)
             err("041", text)
+    check_point("200", Place("N"), f"before {verb} go's motion")
     msg(f"{verb} go: {n} to the {'front' if accept else 'lower'} bin...")
     try:
         (nimbie.eject_accept if accept else nimbie.eject_reject)(nr)
@@ -5774,6 +5834,7 @@ def _drop_by_hand(nimbie: NimbieDevice, config: configparser.ConfigParser, accep
         if nimbie.moved:   # a motion was written: the recorded stop no longer says where a disc is
             BatchStatus.clear_stop()
     if dry_run:
+        check_point("201", Place("N"), f"after {verb} go")
         return
     if accept:
         text = f"{n} is on top of the front bin, UNVERIFIED: take it off now"
@@ -5791,6 +5852,7 @@ def _drop_by_hand(nimbie: NimbieDevice, config: configparser.ConfigParser, accep
         dbg(f"{verb} go: the result line not written to {result_file}: {e.strerror}")
         text += f" (the result line not written to {result_file}: {e.strerror})"
     msg(f"  {text}")
+    check_point("202", Place("N"), f"after {verb} go's result line")
 
 
 # ---------------------------------------------------------------------------
@@ -6258,6 +6320,7 @@ def cmd_reset(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, a
             stop("084", "the bootloader check", Place("N", next=nxt),
                  f"--sign-and-reset needs {bl} enumerated and {nb} not: {bl} "
                  f"{'enumerated' if bl_dev else 'absent'}, {nb} {'enumerated' if nimbie_dev else 'absent'}")
+        check_point("203", Place("N"), "before PROGRAM_COMPLETE")
         # The RESET may spin the cam wheels: the marker stays through it, a HAND #? where none was
         marker = read_marker()
         if marker is None:
@@ -6310,6 +6373,8 @@ def cmd_reset(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, a
         msg("")
         msg("  The Nimbie should re-enumerate as VID=0x1723 PID=0x0945 (normal mode).")
         msg("  Do NOT send any more USB commands — that can re-enter bootloader mode.")
+        check_point("204", Place("N", next="wait a few seconds, then `my-nimbie status`; send nothing else"),
+                    "after RESET_DEVICE")
         return
 
     # --- Standard recovery / diagnostics ---
@@ -7132,6 +7197,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
             loaded = nimbie.load_disc(status.at_nr, settle_time, status.flavor, status.mode)
             dbg(f"cmd_next: load_disc returned {loaded}")
             if loaded == "empty":   # next's one disc is its first
+                check_point("179", Place("N"), "after the empty tray closed")
                 hopper_empty()
 
         if not dry_run:
@@ -7142,6 +7208,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
 
             dbg(f"cmd_next: waiting for mount at {mount_point}")
             if not wait_for_mount(mount_point, mount_timeout, poll_interval):
+                check_point("180", Place("D"), "during the wait for the mount")
                 stop("076", "the mount", Place("D"), unmounted_evidence(mount_point, mount_timeout))
             dbg("cmd_next: disc mounted successfully")
 
@@ -7177,12 +7244,14 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
         else:
             # Run command
             dbg(f"cmd_next: running on_load command")
+            check_point("181", Place("D"), "before the reader")
             rc, elapsed = run_command(on_load, mount_point, disc_nr, target_dir, dir_name, status=status)
             dbg(f"cmd_next: on_load returned rc={rc}, elapsed={elapsed:.1f}s")
 
             # Validate: only a read that succeeded, so it cannot hide a failed one
-            if on_validate and rc == 0 and not interrupted:
+            if on_validate and rc == 0:
                 dbg(f"cmd_next: running on_validate command")
+                check_point("182", Place("D"), "before the validator")
                 rc, _ = run_command(on_validate, mount_point, disc_nr, target_dir, dir_name)
                 dbg(f"cmd_next: on_validate returned rc={rc}")
             else:
@@ -7205,6 +7274,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
                 rc = 0
             elif answer == "retry":
                 msg("  Received RETRY — re-running command...")
+                check_point("183", Place("D"), "before the reader")
                 rc, elapsed = run_command(on_load, mount_point, disc_nr, target_dir, dir_name, status=status)
                 dbg(f"cmd_next: retry on_load returned rc={rc}, elapsed={elapsed:.1f}s")
             elif answer == "stop":   # the read-failed stop D below
@@ -7250,6 +7320,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
         status.record_accept(index=index_val, dir_name=dir_name, source_size=source_size,
                              elapsed=elapsed, total_elapsed=total_elapsed)
         status.at_nr = index_val + 1   # #N's result line is written
+        check_point("184", Place("N"), "after the disc's result line")
 
         if loaded == "more":
             msg("  Hopper has more discs available.")
@@ -7355,8 +7426,6 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
 
         # Install SIGUSR1 handler for live status queries
         signal.signal(signal.SIGUSR1, sigusr1_handler)
-        # SIGTERM (kill <pid>) → same graceful stop as Ctrl-C
-        signal.signal(signal.SIGTERM, signal_handler)
 
         # Prevent macOS display sleep and idle sleep for the entire batch.
         #
@@ -7420,10 +7489,8 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
 
         first_disc_use_loaded = use_loaded
 
-        while not interrupted:
+        while True:
             _wait_if_paused(status)
-            if interrupted:
-                break
 
             status.disc_nr += 1
             index_val = status.disc_nr + (effective_offset or 0)
@@ -7455,6 +7522,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 loaded = nimbie.load_disc(index_val, settle_time, status.flavor, status.mode)
                 if loaded == "empty":
                     if status.disc_nr == 1:   # the run's first disc: nothing was read
+                        check_point("189", Place("N"), "after the empty tray closed")
                         hopper_empty()
                     msg("  Hopper empty. Stopping.")
                     break
@@ -7466,6 +7534,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                     time.sleep(settle_time)
 
                 if not wait_for_mount(mount_point, mount_timeout, poll_interval):
+                    check_point("188", Place("D"), "during the wait for the mount")
                     stop("077", "the mount", Place("D"), unmounted_evidence(mount_point, mount_timeout))
 
             # Clear DVD title cache for new disc
@@ -7500,10 +7569,12 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 elapsed = 0.0
             else:
                 # Run command
+                check_point("191", Place("D"), "before the reader")
                 rc, elapsed = run_command(on_load, mount_point, status.disc_nr, target_dir, dir_name, status=status)
 
                 # Validate: only a read that succeeded, so it cannot hide a failed one
-                if on_validate and rc == 0 and not interrupted:
+                if on_validate and rc == 0:
+                    check_point("192", Place("D"), "before the validator")
                     rc, _ = run_command(on_validate, mount_point, status.disc_nr, target_dir, dir_name)
 
             # Pause-on-error (or "pause" command): keep disc in drive, wait for command
@@ -7522,6 +7593,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                     rc = 0
                 elif answer == "retry":
                     msg("  Received RETRY — re-running command...")
+                    check_point("193", Place("D"), "before the reader")
                     rc, elapsed = run_command(on_load, mount_point, status.disc_nr, target_dir, dir_name, status=status)
                 elif answer == "stop":   # the read-failed stop D below
                     msg("  Received STOP")
@@ -7570,14 +7642,15 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         # Stop collector before summary — prevents USB calls after batch ends
         # (collector calling get_state on a disconnected device can segfault in libusb)
         joined = stop_collector(_collector_thread)
-        raise_recorded()   # a collector's record after the last check point is the run's stop (U)
+        # a collector's record after the last check point is the run's stop (U)
+        check_point("190", Place("N"), "after the batch's last disc")
         if not joined:
             warn(COLLECTOR_LEFT)
 
         # Summary
-        final_state = "interrupted" if interrupted else "finished"
+        final_state = "finished"
         status.finish(final_state)
-        status.write_result_trailer("INTERRUPTED" if interrupted else "FINISHED")
+        status.write_result_trailer("FINISHED")
 
         msg(f"\n{'=' * 60}")
         msg(f"  Batch {final_state} (flavor: {flavor_label})")
@@ -8464,6 +8537,7 @@ def new_scratch() -> str:
     into it, and the module state put back to the runner's start values (a
     `run` fd an in-process test left open closed). Its path."""
     global interrupted, dry_run, debug, verbose, deepdebug, _debug_log_fh, _STOP, _IN_RUN, _SKIP_DISCONNECT, _TEE_PROC
+    global _mover, _signal_nr, _motion_name, _log_path
     root = _test_root
     assert root is not None, "new_scratch() runs under _run_tests"
     root.count += 1
@@ -8484,6 +8558,10 @@ def new_scratch() -> str:
     _IN_RUN = False  # pyright: ignore[reportConstantRedefinition]
     _SKIP_DISCONNECT = False  # pyright: ignore[reportConstantRedefinition]
     _TEE_PROC = None  # pyright: ignore[reportConstantRedefinition]
+    _mover = False
+    _signal_nr = None
+    _motion_name = ""
+    _log_path = None
     if _debug_log_fh is not None:
         _debug_log_fh.close()
         _debug_log_fh = None
@@ -9836,7 +9914,15 @@ class TestRunLock(_HeldRun):
         rc, out = self._main(["cancel"])
         self.assertEqual(rc, 0, out)
         self.assertIn(f"Sent SIGINT to PID {child.pid} (load by {self.ME} ", out)
-        self.assertEqual(child.wait(10), 130, child_output(scratch()))
+        # a stop request: the holder finishes its USB read, then goes on to its next check point
+        # (the test's load_disc, which errs 999, has none)
+        deadline = _real_monotonic() + 10
+        while "stop requested: finishing the current step" not in child_output(scratch()):
+            self.assertLess(_real_monotonic(), deadline, child_output(scratch()))
+            _real_sleep(0.05)
+        self.assertIsNone(child.poll(), child_output(scratch()))
+        write_release(scratch())
+        self.assertEqual(child.wait(10), 1, child_output(scratch()))
         self._end(child)
         rc, out = self._main(["cancel"])
         self.assertEqual(rc, 1, out)
@@ -13692,13 +13778,14 @@ class TestStop(unittest.TestCase):
                 self.assertLess(_real_monotonic(), deadline, "no trailer within 60 s")
                 _real_sleep(0.05)
             _real_sleep(0.5)   # end_stopped is in stop_collector's join
-            os.killpg(child.pid, signal.SIGINT)
+            os.killpg(child.pid, signal.SIGINT)   # a stop request: the stop already made ends the run
             child.wait(timeout=60)
         finally:
             if child.poll() is None:
                 os.killpg(child.pid, signal.SIGKILL)
                 child.wait(timeout=30)
-        self.assertEqual(child.returncode, 130, child_output(s)[-800:])
+        self.assertEqual(child.returncode, 1, child_output(s)[-800:])
+        self.assertIn("stop requested", child_output(s))
         self.assertEqual(_read_lines(os.path.join(s, "disconnected")), [], child_output(s)[-800:])
 
     def test_p_an_unexpected_exception_after_a_good_read_names_the_read(self) -> None:
@@ -14143,7 +14230,7 @@ class TestReaderInterrupt(unittest.TestCase):
     def _run(self, verb: tuple[str, ...], reader: str, signals: int) -> tuple[int, str]:
         """Run VERB in the `mounted` case with READER as the reader; once it runs,
         send SIGINT to the run's group SIGNALS times (the second right after the
-        handler's 'Interrupted'); the child's rc and its output."""
+        handler's 'stop requested'); the child's rc and its output."""
         import contextlib
         s = scratch()
         for name in ("started", "sig", "pgid"):
@@ -14157,7 +14244,7 @@ class TestReaderInterrupt(unittest.TestCase):
             self._wait_for(lambda: os.path.exists(os.path.join(s, "started")), f"{verb}'s reader")
             os.killpg(child.pid, signal.SIGINT)
             if signals > 1:
-                self._wait_for(lambda: "Interrupted" in child_output(s)[start:], "the handler's 'Interrupted'")
+                self._wait_for(lambda: "stop requested" in child_output(s)[start:], "the handler's 'stop requested'")
                 os.killpg(child.pid, signal.SIGINT)
             child.wait(timeout=60)
         finally:
@@ -14213,6 +14300,219 @@ class TestReaderInterrupt(unittest.TestCase):
                 if not gone():
                     os.killpg(pgid, signal.SIGKILL)
             self.assertEqual(rc, 130, f"{verb}: {out[-1500:]}")
+
+
+def _landing_case(argv: list[str]) -> None:
+    """main with ARGV[1:] and the real load_disc on an IdleDev under a FakeClock
+    (hopper loaded, tray closed): PLACE answers `OK`, then `AT+S07` once a line
+    arrives on <scratch>/release, the disc then on the tray (bits 010100000).
+    ARGV[0] `nohup` starts it with SIGHUP ignored, as nohup does; `plain` not."""
+    if argv[0] == "nohup":
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    dev = IdleDev()
+    dev.script(CMD_PLACE_DISC, FakeRead(b"OK"),
+               FakeRead(AT_PLACED.encode(), hook=lambda: setattr(dev, "state", "010100000"), block=True))
+    sys.argv = ["my-nimbie", "--config", os.path.join(scratch(), "conf"), *argv[1:]]
+    with fake_usb(dev), FakeClock():
+        main()
+
+
+_CHILD_CASES["landing"] = _landing_case
+
+
+def _bl_sigint_case(_argv: list[str]) -> None:
+    """`reset --sign-and-reset` on a bootloader FakeDev under a FakeClock, the
+    reply to its 04 sending this process a SIGINT."""
+    dev = FakeDev(bootloader=True)
+    dev.script((BL_CMD_PROGRAM_COMPLETE,), FakeRead(b"", hook=lambda: os.kill(os.getpid(), signal.SIGINT)))
+    sys.argv = ["my-nimbie", "--config", os.path.join(scratch(), "conf"), "reset", "--sign-and-reset"]
+    with fake_usb(dev), FakeClock():
+        main()
+
+
+_CHILD_CASES["bl-sigint"] = _bl_sigint_case
+
+
+class TestStopRequest(_LoadRun):
+    """A signal in a verb that moves is a stop request: v2.3's handler exited
+    inside the USB read of PLACE's reply (the disc landed with nobody reading
+    it, the tray left out), and a paused run waited on through Ctrl-C."""
+
+    S07_R: Final = "R " + AT_PLACED.encode().hex()
+    REJECT_W: Final = "W " + bytes([0, 0, *CMD_REJECT, 0, 0, 0, 0]).hex()
+
+    def _landing_child(self, mode: str, *argv: str) -> subprocess.Popen[bytes]:
+        """The child case `landing MODE ARGV`, waited for until it wrote PLACE;
+        its group SIGKILLed at the test's end."""
+        release_fifo(scratch())
+        child = start_child_case("landing", mode, *argv)
+
+        def end() -> None:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+        self.addCleanup(end)
+        self._wait_place(child)
+        return child
+
+    def _landed(self, child: subprocess.Popen[bytes], *signals: signal.Signals) -> int:
+        """SIGNALS to the child (0.2 s apart) while PLACE's reply is held; it
+        still runs 1 s later; then the release: its rc."""
+        for sig in signals:
+            os.kill(child.pid, sig)
+            _real_sleep(0.2)
+        _real_sleep(1)
+        self.assertIsNone(child.poll(), child_output(scratch()))
+        write_release(scratch())
+        return child.wait(timeout=60)
+
+    def _finished_the_landing(self) -> None:
+        log = fakedev_log(scratch())
+        self.assertIn(self.S07_R, log)
+        self.assertIn("drutil -drive 1 tray close", calls(scratch()))
+
+    def test_a_load_finishes_place_then_stops_d_with_rc_130(self) -> None:
+        child = self._landing_child("plain", "load")
+        rc = self._landed(child, signal.SIGINT)
+        out = child_output(scratch())
+        self.assertEqual(rc, 130, out)
+        self._finished_the_landing()
+        self.assertIn("stop requested: finishing PLACE_DISC", out)
+        self.assertIn("ERROR 176 [130]: stopped at the stop request: #? in the closed drive, not known to be read; "
+                      "INTERRUPTED: SIGINT after the load", out)
+
+    def test_b_batch_two_signals_finish_place_then_stop_d(self) -> None:
+        child = self._landing_child("plain", "batch", "--max", "1")
+        rc = self._landed(child, signal.SIGINT, signal.SIGINT)
+        out = child_output(scratch())
+        self.assertEqual(rc, 130, out)
+        self._finished_the_landing()
+        self.assertEqual(out.count("stop requested"), 1, out)
+        self.assertIn("ERROR 188 [130]: stopped at the stop request: #1 in the closed drive, not known to be read; "
+                      "INTERRUPTED: SIGINT during the wait for the mount", out)
+        self.assertIn("stop=188 D 1", _read_lines(STATUS_FILE))
+
+    def test_c_a_sighup_ignored_at_the_start_stays_ignored(self) -> None:
+        self._mounted()
+        child = self._landing_child("nohup", "load")
+        rc = self._landed(child, signal.SIGHUP)
+        out = child_output(scratch())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Disc loaded and mounted.", out)
+        self.assertNotIn("stop requested", out)
+
+    def _hup_in_log(self, log: str, *argv: str) -> None:
+        child = self._landing_child("plain", *argv, "load")
+        rc = self._landed(child, signal.SIGHUP)
+        out = child_output(scratch())
+        lines = _read_lines(log)
+        self.assertEqual(rc, 130, out)
+        self.assertTrue(any(x.strip().startswith("ERROR 176 [130]: stopped at the stop request") for x in lines),
+                        lines[-5:])
+        self.assertTrue(any("stop requested: finishing PLACE_DISC" in x for x in lines), lines[-5:])
+        self.assertNotIn("ERROR 176", out)   # the terminal hung up: nothing after the SIGHUP goes there
+        self.assertIn("Loading next disc...", out)   # what came before it does
+
+    def test_d_a_sighup_points_the_output_at_the_log(self) -> None:
+        log = os.path.join(scratch(), "tests", "hup.log")
+        self._hup_in_log(log, "-L", log)
+
+    def test_e_a_sighup_points_the_output_at_the_configs_log_file(self) -> None:
+        log = os.path.join(scratch(), "tests", "conf.log")
+        path = os.path.join(scratch(), "conf")
+        with open(path) as f:
+            text = f.read()
+        text, n = re.subn(r"(?m)^    # log_file = .*$", f"    log_file = {log}", text)
+        self.assertEqual(n, 1)
+        with open(path, "w") as f:
+            f.write(text)
+        self._hup_in_log(log, "--log=")   # -L without its FILE: a bare -L would take the verb as one
+
+    def test_f_debug_logs_the_signal_at_the_check_point(self) -> None:
+        child = self._landing_child("plain", "-D", "load")
+        rc = self._landed(child, signal.SIGINT)
+        out = child_output(scratch())
+        self.assertEqual(rc, 130, out)
+        self.assertIn("check_point: SIGINT asked for a stop; it stops here, after the load: 176 at D", out)
+
+    def _paused(self, child: subprocess.Popen[bytes], ready: Callable[[], bool]) -> tuple[int, str]:
+        deadline = _real_monotonic() + 60
+        while not ready():
+            self.assertIsNone(child.poll(), child_output(scratch()))
+            self.assertLess(_real_monotonic(), deadline, child_output(scratch()))
+            _real_sleep(0.05)
+        os.kill(child.pid, signal.SIGINT)
+        try:
+            rc = child.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            self.fail("still running 1.5 s after the signal: " + child_output(scratch())[-1500:])
+        out = child_output(scratch())
+        self.assertNotIn(self.REJECT_W, fakedev_log(scratch()), out)
+        return rc, out
+
+    def _stopped(self, *argv: str) -> subprocess.Popen[bytes]:
+        child = start_child_case("stopped", *argv)
+
+        def end() -> None:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+        self.addCleanup(end)
+        return child
+
+    def test_g_a_paused_batch_stops_n_at_one_signal(self) -> None:
+        with open(PAUSE_FILE, "w"):
+            pass
+        child = self._stopped("plain", "batch", "--max", "1")
+        rc, out = self._paused(child, lambda: "paused" in BatchStatus.read_file().get("state", ""))
+        self.assertEqual(rc, 130, out)
+        self.assertIn("ERROR 187 [130]: stopped at the stop request: nothing moved, nothing in hand; "
+                      "INTERRUPTED: SIGINT while paused before the next load", out)
+
+    def test_h_a_next_paused_on_error_stops_d_at_one_signal(self) -> None:
+        write_fake_tool(scratch(), "reader", _FAKE_TOOLS["reader"] + "exit 2\n")
+        child = self._stopped("mounted", "next", "--pause-on-err")
+        rc, out = self._paused(child, lambda: "PAUSED" in BatchStatus.read_file().get("state", ""))
+        self.assertEqual(rc, 130, out)
+        self.assertIn("ERROR 185 [130]: stopped at the stop request: #1 in the closed drive, not known to be read; "
+                      "INTERRUPTED: SIGINT while paused on the failed read", out)
+
+    def test_i_sign_and_reset_finishes_06_then_stops(self) -> None:
+        child = start_child_case("bl-sigint")
+        try:
+            rc = child.wait(timeout=60)
+        finally:
+            if child.poll() is None:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+        out = child_output(scratch())
+        self.assertEqual((rc, self._writes()), (130, [self._boot(c)[0] for c in (0x04, 0x07, 0x07, 0x06)]), out)
+        self.assertIn("ERROR 204 [130]: stopped at the stop request: nothing moved, nothing in hand; "
+                      "INTERRUPTED: SIGINT after RESET_DEVICE; next: wait a few seconds, then `my-nimbie status`; "
+                      "send nothing else", out)
+
+    def test_j_a_handler_whose_write_fails_still_ends_with_the_stop_line(self) -> None:
+        from unittest import mock
+        real_write = os.write
+
+        def write(fd: int, data: bytes) -> int:
+            if fd == 2:
+                raise OSError(errno.EBADF, "Bad file descriptor")
+            return real_write(fd, data)
+
+        dev = IdleDev()
+        dev.script(CMD_PLACE_DISC, FakeRead(b"OK"),
+                   FakeRead(AT_PLACED.encode(), hook=lambda: (setattr(dev, "state", "010100000"),
+                                                              os.kill(os.getpid(), signal.SIGINT))[0]))
+        with mock.patch.object(os, "write", write):
+            rc, out = self._load(dev)
+        self.assertEqual(rc, 130, out)
+        self.assertIn("ERROR 176 [130]: stopped at the stop request", out)
+        self.assertNotIn("Traceback", out)
 
 
 class TestFailedRead(unittest.TestCase):
@@ -15753,7 +16053,7 @@ class TestDebugCalls(unittest.TestCase):
                     "NimbieDevice.eject_accept", "NimbieDevice.eject_reject",
                     "NimbieDevice.accept_disc", "NimbieDevice.reject_disc", "cmd_open_tray", "cmd_close_tray",
                     "_check_gripper", "_accept", "bootloader_enumerated", "cmd_eject", "cmd_reject",
-                    "cmd_drop_plan")
+                    "cmd_drop_plan", "check_point")
 
     def test_each_listed_unit_calls_dbg(self) -> None:
         import ast
@@ -15905,10 +16205,11 @@ class TestErrCodes(unittest.TestCase):
                               capture_output=True, text=True, timeout=120, check=False)
 
     def test_every_err_call_carries_its_own_three_digit_code(self) -> None:
-        """err(, stop( and Unanswered( calls (a look's N, raised for its caller to
-        stop), codes unique across them; the call that forwards inside stop,
-        raise_recorded's (it raises a recorded code) and test code
-        (Test classes, the child cases) are skipped."""
+        """err(, stop(, Unanswered( (a look's N, raised for its caller to stop)
+        and check_point( calls, codes unique across them; the call that
+        forwards inside stop, check_point's and raise_recorded's (they raise a
+        code given or recorded) and test code (Test classes, the child cases)
+        are skipped."""
         import ast
         with open(os.path.realpath(__file__), encoding="utf-8") as f:
             tree = ast.parse(f.read())
@@ -15916,7 +16217,7 @@ class TestErrCodes(unittest.TestCase):
 
         def exempt(scope: list[str]) -> bool:
             return (any(n.startswith("Test") or n.endswith("_case") for n in scope)
-                    or (scope[-1:] in (["stop"], ["raise_recorded"])))
+                    or (scope[-1:] in (["stop"], ["raise_recorded"], ["check_point"])))
 
         def walk(node: ast.AST, scope: list[str]) -> list[ast.Call]:
             found: list[ast.Call] = []
@@ -15925,7 +16226,7 @@ class TestErrCodes(unittest.TestCase):
                     found += walk(child, [*scope, child.name])
                     continue
                 if (isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
-                        and child.func.id in ("err", "stop", "Unanswered") and not exempt(scope)):
+                        and child.func.id in ("err", "stop", "Unanswered", "check_point") and not exempt(scope)):
                     found.append(child)
                 found += walk(child, scope)
             return found
@@ -16617,12 +16918,9 @@ Cancel the running run by sending SIGINT to its process.
 Sends SIGINT (same as CTRL+C) to the verb that holds the run lock (`run`,
 in the folder every user shares), when it is this user's; another user's
 run: `my-nimbie cancel` as that user. Nothing holds the lock: ERROR 064.
-The job will finish its current disc operation cleanly (accept or reject),
-write a final summary, and exit.
-
-Note: this does NOT immediately stop a long-running disc command (e.g.
-dvdbackup). It sets the stop flag so the job stops after the current disc
-completes.""")
+The run finishes the motion in progress, then stops with its stop line
+(rc 130); a running reader is ended and the disc stays in the drive. The
+line can come up to 125 s late, during PLACE's USB read.""")
     _p.epilog = _GLOBAL_EPILOG
 
     sub.add_parser("monitor",
@@ -16922,14 +17220,19 @@ per test as it ends; rc 0 only when every test passed.
 
 def _main() -> None:
     """The verb run as typed: argv, the config, the dispatch."""
-    global verbose, debug, deepdebug, dry_run, _STOP, _IN_RUN, _SKIP_DISCONNECT
+    global verbose, debug, deepdebug, dry_run, _STOP, _IN_RUN, _SKIP_DISCONNECT, _mover
 
     # one stop record per verb run: a stop of an earlier main() in this process
     # (an in-process test, status's fallback) lets the next one write again
     _STOP = None  # pyright: ignore[reportConstantRedefinition]
     _IN_RUN = False  # pyright: ignore[reportConstantRedefinition]
     _SKIP_DISCONNECT = False  # pyright: ignore[reportConstantRedefinition]
-    signal.signal(signal.SIGINT, signal_handler)
+    _mover = False
+    # one handler for the three signals that ask a run to end; a SIGHUP ignored
+    # at the start (nohup) stays ignored
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        if sig != signal.SIGHUP or signal.getsignal(sig) is not signal.SIG_IGN:
+            signal.signal(sig, signal_handler)
 
     # All known subcommands (including command-style "commands")
     _all_subcommands = {
@@ -17047,6 +17350,8 @@ def _main() -> None:
     config = load_config(config_path)
     in_scratch(getattr(args, "target_dir", None) or "", "--target-dir")
     in_scratch(getattr(args, "log", None) or "", "-L")
+    # a verb that moves finishes the motion in progress on a signal (signal_handler)
+    _mover = lock_verb(args) in LOCK_EX_VERBS
 
     # Set up log tee: -L [FILE] or auto-enabled with -D / -DD.
     # Must happen before any dispatch so all output (including debug) is captured.

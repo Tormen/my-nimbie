@@ -525,6 +525,15 @@ While the reader runs, a second Ctrl-C does not cut that short.
 A disc a v2.3 run may have left in the mechanism is asked for by the first 2.4
 command on a machine: "Upgrading from 2.3".
 
+Ctrl-C finishes the motion in progress, then stops (rc 130); its line can come up
+to 125 s late, during PLACE's USB read; run under nohup or tmux. This holds for SIGINT,
+SIGTERM and SIGHUP in every verb that moves (a SIGHUP ignored at the start, as under
+nohup, stays ignored; on a SIGHUP the output goes on into the log file of `-L`, else
+nowhere); the run writes `stop requested: finishing <what>` at once and stops at
+its next check point: before its first motion and after its last, between the
+open and PLACE (the empty tray closed first), before each reader, in the pause
+waits, and in the wait for the mount. Every other verb exits 130 at once.
+
 ### Double Disc Loading — Prevention
 
 The Nimbie has **no hardware detection** for double-loaded discs. Two discs can

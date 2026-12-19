@@ -59,7 +59,7 @@ lock_run	TestRunLock.test_a_beside_a_held_load_every_verb_that_opens_usb_refuses
 run_holder	TestRunLock.test_b_beside_a_read_only_holder_a_mover_refuses_and_names_no_pid	held probe --raw: load refused as beside a read-only verb (ERROR 088), no pid, no cancel
 run_holder	TestRunLock.test_c_a_killed_holder_holds_nothing_and_its_content_names_no_cancel	a SIGKILLed held load: its content beside a held probe names no cancel; load then runs
 refuse_run	TestRunLock.test_d_a_stopped_holder_is_named_with_kill_cont	a SIGSTOPped held load: the refusal names kill -CONT <pid>
-main	TestRunLock.test_e_cancel_signals_the_holder_and_without_one_is_064	cancel beside a held load: SIGINT, rc 130; none: ERROR 064
+main	TestRunLock.test_e_cancel_signals_the_holder_and_without_one_is_064	cancel beside a held load: SIGINT, the holder's stop request; none: ERROR 064
 main	TestRunLock.test_f_a_dry_load_beside_a_holder_is_refused_and_writes_nothing	--dry load beside a held load: ERROR 087, nothing written
 main	TestRunLock.test_g_status_after_a_crash_beside_a_live_run_skips_usb	status, crashed STATUS_FILE, beside a held load: USB look skipped
 main	TestRunLock.test_h_a_pause_answer_reaches_only_the_paused_run_that_holds_run	accept/retry/stop: only to the paused run that holds run (ERROR 095 otherwise)
@@ -94,3 +94,14 @@ lock_verb	TestCheckGripperBeside.test_a_beside_a_held_probe_check_gripper_is_ref
 marker_line	TestCheckGripperBeside.test_b_beside_a_held_load_the_status_line_names_no_check_gripper	status beside a held load: the marker line names the load in flight, no check-gripper
 lock_verb	TestEjectGoBeside.test_a_plain_eject_beside_a_held_load_prints_the_plan	held load: plain eject took LOCK_EX and was refused (ERROR 087)
 main	TestEjectGoBeside.test_b_beside_a_paused_live_run_plain_reject_answers_nothing_and_reject_go_is_refused	held load, paused STATUS_FILE: plain reject wrote the pause command reject
+signal_handler	TestStopRequest.test_a_load_finishes_place_then_stops_d_with_rc_130	load, one SIGINT during PLACE: v2.3 exited inside the USB read of its reply
+check_point	TestStopRequest.test_a_load_finishes_place_then_stops_d_with_rc_130	load, one SIGINT during PLACE: the stop after the landing, D, rc 130
+signal_handler	TestStopRequest.test_b_batch_two_signals_finish_place_then_stop_d	batch, two SIGINTs during PLACE: the second exited inside the read
+check_point	TestStopRequest.test_b_batch_two_signals_finish_place_then_stop_d	batch: the wait for the mount ended by the signal stops D, not as a mount timeout
+_main	TestStopRequest.test_c_a_sighup_ignored_at_the_start_stays_ignored	nohup load, SIGHUP during PLACE: the handler installed over SIG_IGN stopped it
+signal_handler	TestStopRequest.test_d_a_sighup_points_the_output_at_the_log	load -L FILE, SIGHUP during PLACE: the stop line not in the log
+_setup_log_tee	TestStopRequest.test_e_a_sighup_points_the_output_at_the_configs_log_file	load -L, the config's log_file, SIGHUP during PLACE: the stop line not in the log
+check_point	TestStopRequest.test_f_debug_logs_the_signal_at_the_check_point	load -D, SIGINT during PLACE: the signal's dbg line
+_wait_if_paused	TestStopRequest.test_g_a_paused_batch_stops_n_at_one_signal	batch with the pause file, one SIGINT: still paused after 1 s
+_wait_for_pause_command	TestStopRequest.test_h_a_next_paused_on_error_stops_d_at_one_signal	next --pause-on-err after a failed read, one SIGINT: still paused after 1 s
+cmd_reset	TestStopRequest.test_i_sign_and_reset_finishes_06_then_stops	bl-sigint: SIGINT at 04's reply: 07, 07, 06, then the stop line, rc 130
