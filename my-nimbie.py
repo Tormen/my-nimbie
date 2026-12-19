@@ -323,7 +323,7 @@ import time
 from array import array
 from collections.abc import Callable, Iterable, Iterator
 from types import FrameType
-from typing import Any, Final, Literal, NoReturn, Protocol, TypedDict, TypeVar, cast, overload
+from typing import Any, Final, Literal, NoReturn, Protocol, TypedDict, TypeVar, cast
 
 def test_mode() -> str:
     """The scratch folder of the test that runs this process, "" outside the
@@ -2298,23 +2298,17 @@ def _start_status_json_collector(nimbie: StateSource, status_json_path: str, int
                 snapshot: dict[str, object] = {}
                 snapshot["ts"] = _ts()
 
-                # Hardware state — MUST use fatal=False to avoid crashing the process.
-                # The collector runs in a background thread that shares the USB device
-                # with the main thread. If both call get_state() simultaneously the
-                # collector may read an empty response (main thread drained the buffer).
-                # With fatal=False it gets None and skips the entry; with fatal=True it
-                # calls reconnect() which sets self.dev=None and breaks the main thread.
+                # A failed read stops (get_state): off the main thread the stop is
+                # recorded and ends this thread (a Stopped is no Exception), and the
+                # main thread's next write or check point stops U with it.
                 try:
-                    state = nimbie.get_state(fatal=False)
-                    if state is not None:
-                        snapshot["hw"] = {
-                            "disc_available": state.get("disc_available"),
-                            "disc_in_tray":   state.get("disc_in_tray"),
-                            "disc_lifted":    state.get("disc_lifted"),
-                            "tray_out":       state.get("tray_out"),
-                        }
-                    else:
-                        snapshot["hw"] = {"error": "transient: no state response"}
+                    state = nimbie.get_state()
+                    snapshot["hw"] = {
+                        "disc_available": state.get("disc_available"),
+                        "disc_in_tray":   state.get("disc_in_tray"),
+                        "disc_lifted":    state.get("disc_lifted"),
+                        "tray_out":       state.get("tray_out"),
+                    }
                 except Exception as e:
                     snapshot["hw"] = {"error": str(e)}
 
@@ -3480,8 +3474,8 @@ class NimbieState(TypedDict):
 
 
 class StateSource(Protocol):
-    """What the status collector needs of a device: its state, None while it cannot answer."""
-    def get_state(self, fatal: bool) -> NimbieState | None: ...
+    """What the status collector needs of a device: its state, or the stop."""
+    def get_state(self) -> NimbieState: ...
 
 
 class UsbEndpoint(Protocol):
@@ -3512,7 +3506,6 @@ class UsbDevice(Protocol):
     def detach_kernel_driver(self, interface: int) -> None: ...
     def attach_kernel_driver(self, interface: int) -> None: ...
     def set_configuration(self) -> None: ...
-    def reset(self) -> None: ...
     def read(self, endpoint: int, size: int, timeout: int | None = None) -> array[int]: ...
     def write(self, endpoint: int, data: bytes | bytearray, timeout: int | None = None) -> int: ...
 
@@ -3687,14 +3680,6 @@ def usb_claim(dev: UsbDevice, interface: int) -> None:
     usb.util.claim_interface(dev, interface)  # pyright: ignore[reportUnknownMemberType] -- pyusb is unannotated; the Protocols above state its types
 
 
-def usb_dev_reset(dev: UsbDevice) -> None:
-    """A USB bus reset of DEV (it re-enumerates); on a FakeDev in test mode, its logged reset."""
-    if _blocked_unless_fake(dev, "usb_dev_reset"):
-        dev.reset()
-        return
-    dev.reset()
-
-
 def usb_release(dev: UsbDevice, interface: int) -> None:
     if _blocked_unless_fake(dev, "usb_release"):
         return
@@ -3848,61 +3833,6 @@ class NimbieDevice:
             dbg(f"disconnect: {e}")
         self.dev = None
 
-    def reset_usb(self) -> None:
-        """Send a USB bus reset to the device — recovers from I/O errors
-        without requiring a physical cable unplug/replug.
-
-        After reset, the device re-enumerates on the bus. We must release,
-        wait, then re-find and re-claim it.
-        Raises on failure (caller must handle).
-        """
-
-        if self.dev is None:
-            dbg("reset_usb: no device — attempting fresh connect")
-            self.connect()
-            return
-
-        dbg("reset_usb: sending USB bus reset...")
-        try:
-            # Release interface first
-            try:
-                usb_release(self.dev, 0)
-            except Exception:
-                pass
-
-            # Send USB reset — this re-enumerates the device on the bus
-            usb_dev_reset(self.dev)
-            dbg("reset_usb: USB reset sent OK")
-        except usb_error() as e:
-            dbg(f"reset_usb: reset failed: {e}")
-        except Exception as e:
-            dbg(f"reset_usb: unexpected error: {e}")
-
-        self.dev = None
-        self._kernel_detached = False
-
-        # Wait for the device to re-enumerate on the USB bus
-        dbg("reset_usb: waiting 3s for device re-enumeration...")
-        time.sleep(3)
-
-        # Reconnect — this calls err() on failure which raises SystemExit
-        self.connect()
-
-    def reconnect(self) -> None:
-        """Disconnect and reconnect to the Nimbie device.
-
-        Tries a clean disconnect first, then USB reset if needed.
-        """
-        dbg("reconnect: attempting USB recovery...")
-        self.disconnect()
-        time.sleep(1)
-        try:
-            self.connect()
-            dbg("reconnect: clean reconnect succeeded")
-        except Exception:
-            dbg("reconnect: clean reconnect failed, trying USB reset...")
-            self.reset_usb()
-
     # -- Low-level USB I/O --
 
     def _send_command(self, cmd_tuple: tuple[int, ...], description: str="") -> None:
@@ -3914,7 +3844,7 @@ class NimbieDevice:
         moves twice, and the first may have reached the device.
         """
         if self.dev is None:
-            err("023", "Not connected to Nimbie device")
+            stop("023", description or "a USB write", Place("U"), "not connected to the Nimbie; nothing written")
 
         pkt = bytearray(8)
         for i, b in enumerate(cmd_tuple):
@@ -4025,80 +3955,30 @@ class NimbieDevice:
 
     # -- State query --
 
-    @overload
-    def get_state(self, fatal: Literal[True]=True) -> NimbieState: ...
-    @overload
-    def get_state(self, fatal: bool) -> NimbieState | None: ...
-    def get_state(self, fatal: bool=True) -> NimbieState | None:
-        """Query and return device state as a dict.
-
-        If fatal=True (default), attempts USB recovery then calls err() on failure.
-        If fatal=False, returns None on failure (for use in polling loops).
-
-        Thread-safe: acquires _usb_lock so the background status-JSON collector
-        thread cannot interleave its GET_STATE with the main thread's operations.
-        """
-        # Use 20s read timeout (matching reference code) — shorter timeouts
-        # cause [Errno 60] which cascades to [Errno 5] killing the USB bus.
-        # Hold _usb_lock for the entire query + recovery so the collector thread
-        # cannot send its own GET_STATE while we are mid-read (or mid-reconnect).
+    def get_state(self) -> NimbieState:
+        """One GET_STATE under the RLock (the status collector shares the
+        device), or the stop at the first failure: not connected (025) or no
+        reply (121): U; a reply out of rule R's shape on the main thread: M
+        with its HAND marker (read_or_stop). Off the main thread (the
+        collector, whose reads write nothing) an out-of-shape reply stops U
+        (205) without a marker. Nothing resets or reconnects the USB."""
         if self.dev is None:
-            if not fatal:
-                return None
-            err("025", "Not connected to Nimbie device")
+            stop("025", "the state read", Place("U"), "not connected to the Nimbie")
         with self._usb_lock:
             state = self.read_state()
-            if (state is None or isinstance(state, Malformed)) and fatal:
-                # Attempt USB recovery before giving up
-                warn(f"No state response — attempting USB recovery...")
-                try:
-                    self.reconnect()
-                    state = self.read_state()
-                except Exception:
-                    pass
-
-        if state is None or isinstance(state, Malformed):   # nothing, or a reply out of rule R's shape
-            responses = [] if state is None else list(state.packets)
-            if fatal:
-                err("026", f"No state response from Nimbie device.\n"
-                    f"  Responses received: {responses}\n\n"
-                    f"  USB recovery was attempted but failed.\n\n"
-                    f"  Possible reasons:\n"
-                    f"    - Device not responding\n"
-                    f"    - USB communication error\n"
-                    f"    - Try: unplug USB cable, wait 5s, reconnect")
-            dbg(f"get_state: no state response (transient), responses={responses}")
-            return None
-        return state
+        if isinstance(state, Malformed) and threading.current_thread() is not threading.main_thread():
+            stop("205", "the state read", Place("U"), f"the device answered out of shape: {state.text()}")
+        return self.state_or_stop(state)
 
     def poll_state(self, condition_fn: Callable[[NimbieState], bool], description: str, timeout: float=30,
                     interval: float=0.5) -> NimbieState:
-        """Poll get_state() until condition_fn(state) returns True.
-
-        Tolerates transient USB failures during polling — only errors out
-        on final timeout. After 3 consecutive failures, attempts USB reset.
-        """
+        """get_state until condition_fn(state) holds: a failed read stops
+        (get_state); TIMEOUT seconds without it: 027."""
         start = time.time()
-        transient_fails = 0
-        usb_reset_attempted = False
         while True:
             if time.time() - start > timeout:
                 err("027", f"Timeout waiting for: {description} (after {timeout}s)")
-            state = self.get_state(fatal=False)
-            if state is None:
-                transient_fails += 1
-                dbg(f"poll_state: transient failure #{transient_fails}, retrying...")
-                # After 3 consecutive failures, attempt USB recovery
-                if transient_fails >= 3 and not usb_reset_attempted:
-                    usb_reset_attempted = True
-                    warn(f"poll_state: {transient_fails} consecutive USB failures — attempting USB recovery...")
-                    try:
-                        self.reconnect()
-                    except Exception:
-                        dbg("poll_state: USB recovery failed, continuing to poll...")
-                time.sleep(interval)
-                continue
-            transient_fails = 0  # reset counter on success
+            state = self.get_state()
             if condition_fn(state):
                 return state
             time.sleep(interval)
@@ -4188,10 +4068,7 @@ class NimbieDevice:
         settled_since = time.time()
         settle_deadline = time.time() + 10
         while time.time() < settle_deadline:
-            state = self.get_state(fatal=False)
-            if state is None:
-                time.sleep(0.5)
-                continue
+            state = self.get_state()
             if state["tray_out"]:
                 warn("close_tray: tray_out went True during settle — tray may have been interrupted; re-waiting...")
                 self.poll_state(lambda s: not s["tray_out"], "tray to re-close", timeout=15)
@@ -4552,12 +4429,6 @@ class NimbieDeviceDryRun(NimbieDevice):
     def disconnect(self) -> None:
         msg("  [DRY-RUN] Would disconnect from Nimbie device")
 
-    def reset_usb(self) -> None:
-        msg("  [DRY-RUN] Would reset the USB device")
-
-    def reconnect(self) -> None:
-        msg("  [DRY-RUN] Would reconnect to Nimbie device")
-
     def _send_command(self, cmd_tuple: tuple[int, ...], description: str="") -> None:
         msg(f"  [DRY-RUN] Would send {description or cmd_tuple}")
 
@@ -4573,11 +4444,7 @@ class NimbieDeviceDryRun(NimbieDevice):
             "tray_out": self._tray_out,
         }
 
-    @overload
-    def get_state(self, fatal: Literal[True]=True) -> NimbieState: ...
-    @overload
-    def get_state(self, fatal: bool) -> NimbieState | None: ...
-    def get_state(self, fatal: bool=True) -> NimbieState | None:
+    def get_state(self) -> NimbieState:
         msg("  [DRY-RUN] Would query device state")
         return self._state()
 
@@ -8265,7 +8132,7 @@ class TestStatusJsonCollector(unittest.TestCase):
         import tempfile, json, time
 
         class _FakeNimbie:
-            def get_state(self, fatal: bool=False) -> NimbieState | None:
+            def get_state(self) -> NimbieState:
                 return {"raw": "", "disc_available": False, "disc_in_tray": True,
                         "disc_lifted": False, "tray_out": False}
 
@@ -8299,7 +8166,7 @@ class TestStatusJsonCollector(unittest.TestCase):
         import tempfile, json, time
 
         class _BrokenNimbie:
-            def get_state(self, fatal: bool=False) -> NimbieState | None:
+            def get_state(self) -> NimbieState:
                 raise RuntimeError("USB error")
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
@@ -8743,9 +8610,6 @@ class FakeDev:
     def set_configuration(self) -> None:
         pass
 
-    def reset(self) -> None:
-        self._log("reset")
-
 
 def fake_usb(*devs: FakeDev) -> Any:
     """A patch of usb_find, entered with `with`: each FakeDev of DEVS answers
@@ -9137,11 +9001,7 @@ class _ScriptedNimbie(NimbieDevice):  # pyright: ignore[reportUnusedClass] -- no
         self.sent.append(cmd_tuple)
         return self.responses.pop(0) if self.responses else []
 
-    @overload
-    def get_state(self, fatal: Literal[True]=True) -> NimbieState: ...
-    @overload
-    def get_state(self, fatal: bool) -> NimbieState | None: ...
-    def get_state(self, fatal: bool=True) -> NimbieState | None:
+    def get_state(self) -> NimbieState:
         return self.state
 
     def poll_state(self, condition_fn: Callable[[NimbieState], bool], description: str, timeout: float=30,
@@ -11514,23 +11374,18 @@ class TestEjectLift(_EjectRun):
         self.assertGreaterEqual(lift.since, start + PRE_LIFT_S)
 
 
-def _no_reconnect(_d: NimbieDevice) -> None:
-    """NimbieDevice.reconnect patched to succeed at once."""
-
-
 class TestWriteNotResent(_EjectRun):
     """A write that fails stops U and is resent by no one: not by
-    _send_command's reconnect, not by the thread after another's."""
+    _send_command, not by the thread after another's."""
 
     def test_a_a_write_error_on_52_01_writes_it_once(self) -> None:
         import contextlib, io
-        from unittest import mock
         dev = IdleDev()
         d = NimbieDevice(ctx="run")
         d.dev = dev
         out = io.StringIO()
-        with self._write_fails(dev, CMD_PLACE_DISC), mock.patch.object(NimbieDevice, "reconnect", _no_reconnect), \
-                self.clock, contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
+        with self._write_fails(dev, CMD_PLACE_DISC), self.clock, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
                 self.assertRaises(Stopped):
             d.motion(CMD_PLACE_DISC, PLACE_YOUNG_S, "PLACE_DISC")
         self.assertIn("ERROR 024 [1]: stopped at PLACE_DISC: a USB write or read failed; USB write failed (",
@@ -11553,8 +11408,7 @@ class TestWriteNotResent(_EjectRun):
                 raise _usb_io_error()
             return n
         out = io.StringIO()
-        with mock.patch.object(dev, "write", write), mock.patch.object(NimbieDevice, "reconnect", _no_reconnect), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        with mock.patch.object(dev, "write", write), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             collector = _start_status_json_collector(d, os.path.join(s, "status.json"))
             try:
                 deadline = _real_monotonic() + 10
@@ -13071,7 +12925,7 @@ class TestNoStaleText(unittest.TestCase):
                             "twice (a paused v2.3 batch", "do not touch its switch or the cable; 2.4 cannot clear this",
                             "(its `on_load` command)", "before every PLACE_DISC retry", "RETAINER WHEEL",
                             "reject the disc and stop", "reject the current disc and stop", "will be REJECTED",
-                            "ERROR: OFF"]
+                            "ERROR: OFF", "wait 5s, reconnect"]
     # in any case, on word boundaries; in README only above the protocol reference,
     # which records what was done, dated
     FALSIFIED_ANY_CASE: list[str] = ["switch off", "turn off", "turning off", "power cycle if needed",
@@ -13352,7 +13206,7 @@ class TestUsbLock(unittest.TestCase):
         others: list[threading.Thread] = []
 
         def poll_meanwhile() -> None:
-            t = threading.Thread(target=nimbie.get_state, kwargs={"fatal": False}, name="collector", daemon=True)
+            t = threading.Thread(target=nimbie.get_state, name="collector", daemon=True)
             others.append(t)
             t.start()
             time.sleep(0.5)   # the collector's chance to write while LIFT is read
@@ -13402,6 +13256,101 @@ class TestToolSession(unittest.TestCase):
             except ProcessLookupError:
                 pass
             child.wait(timeout=30)
+
+
+class TestUsbErrorStops(unittest.TestCase):
+    """A USB error is a stop U at the first failure: in v2.3 get_state
+    reconnected (disconnect, usb_find, a USB bus reset) and ended in err 026's
+    replug advice, poll_state reset the USB after three failed reads, and the
+    collector skipped its failed reads. The only enumeration left is U's
+    bootloader ask (`find 04d8:000b`, err), which sends nothing."""
+
+    GET_STATE_W: Final = "W " + bytes([0, 0, CMD_GET_STATE[0], 0, 0, 0, 0, 0]).hex()
+    BL_ASK: Final = ["find 04d8:000b"]
+
+    @staticmethod
+    def _reads_fail(dev: FakeDev) -> Any:
+        """A patch of DEV's read: every read fails (EIO)."""
+        from unittest import mock
+
+        def read(endpoint: int, size: int, timeout: int | None = None) -> array[int]:
+            raise _usb_io_error()
+        return mock.patch.object(dev, "read", read)
+
+    def _device(self) -> tuple[str, FakeDev, NimbieDevice]:
+        """The scratch, a FakeDev set on the device object (usb_find stays poisoned) and the device."""
+        s = scratch()
+        dev = FakeDev()
+        nimbie = NimbieDevice(ctx="run")
+        nimbie.dev = dev
+        return s, dev, nimbie
+
+    def test_a_get_state_stops_u_and_finds_nothing(self) -> None:
+        import contextlib, io
+        s, dev, nimbie = self._device()
+        out = io.StringIO()
+        with self._reads_fail(dev), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
+                self.assertRaises(Stopped) as e:
+            nimbie.get_state()
+        self.assertEqual((e.exception.stop.code, e.exception.stop.place), ("121", Place("U")), out.getvalue())
+        self.assertIn("ERROR 121 [1]: stopped at the state read: a USB write or read failed", out.getvalue())
+        self.assertEqual(_read_lines(os.path.join(s, "blocked")), self.BL_ASK)
+        self.assertEqual([x for x in fakedev_log(s) if x.startswith("W ")], [self.GET_STATE_W])
+
+    def test_b_poll_state_stops_u_after_one_read(self) -> None:
+        import contextlib, io
+        s, dev, nimbie = self._device()
+        out = io.StringIO()
+        with self._reads_fail(dev), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
+                self.assertRaises(Stopped) as e:
+            nimbie.poll_state(lambda st: st["tray_out"], "tray to open", timeout=15)
+        self.assertEqual((e.exception.stop.code, e.exception.stop.place), ("121", Place("U")), out.getvalue())
+        self.assertEqual([x for x in fakedev_log(s) if x.startswith("W ")], [self.GET_STATE_W])
+        self.assertEqual(_read_lines(os.path.join(s, "blocked")), self.BL_ASK)
+
+    def test_c_a_failed_collector_read_is_one_stop_line_u(self) -> None:
+        import contextlib, io
+        s, dev, nimbie = self._device()
+        out = io.StringIO()
+        with self._reads_fail(dev), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            collector = _start_status_json_collector(nimbie, os.path.join(s, "status.json"))
+            try:
+                deadline = _real_monotonic() + 10
+                while collector.is_alive():
+                    self.assertLess(_real_monotonic(), deadline, "the collector still runs after 10 s")
+                    _real_sleep(0.05)
+            finally:
+                collector.stop_event.set()
+                collector.join(5)
+            with self.assertRaises(Stopped) as e:
+                nimbie.motion(CMD_ACCEPT, MOTION_DEADLINE_S, "ACCEPT_DISC")
+        lines = [x for x in out.getvalue().splitlines() if "ERROR " in x]
+        self.assertEqual(len(lines), 1, out.getvalue())
+        self.assertIn("ERROR 121 [1]: stopped at the state read: a USB write or read failed; recorded by thread "
+                      "status-json-collector", lines[0])
+        self.assertEqual(e.exception.stop.place, Place("U"))
+        self.assertEqual([x for x in fakedev_log(s) if x.startswith("W ")], [self.GET_STATE_W])
+        self.assertEqual(_read_lines(os.path.join(s, "blocked")), self.BL_ASK)
+
+    def test_d_an_out_of_shape_collector_read_stops_u_and_writes_no_marker(self) -> None:
+        import contextlib, io
+        s, dev, nimbie = self._device()
+        dev.script((CMD_GET_STATE[0], 0), FakeRead(b"OK"), FakeRead(b"{000000000}"), FakeRead(b"{000000000}"),
+                   FakeRead(b"AT+O"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            t = threading.Thread(target=nimbie.get_state, name="collector", daemon=True)
+            t.start()
+            t.join(10)
+            self.assertFalse(t.is_alive(), "get_state still runs after 10 s")
+            rec = _STOP
+            with self.assertRaises(Stopped) as e:
+                raise_recorded()
+        self.assertEqual((e.exception.stop.code, e.exception.stop.place), ("205", Place("U")), out.getvalue())
+        assert rec is not None
+        self.assertIn("the device answered out of shape", rec.evidence)
+        self.assertFalse(os.path.exists(MARKER_FILE), "the collector's read wrote a marker")
+        self.assertEqual(_read_lines(os.path.join(s, "blocked")), self.BL_ASK)
 
 
 class TestStop(unittest.TestCase):
@@ -13516,22 +13465,6 @@ class TestStop(unittest.TestCase):
             nimbie.send_and_read(CMD_GET_STATE, "GET_STATE", timeout=100)
         self.assertEqual(again.exception.stop.code, "999")
         self.assertEqual(fakedev_log(s), [])
-
-    def test_d_a_stop_recorded_during_get_states_read_is_raised_inside_its_recovery(self) -> None:
-        import contextlib, io
-        from unittest import mock
-        s = scratch()
-        dev = FakeDev()
-        nimbie = NimbieDevice(ctx="run")
-        nimbie.dev = dev
-        dev.script((CMD_GET_STATE[0], 0), FakeRead(b"", hook=self._second_thread_stops))
-        buf = io.StringIO()
-        with mock.patch.object(nimbie, "reconnect", lambda: None), \
-                contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf), self.assertRaises(SystemExit):
-            nimbie.get_state(fatal=True)
-        self.assertIn("ERROR 999 [1]: stopped at the second thread's stop", buf.getvalue())
-        self.assertNotIn("ERROR 026", buf.getvalue())
-        self.assertEqual([x for x in fakedev_log(s) if x.startswith("W ")], [self.GET_STATE_W])
 
     def test_e_status_after_a_stop_sees_no_crash_and_cancel_no_run(self) -> None:
         s = scratch()
@@ -14109,9 +14042,9 @@ class TestAllowedPackets(unittest.TestCase):
         s = scratch()
         get_state = NimbieDevice.get_state
 
-        def place_first(self: NimbieDevice, fatal: bool = True) -> NimbieState | None:
+        def place_first(self: NimbieDevice) -> NimbieState:
             self._send_command(CMD_PLACE_DISC, "PLACE_DISC")   # pyright: ignore[reportPrivateUsage]
-            return get_state(self, fatal)
+            return get_state(self)
 
         with mock.patch.object(NimbieDevice, "get_state", place_first):
             rc, out = self._run(cmd_reset, ["reset", "--diagnostics"], FakeDev())
@@ -14178,9 +14111,9 @@ class TestAllowedPackets(unittest.TestCase):
             f.write("mode=batch\nstate=finished\npid=99999999\ndisc_nr=3\n")
         get_state = NimbieDevice.get_state
 
-        def place_first(self: NimbieDevice, fatal: bool = True) -> NimbieState | None:
+        def place_first(self: NimbieDevice) -> NimbieState:
             self._send_command(CMD_PLACE_DISC, "PLACE_DISC")   # pyright: ignore[reportPrivateUsage]
-            return get_state(self, fatal)
+            return get_state(self)
 
         out = io.StringIO()
         rc = 0
