@@ -855,22 +855,7 @@ class BatchStatus:
         if self.dry_run:
             return
         try:
-            size_str = _format_size(entry["size"]) if entry["size"] else "n/a"
-            cmd_str = self.fmt_elapsed(entry["elapsed"])
-            total_str = self.fmt_elapsed(entry["total_elapsed"])
-            fail_str = f"  [{entry['fail_reason']}]" if entry.get("fail_reason") else ""
-            line = (f"{os.getpid()}  "
-                    f"{entry['timestamp']}  "
-                    f"#{entry['index']:>3}  "
-                    f"{entry['result']:<10}  "
-                    f"rc={entry['rc']}  "
-                    f"cmd={cmd_str:>10}  "
-                    f"total={total_str:>10}  "
-                    f"{size_str:>8}  "
-                    f"{entry['dir_name']}"
-                    f"{fail_str}")
-            with open(self.result_file, "a") as f:
-                f.write(line + "\n")
+            append_result_line(self.result_file, entry)
         except OSError as e:
             dbg(f"Failed to write result file: {e}")
 
@@ -981,6 +966,27 @@ class BatchStatus:
                 return data
         except OSError:
             return {}
+
+
+def append_result_line(result_file: str, entry: DiscResult) -> None:
+    """Append `entry` as one line to `result_file`: the one owner of the result
+    line's format. An OSError reaches the caller, which logs it."""
+    size_str = _format_size(entry["size"]) if entry["size"] else "n/a"
+    cmd_str = BatchStatus.fmt_elapsed(entry["elapsed"])
+    total_str = BatchStatus.fmt_elapsed(entry["total_elapsed"])
+    fail_str = f"  [{entry['fail_reason']}]" if entry.get("fail_reason") else ""
+    line = (f"{os.getpid()}  "
+            f"{entry['timestamp']}  "
+            f"#{entry['index']:>3}  "
+            f"{entry['result']:<10}  "
+            f"rc={entry['rc']}  "
+            f"cmd={cmd_str:>10}  "
+            f"total={total_str:>10}  "
+            f"{size_str:>8}  "
+            f"{entry['dir_name']}"
+            f"{fail_str}")
+    with open(result_file, "a") as f:
+        f.write(line + "\n")
 
 
 # ---------------------------------------------------------------------------
@@ -1408,6 +1414,53 @@ def cmd_create_config(path: str | None) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Tool calls: the one place a system tool's path is decided, and a tool runs
+# ---------------------------------------------------------------------------
+TOOLS: Final[dict[str, str]] = {
+    "drutil": "/usr/bin/drutil",
+    "diskutil": "/usr/sbin/diskutil",
+    "caffeinate": "/usr/bin/caffeinate",
+    "trash": "/usr/bin/trash",
+    "ps": "/bin/ps",
+}
+
+
+def tool_path(name: str) -> str:
+    """The program the TOOLS name `name` runs."""
+    return TOOLS[name]
+
+
+def run_tool(name: str, *args: str, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+    """Run the TOOLS program `name` to its end, its output captured as text and its
+    rc not checked. A missing program raises FileNotFoundError and a timeout
+    TimeoutExpired, as subprocess.run does. -D logs argv, rc and output."""
+    argv = [tool_path(name), *args]
+    dbg(f"run_tool: {' '.join(argv)} (timeout {timeout})")
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as e:
+        dbg(f"run_tool: {name} raised {type(e).__name__}: {e}")
+        raise
+    dbg(f"run_tool: {name} rc={r.returncode} stdout={r.stdout.strip()!r} stderr={r.stderr.strip()!r}")
+    return r
+
+
+def start_tool(name: str, *args: str) -> subprocess.Popen[bytes]:
+    """Start the TOOLS program `name` in the background, its output discarded
+    (caffeinate). -D logs argv and pid."""
+    argv = [tool_path(name), *args]
+    dbg(f"start_tool: {' '.join(argv)}")
+    p = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    dbg(f"start_tool: {name} pid={p.pid}")
+    return p
+
+
+def mounted(path: str) -> bool:
+    """Whether a file system is mounted at `path`: the one place a mount is tested."""
+    return os.path.ismount(path)
+
+
+# ---------------------------------------------------------------------------
 # Media type detection and DVD title reading
 # ---------------------------------------------------------------------------
 def detect_media_type(mount_point: str):
@@ -1422,17 +1475,14 @@ def detect_media_type(mount_point: str):
 def read_dvd_title(mount_point: str):
     """Read the volume name of the mounted disc. Returns the volume label or ""."""
     # On macOS, the mount point basename IS the volume name
-    if os.path.ismount(mount_point):
+    if mounted(mount_point):
         title = os.path.basename(mount_point)
         if title:
             return title
 
     # Fallback: try diskutil
     try:
-        result = subprocess.run(
-            ["/usr/sbin/diskutil", "info", mount_point],
-            capture_output=True, text=True, timeout=10,
-        )
+        result = run_tool("diskutil", "info", mount_point, timeout=10)
         if result.returncode == 0:
             for line in result.stdout.splitlines():
                 if "Volume Name:" in line:
@@ -2025,7 +2075,7 @@ class NimbieDevice:
             return self._drutil_drive_nr
 
         try:
-            result = subprocess.run(["drutil", "list"], capture_output=True, text=True, timeout=10)
+            result = run_tool("drutil", "list", timeout=10)
             # drutil list output: lines like "  1  VENDOR  MODEL  FW"
             for line in result.stdout.splitlines():
                 parts = line.split()
@@ -2046,8 +2096,7 @@ class NimbieDevice:
         drive = self._find_drutil_drive()
         vrb(f"  Opening tray (drutil drive {drive})...")
         try:
-            subprocess.run(["drutil", "-drive", drive, "tray", "eject"],
-                           capture_output=True, timeout=15)
+            run_tool("drutil", "-drive", drive, "tray", "eject", timeout=15)
         except Exception as e:
             warn(f"drutil tray eject failed: {e}")
 
@@ -2059,8 +2108,7 @@ class NimbieDevice:
         drive = self._find_drutil_drive()
         vrb(f"  Closing tray (drutil drive {drive})...")
         try:
-            subprocess.run(["drutil", "-drive", drive, "tray", "close"],
-                           capture_output=True, timeout=15)
+            run_tool("drutil", "-drive", drive, "tray", "close", timeout=15)
         except Exception as e:
             warn(f"drutil tray close failed: {e}")
 
@@ -2693,10 +2741,7 @@ def _force_mount_optical():
     try:
         # Use drutil to find the BSD name of the disc in the optical drive.
         # Output contains a line like:  BSD Name: disk4
-        result = subprocess.run(
-            ["drutil", "status"],
-            capture_output=True, text=True, timeout=10,
-        )
+        result = run_tool("drutil", "status", timeout=10)
         if result.returncode != 0 or "No Media Inserted" in result.stdout:
             dbg("force_mount_optical: no media in optical drive")
             return False
@@ -2709,10 +2754,7 @@ def _force_mount_optical():
             dbg("force_mount_optical: could not find BSD Name in drutil output")
             return False
         dbg(f"force_mount_optical: trying diskutil mount /dev/{bsd_name}")
-        subprocess.run(
-            ["/usr/sbin/diskutil", "mount", f"/dev/{bsd_name}"],
-            capture_output=True, timeout=15,
-        )
+        run_tool("diskutil", "mount", f"/dev/{bsd_name}", timeout=15)
         return True
     except Exception as e:
         dbg(f"force_mount_optical: error: {e}")
@@ -2734,7 +2776,7 @@ def wait_for_mount(mount_point: str, timeout: float, poll_interval: float) -> bo
         if interrupted:
             dbg("wait_for_mount: interrupted")
             return False
-        is_mount = os.path.ismount(mount_point)
+        is_mount = mounted(mount_point)
         has_video_ts = os.path.isdir(os.path.join(mount_point, "VIDEO_TS"))
         ddbg(f"wait_for_mount: is_mount={is_mount}, has_video_ts={has_video_ts}, "
              f"elapsed={time.time() - start:.1f}s")
@@ -2783,16 +2825,13 @@ def unmount_disc(mount_point: str):
     the unmount, retries with 'diskutil unmount force' — this is safe because
     the rip command has already finished before this is called.
     """
-    if not os.path.ismount(mount_point):
+    if not mounted(mount_point):
         dbg(f"Not mounted: {mount_point}")
         return True
 
     vrb(f"  Unmounting {mount_point}...")
     try:
-        result = subprocess.run(
-            ["/usr/sbin/diskutil", "unmount", mount_point],
-            capture_output=True, text=True, timeout=30,
-        )
+        result = run_tool("diskutil", "unmount", mount_point, timeout=30)
         if result.returncode == 0:
             vrb(f"  Unmounted successfully")
             return True
@@ -2801,10 +2840,7 @@ def unmount_disc(mount_point: str):
         # loginwindow or Finder holds the volume — retry with force
         if "dissented" in stderr or "failed to unmount" in stderr.lower():
             vrb(f"  Retrying with force unmount...")
-            result2 = subprocess.run(
-                ["/usr/sbin/diskutil", "unmount", "force", mount_point],
-                capture_output=True, text=True, timeout=30,
-            )
+            result2 = run_tool("diskutil", "unmount", "force", mount_point, timeout=30)
             if result2.returncode == 0:
                 vrb(f"  Force unmount succeeded")
                 return True
@@ -2825,10 +2861,7 @@ def _mount_to_device(mount_point: str):
     Returns the device path, or the mount_point itself if resolution fails.
     """
     try:
-        result = subprocess.run(
-            ["diskutil", "info", "-plist", mount_point],
-            capture_output=True, text=True, timeout=5,
-        )
+        result = run_tool("diskutil", "info", "-plist", mount_point, timeout=5)
         if result.returncode == 0:
             # Parse plist for DeviceNode
             import plistlib
@@ -2956,7 +2989,7 @@ def _verify_disc_read(mount_point: str | None, dir_name: str, source_size: int, 
     # are counted in the disc walk but never written — causing a phantom ~1 MB gap
     # even on a perfect read.
     _STRICT_TOLERANCE = 2 * 1024 * 1024  # 2 MB
-    if mount_point and os.path.ismount(mount_point):
+    if mount_point and mounted(mount_point):
         disc_actual = _get_dir_size(mount_point)
         if disc_actual > 0:
             if written >= disc_actual - _STRICT_TOLERANCE:
@@ -3015,7 +3048,7 @@ def _check_existing_dir(dir_name: str, source_size: int, force: bool=False, moun
     # Apples-to-apples: compare walk-based bytes on both sides.
     # source_size (statvfs) is NOT used here — it includes filesystem overhead
     # and will always differ from the written file bytes for a fully-read disc.
-    if mount_point and os.path.ismount(mount_point):
+    if mount_point and mounted(mount_point):
         disc_dir_size = _get_dir_size(mount_point)
         if disc_dir_size > 0:
             if existing_size >= disc_dir_size:
@@ -3068,10 +3101,7 @@ def _get_mount_size(mount_point: str):
     # Last resort: try diskutil for unmounted/audio discs
     try:
         import plistlib
-        result = subprocess.run(
-            ["diskutil", "info", "-plist", mount_point],
-            capture_output=True, text=True, timeout=5,
-        )
+        result = run_tool("diskutil", "info", "-plist", mount_point, timeout=5)
         if result.returncode == 0:
             plist = plistlib.loads(result.stdout.encode())
             return plist.get("TotalSize", 0) or plist.get("Size", 0)
@@ -3374,7 +3404,7 @@ def _detect_disc_in_drive(nimbie: NimbieDevice):
     # Nimbie state bits can't see disc in closed drive — check drutil
     if not state["tray_out"]:
         try:
-            dr = subprocess.run(["drutil", "status"], capture_output=True, text=True, timeout=10)
+            dr = run_tool("drutil", "status", timeout=10)
             has_media = any("Type:" in line and "No Media" not in line
                             for line in dr.stdout.split("\n"))
             if has_media:
@@ -3410,7 +3440,7 @@ def cmd_close_tray(nimbie: NimbieDevice, _config: configparser.ConfigParser, _ar
 def cmd_unmount(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, _args: argparse.Namespace) -> None:
     """Unmount the disc from the optical drive."""
     mount_point = config.get("nimbie", "mount_point")
-    if not os.path.ismount(mount_point):
+    if not mounted(mount_point):
         msg(f"Not mounted: {mount_point}")
         return
     if unmount_disc(mount_point):
@@ -3422,7 +3452,7 @@ def cmd_unmount(_nimbie: NimbieDevice | None, config: configparser.ConfigParser,
 
 def cmd_eject(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
     mount_point = config.get("nimbie", "mount_point")
-    if os.path.ismount(mount_point):
+    if mounted(mount_point):
         msg(f"Unmounting {mount_point}...")
         if not unmount_disc(mount_point):
             err("040", f"Cannot unmount {mount_point} — disc may be in use\n\n"
@@ -3440,7 +3470,7 @@ def cmd_eject(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
 
 def cmd_reject(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
     mount_point = config.get("nimbie", "mount_point")
-    if os.path.ismount(mount_point):
+    if mounted(mount_point):
         msg(f"Unmounting {mount_point}...")
         if not unmount_disc(mount_point):
             err("041", f"Cannot unmount {mount_point} — disc may be in use\n\n"
@@ -4287,8 +4317,7 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
 
             # Drive info via drutil
             msg("  Optical drive (via drutil):")
-            import subprocess
-            result = subprocess.run(["drutil", "status"], capture_output=True, text=True)
+            result = run_tool("drutil", "status")
             for line in result.stdout.strip().split("\n"):
                 msg(f"    {line.strip()}")
             msg("")
@@ -4557,7 +4586,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
             # (Nimbie state bits can't distinguish "closed+empty" from "closed+disc")
             has_media = False
             try:
-                dr = subprocess.run(["drutil", "status"], capture_output=True, text=True, timeout=10)
+                dr = run_tool("drutil", "status", timeout=10)
                 has_media = any("Type:" in line and "No Media" not in line
                                 for line in dr.stdout.split("\n"))
             except Exception:
@@ -4764,7 +4793,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
         if verbose:
             msg("")
             msg("  Optical drive:")
-            result = subprocess.run(["drutil", "status"], capture_output=True, text=True)
+            result = run_tool("drutil", "status")
             for line in result.stdout.strip().split("\n"):
                 msg(f"    {line.strip()}")
         return
@@ -4801,7 +4830,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
     tray_out = state["tray_out"]
 
     # Check optical drive for media (drutil can see disc in closed drive, Nimbie state bits cannot)
-    drutil_result = subprocess.run(["drutil", "status"], capture_output=True, text=True)
+    drutil_result = run_tool("drutil", "status")
     has_media = any("Type:" in line and "No Media" not in line for line in drutil_result.stdout.split("\n"))
 
     if lifted:
@@ -4885,7 +4914,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
         pass
 
     # Always show optical drive media status
-    result = subprocess.run(["drutil", "status"], capture_output=True, text=True)
+    result = run_tool("drutil", "status")
     drive_lines = result.stdout.strip().split("\n")
     drive_name = ""
     media_type = "Unknown"
@@ -4947,7 +4976,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
                     msg(f"    {name:12s} = {value}")
         msg("")
         msg("  Optical drive:")
-        result = subprocess.run(["drutil", "status"], capture_output=True, text=True)
+        result = run_tool("drutil", "status")
         for line in result.stdout.strip().split("\n"):
             msg(f"    {line.strip()}")
         msg("")
@@ -5077,11 +5106,11 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
                 # Disc is on the open tray — close it first
                 msg("  Disc is on open tray — closing tray...")
                 nimbie.close_tray()
-            elif not os.path.ismount(mount_point):
+            elif not mounted(mount_point):
                 # Disc is in closed drive but not mounted — try to mount it
                 status.update("mounting")
                 msg(f"  Disc not mounted — mounting...")
-                subprocess.run(["diskutil", "mount", mount_point], capture_output=True, timeout=30)
+                run_tool("diskutil", "mount", mount_point, timeout=30)
     else:
         # Load
         status.update("loading")
@@ -5106,7 +5135,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
                     "    my-nimbie next --use-loaded   (if disc is now seated on tray)")
 
     if not dry_run:
-        if not os.path.ismount(mount_point):
+        if not mounted(mount_point):
             status.update("waiting for mount")
             vrb(f"  Waiting {settle_time}s for disc to settle...")
             time.sleep(settle_time)
@@ -5346,10 +5375,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
     # caffeinate -d (display) -i (idle) -w PID exits automatically when batch exits.
     _caffeinate_proc = None
     try:
-        _caffeinate_proc = subprocess.Popen(
-            ["caffeinate", "-d", "-i", "-w", str(os.getpid())],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+        _caffeinate_proc = start_tool("caffeinate", "-d", "-i", "-w", str(os.getpid()))
         dbg(f"caffeinate started (PID {_caffeinate_proc.pid}) — display/idle sleep prevented")
         msg("  [caffeinate] Display and idle sleep disabled for batch duration.")
     except Exception as e:
@@ -5417,7 +5443,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 first_disc_use_loaded = False  # only skip loading for first disc
                 # Disc may not be mounted (e.g. unmounted before crash).
                 # macOS only mounts on a physical tray insertion — open + close tray to trigger it.
-                if not dry_run and not os.path.ismount(mount_point):
+                if not dry_run and not mounted(mount_point):
                     status.update("mounting", status.disc_nr)
                     msg(f"  Disc not mounted — opening tray to re-trigger mount...")
                     nimbie.open_tray()
@@ -5448,7 +5474,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                         break
 
             if not dry_run:
-                if not os.path.ismount(mount_point):
+                if not mounted(mount_point):
                     status.update("waiting for mount", status.disc_nr)
                     vrb(f"  Waiting {settle_time}s for disc to settle...")
                     time.sleep(settle_time)
@@ -7240,6 +7266,47 @@ class TestErrCodes(unittest.TestCase):
         r = self._run("--no-such-flag")
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertRegex(r.stderr, r"ERROR \d{3} \[2\]: .*--no-such-flag")
+
+
+class TestToolCalls(unittest.TestCase):
+    """A system tool runs only through run_tool or start_tool, whose path comes from
+    tool_path; a mount is tested only by mounted(): one place each, so the tests
+    can redirect both."""
+
+    @staticmethod
+    def _calls_outside(owners: tuple[str, ...]) -> list[tuple[int, str, str, list[str]]]:
+        """Every call of this file outside the functions `owners`, as (line, the
+        name the called attribute hangs on or "", the called name, every string
+        constant in its arguments)."""
+        import ast
+        with open(os.path.realpath(__file__), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        found: list[tuple[int, str, str, list[str]]] = []
+
+        def walk(node: ast.AST, inside: bool) -> None:
+            for child in ast.iter_child_nodes(node):
+                owned = inside or (isinstance(child, ast.FunctionDef) and child.name in owners)
+                if isinstance(child, ast.Call) and not owned:
+                    fn = child.func
+                    on = fn.value.id if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) else ""
+                    name = fn.attr if isinstance(fn, ast.Attribute) else fn.id if isinstance(fn, ast.Name) else ""
+                    strings = [n.value for a in [*child.args, *(k.value for k in child.keywords)]
+                               for n in ast.walk(a) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+                    found.append((child.lineno, on, name, strings))
+                walk(child, owned)
+        walk(tree, False)
+        return found
+
+    def test_no_subprocess_call_names_a_tool(self) -> None:
+        hits = [f"line {line}: subprocess.{name} runs {s!r}"
+                for line, on, name, strings in self._calls_outside(("run_tool", "start_tool"))
+                if on == "subprocess"
+                for s in strings if os.path.basename(s.split(" ")[0]) in TOOLS]
+        self.assertEqual(hits, [], "use run_tool() or start_tool():\n  " + "\n  ".join(hits))
+
+    def test_no_ismount_outside_mounted(self) -> None:
+        hits = [f"line {line}" for line, _, name, _ in self._calls_outside(("mounted",)) if name == "ismount"]
+        self.assertEqual(hits, [], "use mounted():\n  " + "\n  ".join(hits))
 
 
 def _test_titles() -> list[tuple[str, unittest.TestCase]]:
