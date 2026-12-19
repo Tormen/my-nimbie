@@ -17,8 +17,8 @@ from typing import Final, Literal
 # commit that release builds on; `my-rollout release my-nimbie` sets both, in
 # the release commit, so a copy with no git beside it still says what it is.
 # Commits since a release are counted by my-rollout, not here.
-SCRIPT_VERSION: Final = "v2.3"
-SCRIPT_COMMIT: Final = "4aed1cc"
+SCRIPT_VERSION: Final = "v2.4"
+SCRIPT_COMMIT: Final = "b3dd32e"
 __copyleft__ = "Copyleft (ↄ) 2026 Tormen <tormen@mail.ch>"
 __license__ = "All rights reversed."
 
