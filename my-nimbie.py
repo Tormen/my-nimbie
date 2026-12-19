@@ -266,6 +266,7 @@ import pwd
 import re
 import shutil
 import signal
+import textwrap
 import time
 from array import array
 from collections.abc import Callable, Iterable, Iterator
@@ -373,7 +374,6 @@ _my-nimbie() {
                     ;;
                 reset)
                     _arguments -s : \
-                        '--exit-bootloader[RESET_DEVICE (0x06): stops, only --sign-and-reset sends it]' \
                         '--diagnostics[Show device diagnostics (state, DIAG values)]' \
                         '--jump-to-app[AN1388 framed Jump-to-App: refused (byte 0x01 is denied)]' \
                         '--bl-query[QUERY_DEVICE (0x00) — show bootloader info]' \
@@ -1710,6 +1710,13 @@ def cmd_create_config(path: str | None) -> None:
     msg(f"  Edit it to match your setup, then run: my-nimbie batch")
 
 
+# U's no-Nimbie text: what a person does when no Nimbie is enumerated, before the command again
+NO_NIMBIE_TEXT: Final = ("look at the dropper, the gripper and the cam wheels and take out what you see; then, if its "
+                         "LEDs are dark it is off: switch it on (the cam wheels may spin) and wait 36 s; else unplug "
+                         "and replug the USB cable (the cam wheels may spin) and wait 36 s; never switch the Nimbie "
+                         "off while a disc may be in it")
+
+
 # ---------------------------------------------------------------------------
 # Tool calls: the one place a system tool's path is decided, and a tool runs
 # ---------------------------------------------------------------------------
@@ -2055,6 +2062,7 @@ class NimbieDevice:
         self.pid = pid
         self.ctx: Ctx = ctx   # what this device may write (check_write)
         self.dev: UsbDevice | None = None
+        self.absent = False   # connect found neither 1723:0945 nor 04D8:000B
         self._kernel_detached = False
         self._drutil_drive_nr: str | None = None  # cached drutil drive number
         # Held from a command's write to the end of its read (send_and_read), so the
@@ -2086,7 +2094,12 @@ class NimbieDevice:
                     for ep in intf:
                         ddbg(f"    EP {ep.bEndpointAddress:#04x}: type={usb_endpoint_type(ep.bmAttributes)}"
                              f" maxPacket={ep.wMaxPacketSize}")
+        if self.dev is None and usb_find(BL_VID, BL_PID) is not None:
+            stop("085", "the device lookup", Place("N", next="`my-nimbie reset --sign-and-reset` first"),
+                 f"the Nimbie is in bootloader mode: {BL_VID:04x}:{BL_PID:04x} is enumerated, "
+                 f"{self.vid:04x}:{self.pid:04x} is not")
         if self.dev is None:
+            self.absent = True
             err("021", f"Nimbie device not found (VID={self.vid:#06x}, PID={self.pid:#06x}).\n\n"
                 f"  Possible reasons:\n"
                 f"    - Device not connected via USB\n"
@@ -2128,7 +2141,9 @@ class NimbieDevice:
                 f"    - Another program is holding the device\n"
                 f"    - macOS security is blocking USB access\n"
                 f"      Check: System Settings → Privacy & Security → USB\n"
-                f"    - Try unplugging and reconnecting the device")
+                f"    - another program holds the interface (a read-only my-nimbie verb such as `status` or\n"
+                f"      `probe`, an older copy, or another tool): wait for it or end it (`pgrep -lf my-nimbie`\n"
+                f"      lists the my-nimbie ones); then the command again")
 
         # Drain any stale data from the IN endpoint (max 10 reads)
         ddbg("Draining stale IN endpoint data...")
@@ -3985,8 +4000,8 @@ def _bl_jump_to_app(dev: UsbDevice, ctx: Ctx):
 
     IMPORTANT: This framed protocol is NOT supported on the Nimbie NB21 bootloader.
     The bootloader echoes back the first 5 bytes of any 64-byte packet without
-    processing the framed command.  Use --sign-and-reset instead (PROGRAM_COMPLETE
-    + SIGN_FLASH x2 + power cycle) — that is the confirmed working procedure.
+    processing the framed command.  Use --sign-and-reset instead (04, 07 twice,
+    06; 60 s; no power cycle) — that is the confirmed working procedure.
     """
     cmd_data = [0x05]
     crc = _bl_crc16(cmd_data)
@@ -4014,7 +4029,8 @@ def _bl_jump_to_app(dev: UsbDevice, ctx: Ctx):
     if bl:
         msg(f"  Device still in bootloader mode.")
     else:
-        msg(f"  Device offline — may be rebooting. Power cycle if needed.")
+        msg(f"  Device offline — may be rebooting: wait 60 s, then `my-nimbie status`; "
+            f"never switch the Nimbie off while a disc may be in it.")
     return False
 
 
@@ -4041,8 +4057,8 @@ def _bl_sign_flash(dev: UsbDevice, ctx: Ctx):
 
     Writes the application validity signature to NVM.  Combined with
     PROGRAM_COMPLETE (0x04), this convinces the bootloader that a valid
-    application is present.  Sending it twice with a pause between gives the
-    NVM write time to commit before a power cycle.
+    application is present.  Sending it twice, then 60 s before RESET (06),
+    gives the NVM write time to commit.
 
     Responds with echo byte 0x07.
     """
@@ -4249,7 +4265,7 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         msg("Sending AN1388 framed JUMP-TO-APP...")
         msg("  WARNING: This framed protocol is NOT supported on the Nimbie NB21 bootloader.")
         msg("  The bootloader will echo back the packet without executing the command.")
-        msg("  Use --sign-and-reset instead (PROGRAM_COMPLETE + SIGN_FLASH x2 + power cycle).")
+        msg("  Use --sign-and-reset instead (04, 07 twice, 06; 60 s; no power cycle).")
         msg("")
         dev = _bl_require(bl_dev)
         try:
@@ -4262,9 +4278,6 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         if ok:
             msg("")
             msg("  Normal Nimbie is back! Verify with: my-nimbie status")
-        else:
-            msg("")
-            msg("  >>> If still in bootloader: power cycle (switch OFF → 5s → ON) <<<")
         return
 
     if args.bl_query:
@@ -4344,7 +4357,8 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
             if bl_dev is None and nimbie_dev is not None:
                 nxt = "the Nimbie is in normal mode: nothing to recover; `my-nimbie status`"
             elif bl_dev is not None:
-                nxt = "both 04D8:000B and 1723:0945 are enumerated: nothing is sent; `my-nimbie status`"
+                nxt = ("both 04D8:000B and 1723:0945 are enumerated: nothing is sent; wait 60 s, then "
+                       "`my-nimbie status`; if it stays, the normal-mode verbs work")
             else:
                 nxt = "no Nimbie is enumerated: nothing is sent; `my-nimbie reset` names what to check"
             stop("084", "the bootloader check", Place("N", next=nxt),
@@ -4387,36 +4401,6 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         return
 
     # --- Standard recovery / diagnostics ---
-
-    if args.exit_bootloader:
-        # Explicit --exit-bootloader
-        if nimbie_dev and not bl_dev:
-            msg("Nimbie is already in normal mode (not in bootloader).")
-            return
-        if not bl_dev:
-            err("046", f"Neither Nimbie ({NIMBIE_VID:#06x}:{NIMBIE_PID:#06x}) nor bootloader "
-                f"({BL_VID:#06x}:{BL_PID:#06x}) found on USB.\n\n"
-                f"  Possible reasons:\n"
-                f"    - Device not connected or not powered on\n"
-                f"    - macOS blocking the accessory (System Settings → Privacy & Security → Accessories)")
-        msg("Nimbie is in Microchip PIC bootloader mode.")
-        msg(f"  Bootloader: VID={BL_VID:#06x} PID={BL_PID:#06x}")
-        dev = _bl_connect()
-        if dev is None:
-            err("047", "Cannot connect to bootloader device.")
-        _bl_exit_bootloader(dev, "diagnostics")
-        try:
-            usb_release(dev, 0)
-        except Exception:
-            pass
-        msg("")
-        msg("  RESET command sent.")
-        msg("")
-        msg("  >>> NOW: Turn OFF the Nimbie hardware switch, wait 5 seconds, turn it back ON <<<")
-        msg("")
-        msg("  After power cycle, the Nimbie should return to normal operation.")
-        msg("  Verify with: my-nimbie status")
-        return
 
     if args.diagnostics:
         # Show diagnostics from both Nimbie and bootloader
@@ -4469,7 +4453,6 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
             msg("")
             msg("  Recovery (confirmed working):")
             msg("    my-nimbie reset --sign-and-reset")
-            msg("    Then: hardware switch OFF → wait 10s → ON")
             return
 
         if not nimbie_dev:
@@ -4574,24 +4557,10 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
 
     # Default: auto-detect and recover
     if bl_dev:
-        msg("Nimbie detected in BOOTLOADER mode — auto-recovering...")
+        msg("Nimbie is in BOOTLOADER mode; plain reset sends nothing. Its recovery:")
         msg(f"  Bootloader: VID={BL_VID:#06x} PID={BL_PID:#06x}")
         msg("")
-        dev = _bl_connect()
-        if dev is None:
-            err("050", "Cannot connect to bootloader device.")
-        _bl_exit_bootloader(dev, "diagnostics")
-        try:
-            usb_release(dev, 0)
-        except Exception:
-            pass
-        msg("")
-        msg("  RESET command sent.")
-        msg("")
-        msg("  >>> NOW: Turn OFF the Nimbie hardware switch, wait 5 seconds, turn it back ON <<<")
-        msg("")
-        msg("  After power cycle, the Nimbie should return to normal operation.")
-        msg("  Verify with: my-nimbie status")
+        msg("  my-nimbie reset --sign-and-reset")
         return
 
     if nimbie_dev:
@@ -4620,7 +4589,7 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         f"  Possible reasons:\n"
         f"    - Device not connected or not powered on\n"
         f"    - macOS blocking the accessory (System Settings → Privacy & Security → Accessories)\n"
-        f"    - Try unplugging USB, turning off device, waiting 10 seconds, then reconnecting")
+        f"    - {NO_NIMBIE_TEXT}; then the command again")
 
 
 def cmd_probe(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, args: argparse.Namespace) -> None:
@@ -4657,16 +4626,34 @@ def cmd_probe(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
     msg("")
 
 
-def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _args: argparse.Namespace) -> None:
+def _no_nimbie(ts: str) -> None:
+    """status's text for no Nimbie enumerated: what was looked for, then U's
+    no-Nimbie text; the caller prints its `my-nimbie status` line."""
+    msg(f"{ts}  no Nimbie is enumerated (neither 1723:0945 nor 04D8:000B)")
+    msg("")
+    for line in textwrap.wrap(f"{NO_NIMBIE_TEXT}; then run:", 76):
+        msg(f"  {line}")
+
+
+def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _args: argparse.Namespace,
+               skip: str | None = None) -> None:
+    """status. SKIP, why main's USB look failed (not for no Nimbie at all): the
+    STATUS_FILE lines, then "USB look skipped: <SKIP>", and no USB use."""
     # Timestamp for when this status snapshot was taken
     now = datetime.datetime.now()
     ts = now.strftime('%Y-%m-%d_%H%M.%S.') + f"{now.microsecond // 1000:03d}"
 
     # Always check for bootloader mode first — overrides everything else
-    try:
-        bl_dev = usb_find(BL_VID, BL_PID)
-    except Exception:
-        bl_dev = None
+    bl_dev = None
+    if skip is None:
+        try:
+            bl_dev = usb_find(BL_VID, BL_PID)
+        except Exception:
+            bl_dev = None
+    if bl_dev is not None and usb_find(NIMBIE_VID, NIMBIE_PID) is not None:
+        msg(f"{ts}  both 04D8:000B and 1723:0945 are enumerated: wait 60 s, then `my-nimbie status`; "
+            f"if it stays, the normal-mode verbs work")
+        return
     if bl_dev is not None:
         msg(f"{ts}  *** NIMBIE IS IN BOOTLOADER MODE ***")
         msg("")
@@ -4679,15 +4666,13 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
         msg("  The bootloader persists across power cycles because the application")
         msg("  validity signature in flash is missing or was not written.")
         msg("")
-        msg("  RECOVERY (confirmed working procedure):")
-        msg("    my-nimbie reset --sign-and-reset")
-        msg("    Then: hardware switch OFF → wait 10s → ON")
+        msg("  RECOVERY: my-nimbie reset --sign-and-reset")
         msg("")
         msg("  What this does:")
-        msg("    1. PROGRAM_COMPLETE (0x04) — signals bootloader that firmware is present")
-        msg("    2. SIGN_FLASH (0x07) x2   — writes app validity signature to NVM")
-        msg("    3. Wait 10s               — NVM write commit time")
-        msg("    4. Power cycle            — bootloader checks CRC, finds valid app, runs it")
+        msg("    1. PROGRAM_COMPLETE (04)")
+        msg("    2. SIGN_FLASH (07) twice")
+        msg("    3. wait 60 s: the NVM write commits")
+        msg("    4. RESET (06): the Nimbie re-enumerates in normal mode; no power cycle")
         msg("")
         msg("  LED pattern in bootloader: ERROR=RED, LINK=GREEN, USB3=GREEN, READY=GREEN")
         msg("")
@@ -4759,6 +4744,9 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
 
         # Query hardware to check if disc is stuck
         msg("")
+        if skip is not None:
+            msg(f"  USB look skipped: {skip}")
+            return
         if nimbie is not None:
             state = nimbie.get_state()
             # Check drutil to reliably detect disc in closed drive
@@ -4824,8 +4812,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
                 except OSError:
                     pass
         else:
-            msg(f"  Cannot check hardware — Nimbie not connected.")
-            msg(f"  Power cycle the Nimbie (switch off, wait 10s, switch on), then run:")
+            _no_nimbie(ts)
             msg(f"    my-nimbie status   — check device state and disc position")
         return
         # Don't fall through — we already queried hardware above
@@ -4962,11 +4949,12 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
         msg("")
 
     # No batch running — query USB device directly
+    if skip is not None:
+        msg(f"  USB look skipped: {skip}")
+        return
     if nimbie is None:
-        msg(f"{ts}  Nimbie not connected (OFFLINE).")
-        msg("")
-        msg("  USB Mode:    OFFLINE")
-        msg("  Power on the Nimbie and run:  my-nimbie status")
+        _no_nimbie(ts)
+        msg("    my-nimbie status")
         return
     msg(f"{ts}  Querying Nimbie status...")
     state = nimbie.get_state()
@@ -6580,11 +6568,10 @@ class TestCommandHelpDescriptions(unittest.TestCase):
         self.assertTrue(p.description and len(p.description) > 20)
         self.assertIn("--config", p.epilog or "")
 
-    def test_reset_has_exit_bootloader_flag(self) -> None:
+    def test_reset_has_diagnostics_flag(self) -> None:
         p = self._get_subparser("reset")
         flag_names = [a.option_strings for a in p._actions]
         flat = [s for opts in flag_names for s in opts]
-        self.assertIn("--exit-bootloader", flat)
         self.assertIn("--diagnostics", flat)
 
     def test_next_has_use_loaded_flag(self) -> None:
@@ -8026,9 +8013,16 @@ class TestNoStaleText(unittest.TestCase):
     usage, the completion or the code (this class's own source aside)."""
 
     REMOVED_FLAGS: list[tuple[str, str]] = [("probe", "--init-scan"), ("probe", "--range"), ("probe", "--cmd"),
-                                            ("probe", "--params"), ("probe", "--param-range")]   # (verb, flag)
+                                            ("probe", "--params"), ("probe", "--param-range"),
+                                            ("reset", "--exit-bootloader")]   # (verb, flag)
     FALSIFIED: list[str] = ["--usb-reset", "drops any held disc", "same-size directories are skipped",
-                            "scans all command bytes", "Scan USB command space", "Scan Nimbie USB command space"]
+                            "scans all command bytes", "Scan USB command space", "Scan Nimbie USB command space",
+                            "Try unplugging and reconnecting", "NVM write commit time", "finds valid app, runs it"]
+    # in any case, on word boundaries; in README only above the protocol reference,
+    # which records what was done, dated
+    FALSIFIED_ANY_CASE: list[str] = ["switch off", "turn off", "turning off", "power cycle if needed",
+                                     "power on the nimbie"]
+    PROTOCOL_HEADING: Final = "## Nimbie NB21 USB Protocol Reference"
 
     def _readme(self) -> str:
         path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "README.md")
@@ -8047,6 +8041,10 @@ class TestNoStaleText(unittest.TestCase):
         texts = {"README.md": readme, "my-nimbie.py": source, "the help": helps}
         hits = [f"{phrase!r} in {where}" for where, text in texts.items() for phrase in self.FALSIFIED
                 if " ".join(phrase.split()) in " ".join(text.split())]
+        texts["README.md"] = readme.split(self.PROTOCOL_HEADING)[0]
+        hits += [f"{phrase!r} in {where} (any case)" for where, text in texts.items()
+                 for phrase in self.FALSIFIED_ANY_CASE
+                 if re.search(rf"\b{re.escape(phrase)}\b", " ".join(text.split()), re.IGNORECASE)]
         self.assertEqual(hits, [])
 
     def test_no_removed_flag_in_its_verb(self) -> None:
@@ -8062,9 +8060,123 @@ class TestNoStaleText(unittest.TestCase):
             block = re.search(rf"(?ms)^\s+{re.escape(verb)}\)\n(.*?);;", completion)
             if block and word.search(block.group(1)):
                 hits.append(f"{verb} {flag}: in its completion block")
-            if any(verb in ln.split() and word.search(ln) for ln in readme.splitlines()):
+            if any(re.search(rf"\b{re.escape(verb)}\b", ln) and word.search(ln) for ln in readme.splitlines()):
                 hits.append(f"{verb} {flag}: in README.md")
         self.assertEqual(hits, [])
+
+
+class TestNoPowerCycle(unittest.TestCase):
+    """The bootloader and no-device texts follow README "Recovery Procedure"
+    (--sign-and-reset, 60 s, no power cycle) and U's look before the replug:
+    v2.3 told the person to switch the Nimbie off, which moves a disc caught in
+    the mechanism, and plain `reset` in bootloader mode sent RESET (06)."""
+
+    @staticmethod
+    def _main(argv: list[str], *devs: FakeDev) -> tuple[int, str]:
+        """main in-process on ARGV with DEVS on the bus, under a FakeClock: rc, output."""
+        import contextlib, io
+        from unittest import mock
+        out = io.StringIO()
+        rc = 0
+        with fake_usb(*devs), FakeClock(), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
+                mock.patch.object(sys, "argv", ["my-nimbie", "--config", os.path.join(scratch(), "conf"), *argv]):
+            try:
+                main()
+            except SystemExit as e:
+                rc = e.code if isinstance(e.code, int) else 1
+        return rc, out.getvalue()
+
+    @staticmethod
+    def _any_case(text: str) -> list[str]:
+        flat = " ".join(text.split())
+        return [p for p in TestNoStaleText.FALSIFIED_ANY_CASE if re.search(rf"\b{re.escape(p)}\b", flat, re.IGNORECASE)]
+
+    def test_a_reset_with_no_device_names_the_look_and_36_s(self) -> None:
+        rc, out = self._main(["reset"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 051 [1]", out)
+        self.assertIn("wait 36 s", out)
+        self.assertEqual(self._any_case(out), [], out)
+
+    def test_b_status_in_bootloader_mode_names_60_s_and_no_power_cycle(self) -> None:
+        rc, out = self._main(["status"], FakeDev(bootloader=True))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("RECOVERY: my-nimbie reset --sign-and-reset", out)
+        self.assertIn("wait 60 s", out)
+        self.assertIn("no power cycle", out)
+        self.assertEqual(self._any_case(out), [], out)
+
+    def test_c_a_claim_that_fails_names_the_other_program(self) -> None:
+        from unittest import mock
+
+        def busy(*_a: object) -> None:
+            raise usb_error()("the test's busy interface")
+
+        with mock.patch.object(sys.modules[__name__], "usb_claim", busy):
+            rc, out = self._main(["close-tray"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 022 [1]", out)
+        self.assertIn("`pgrep -lf my-nimbie`", out)
+        self.assertNotIn("unplugging", out)
+
+    def test_d_a_verb_in_bootloader_mode_stops_n_and_names_sign_and_reset(self) -> None:
+        s = scratch()
+        rc, out = self._main(["close-tray"], FakeDev(bootloader=True))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 085 [1]: stopped at the device lookup: nothing moved, nothing in hand; "
+                      "the Nimbie is in bootloader mode", out)
+        self.assertIn("; next: `my-nimbie reset --sign-and-reset` first", out)
+        self.assertEqual(calls(s), [])
+        self.assertEqual([x for x in fakedev_log(s) if x.startswith("W ")], [])
+
+    def test_e_status_after_a_crash_with_no_device_names_the_replug(self) -> None:
+        with open(STATUS_FILE, "w") as f:
+            f.write("mode=batch\nstate=running\npid=99999999\ndisc_nr=3\ncurrent=reading\n")
+        rc, out = self._main(["status"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("CRASHED", out)
+        self.assertIn("no Nimbie is enumerated (neither 1723:0945 nor 04D8:000B)", out)
+        self.assertIn("unplug and replug the USB cable", " ".join(out.split()))
+        self.assertEqual(self._any_case(out), [], out)
+
+    def test_f_idle_status_with_no_device_is_no_error(self) -> None:
+        with open(STATUS_FILE, "w") as f:
+            f.write("mode=batch\nstate=finished\npid=99999999\n")
+        rc, out = self._main(["status"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("no Nimbie is enumerated (neither 1723:0945 nor 04D8:000B)", out)
+        self.assertIn(" ".join(NO_NIMBIE_TEXT.split()), " ".join(out.split()))
+        self.assertIn("switch it on", out)
+        self.assertNotIn("ERROR ", out)
+        self.assertEqual(self._any_case(out), [], out)
+
+    def test_g_idle_status_whose_look_fails_names_the_error(self) -> None:
+        from unittest import mock
+
+        def busy(*_a: object) -> None:
+            raise usb_error()("the test's busy interface")
+
+        with open(STATUS_FILE, "w") as f:
+            f.write("mode=batch\nstate=finished\npid=99999999\n")
+        with mock.patch.object(sys.modules[__name__], "usb_claim", busy):
+            rc, out = self._main(["status"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("USB look skipped: the USB look failed: ERROR 022", out)
+        self.assertNotIn("no Nimbie is enumerated", out)
+
+    def test_i_status_with_both_ids_names_the_wait(self) -> None:
+        rc, out = self._main(["status"], FakeDev(bootloader=True), FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("both 04D8:000B and 1723:0945 are enumerated: wait 60 s", out)
+        self.assertNotIn("--sign-and-reset", out)
+
+    def test_h_plain_reset_in_bootloader_mode_sends_nothing(self) -> None:
+        s = scratch()
+        rc, out = self._main(["reset"], FakeDev(bootloader=True))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([x for x in fakedev_log(s) if x.startswith("W ")], [], out)
+        self.assertIn("  my-nimbie reset --sign-and-reset", out)
+        self.assertNotIn("Traceback", out)
 
 
 class TestUsbLock(unittest.TestCase):
@@ -8871,7 +8983,8 @@ class TestAllowedPackets(unittest.TestCase):
         rc, out = self._run(cmd_reset, ["reset", "--sign-and-reset"], FakeDev(bootloader=True), FakeDev())
         self.assertEqual((rc, self._writes(s)), (1, []), out)
         self.assertIn("ERROR 084 [1]: stopped at the bootloader check", out)
-        self.assertIn("; next: both 04D8:000B and 1723:0945 are enumerated: nothing is sent; `my-nimbie status`", out)
+        self.assertIn("; next: both 04D8:000B and 1723:0945 are enumerated: nothing is sent; wait 60 s, then "
+                      "`my-nimbie status`; if it stays, the normal-mode verbs work", out)
 
     def test_l_one_reset_names_one_action(self) -> None:
         s = scratch()
@@ -9952,11 +10065,10 @@ The status_json path can be configured in the config file under [batch] status_j
 Detect and recover the Nimbie from various error states; one action per call.
 
 Without flags, auto-detects the device state:
-  - If in bootloader mode: stops at RESET (0x06), which only --sign-and-reset sends
+  - In bootloader mode: prints `my-nimbie reset --sign-and-reset`; sends nothing
   - In normal mode, without flags: prints the device state; moves nothing
 
 Standard recovery:
-  --exit-bootloader     RESET_DEVICE (0x06): stops, only --sign-and-reset sends it
   --diagnostics         Show device diagnostics (state, DIAG values, bootloader info)
 
 Bootloader operations (device must be in bootloader mode — LED: ERROR=RED);
@@ -9975,8 +10087,6 @@ Confirmed working recovery procedure (NO power disconnect needed):
   my-nimbie status      # device self-resets, verify normal mode""")
     # One action per call: one context, and the packets of that one action
     reset_action = reset_parser.add_mutually_exclusive_group()
-    reset_action.add_argument("--exit-bootloader", action="store_true",
-                              help="RESET_DEVICE (0x06) to the bootloader: stops, only --sign-and-reset sends it")
     reset_action.add_argument("--diagnostics", action="store_true",
                               help="show device diagnostics (state, DIAG values)")
     reset_action.add_argument("--jump-to-app", action="store_true",
@@ -9994,7 +10104,8 @@ Confirmed working recovery procedure (NO power disconnect needed):
     reset_action.add_argument("--bl-raw", metavar="HEX",
                               help="send raw hex bytes to the bootloader: only 00 (QUERY_DEVICE) passes the allow set")
     reset_action.add_argument("--sign-and-reset", action="store_true",
-                              help="CONFIRMED recovery: PROGRAM_COMPLETE + SIGN_FLASH x2 + power cycle")
+                              help="CONFIRMED recovery: PROGRAM_COMPLETE + SIGN_FLASH x2 + 60s + RESET_DEVICE "
+                                   "(no power cycle)")
 
     # --- probe: send one read-only packet ---
     probe_parser = sub.add_parser("probe",
@@ -10427,25 +10538,22 @@ def _main() -> None:
                 # Batch/next is running — show status from file, don't grab USB
                 cmd_status(None, config, args)
                 return
-            # Process crashed — try to connect USB for hardware query, but don't fail if busy
-            try:
-                nimbie = _make_device(config, "diagnostics")
-                # Suppress err() output during probe
-                _old_stderr = sys.stderr
-                sys.stderr = open(os.devnull, "w")
-                try:
-                    nimbie.connect()
-                finally:
-                    sys.stderr.close()
-                    sys.stderr = _old_stderr
-                try:
-                    cmd_status(nimbie, config, args)
-                finally:
-                    nimbie.disconnect()
-            except (SystemExit, Exception):
-                # USB unavailable — show status without hardware info
-                cmd_status(None, config, args)
+        crashed = bool(sf) and sf.get("state") not in TERMINAL_STATES
+        # Idle or crashed: a failed look is no exit 021; after a crash, a failed
+        # query too shows the status without hardware
+        nimbie, skip = _status_look(config)
+        if nimbie is None:
+            cmd_status(None, config, args, skip=skip)
             return
+        try:
+            cmd_status(nimbie, config, args)
+        except (SystemExit, Exception) as e:
+            if not crashed:
+                raise
+            cmd_status(None, config, args, skip=_look_failed(e))
+        finally:
+            nimbie.disconnect()
+        return
 
     # reset command handles its own USB (may talk to bootloader, not normal Nimbie)
     if args.command == "reset":
@@ -10462,8 +10570,8 @@ def _main() -> None:
         cmd_probe(None, config, args)
         return
 
-    # Create device: the verbs that move, and `status`, which moves nothing
-    nimbie = _make_device(config, "diagnostics" if args.command == "status" else "run")
+    # Create device: the verbs that move
+    nimbie = _make_device(config, "run")
 
     # Connect
     nimbie.connect()
@@ -10486,6 +10594,30 @@ def _main() -> None:
     finally:
         if not _SKIP_DISCONNECT:   # a collector's read may be in flight: nothing is closed under it
             nimbie.disconnect()
+
+
+def _look_failed(e: BaseException) -> str:
+    """status's SKIP for a USB look that failed with E."""
+    if isinstance(e, Stopped):
+        return f"the USB look failed: ERROR {e.stop.code}"
+    return f"the USB look failed: {type(e).__name__}: {e}"
+
+
+def _status_look(config: configparser.ConfigParser) -> tuple[NimbieDevice | None, str | None]:
+    """status's own USB look, its err() output suppressed: the connected device
+    and None; None and None when no Nimbie is enumerated (connect's `absent`);
+    None and why the look failed otherwise."""
+    nimbie = _make_device(config, "diagnostics")
+    _old_stderr = sys.stderr
+    sys.stderr = open(os.devnull, "w")
+    try:
+        nimbie.connect()
+    except (SystemExit, Exception) as e:
+        return None, (None if nimbie.absent else _look_failed(e))
+    finally:
+        sys.stderr.close()
+        sys.stderr = _old_stderr
+    return nimbie, None
 
 
 def _exit_under_live_read(e: BaseException | None) -> NoReturn:

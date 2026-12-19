@@ -161,8 +161,7 @@ my-nimbie batch readdvd --target-dir /Volumes/ext-data/
 
 | Option | Description |
 |--------|-------------|
-| (none) | Normal mode: prints the device state, moves nothing (to move a disc: `eject`, `reject`, `close-tray`). Bootloader mode: stops at RESET_DEVICE (`0x06`), which only `--sign-and-reset` sends |
-| `--exit-bootloader` | RESET_DEVICE (`0x06`) to the bootloader: stops, only `--sign-and-reset` sends it |
+| (none) | Normal mode: prints the device state, moves nothing (to move a disc: `eject`, `reject`, `close-tray`). Bootloader mode: prints `my-nimbie reset --sign-and-reset`, sends nothing |
 | `--diagnostics` | Show device diagnostics (state, DIAG values, bootloader info) |
 | `--sign-and-reset` | Bootloader recovery: PROGRAM_COMPLETE, SIGN_FLASH twice, 60 s, RESET_DEVICE |
 
@@ -616,7 +615,7 @@ Full param scan (`0x00`-`0xFF`) performed for all known command bytes on 2026-03
 
 | CMD | PARAM | Effect |
 |-----|-------|--------|
-| `0x56` | `0x00` | **JUMPS TO BOOTLOADER** -- device re-enumerates as Microchip PIC HID bootloader (`0x04D8:0x000B`). Recoverable via power cycle. |
+| `0x56` | `0x00` | **JUMPS TO BOOTLOADER** -- device re-enumerates as Microchip PIC HID bootloader (`0x04D8:0x000B`). Recovery: `my-nimbie reset --sign-and-reset` ("Recovery Procedure"); a power cycle alone does not fix it |
 | `0x55` | `0x00` | **ALSO JUMPS TO BOOTLOADER** -- confirmed 2026-03-30. Returns `"OK"` / `"AT+O"` then device re-enumerates as bootloader. Identical effect to `0x56`. |
 
 All other command bytes in the range `0x00`-`0xFF` either return no response or
@@ -1492,13 +1491,15 @@ just crashed).
 
 **What to do next time the ERROR LED is on:**
 
-Run immediately, **before** power-cycling:
+Run immediately, before anything else:
 
 ```sh
 my-nimbie reset --diagnostics
 ```
 
-Then power-cycle and run `reset --diagnostics` again. Compare the two raw state
+Then, once the ERROR LED is off (after the stop line's next, which starts with
+the look; never switch the Nimbie off while a disc may be in it), run
+`reset --diagnostics` again. Compare the two raw state
 strings — the bit that flips between ERROR=on and ERROR=off is the ERROR LED bit.
 Record the result here.
 
