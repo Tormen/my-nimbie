@@ -564,6 +564,8 @@ DRUTIL_S: Final = 30.0        # `drutil status`
 PRE_LIFT_S: Final = 1.0       # after the open (TRAY_OPEN_OK), before the bit-3 poll and LIFT
 LIFT_SETTLE_S: Final = 16.0   # after LIFT's AT+O, before the state read that says whether it lifted
 MOTION_DEADLINE_S: Final = 20.0   # every motion's reply but PLACE's (PLACE_YOUNG_S)
+DROP_SETTLE_S: Final = 1.0    # after a drop's AT+O, before the bit-4 poll
+BIT4_CLEAR_S: Final = 10.0    # the bit-4 poll (1 s) after a drop: bit 4 reads 0 within it
 LoadResult = Literal["more", "last", "empty"]   # load_disc: a disc landed and bit 1 reads 1 or 0; the hopper read empty
 
 # ---------------------------------------------------------------------------
@@ -3742,7 +3744,8 @@ class NimbieDevice:
         first, so nothing is written after a stop, nor outside the device's ctx.
 
         cmd_tuple: tuple of command bytes, placed at byte[2] onward in an 8-byte packet.
-        On USB I/O error, attempts automatic recovery via USB bus reset.
+        A write that fails stops U and is not resent: a motion written twice
+        moves twice, and the first may have reached the device.
         """
         if self.dev is None:
             err("023", "Not connected to Nimbie device")
@@ -3759,24 +3762,7 @@ class NimbieDevice:
                 written = self.dev.write(EP_OUT, pkt, timeout=5000)
                 ddbg(f"  Write OK: {written} bytes to EP {EP_OUT:#04x}")
             except Exception as e:
-                # Attempt USB recovery before giving up
-                warn(f"USB write failed ({description}): {e} — attempting USB recovery...")
-                try:
-                    self.reconnect()
-                    # Retry the write after recovery
-                    written = self.dev.write(EP_OUT, pkt, timeout=5000)
-                    ddbg(f"  Write OK after recovery: {written} bytes to EP {EP_OUT:#04x}")
-                    return
-                except (Exception, SystemExit):
-                    pass
-                err("024", f"USB write failed ({description}): {e}\n\n"
-                    f"  USB recovery also failed.\n\n"
-                    f"  Possible reasons:\n"
-                    f"    - Device disconnected or not powered on\n"
-                    f"    - USB interface not properly claimed\n"
-                    f"    - macOS blocking USB access — check:\n"
-                    f"      System Settings → Privacy & Security → USB\n"
-                    f"    - Try: unplug device, wait 5s, reconnect")
+                stop("024", description or "a USB write", Place("U"), f"USB write failed ({e}); nothing resent")
 
     def _read_responses(self, timeout: int=3000, max_reads: int=20, wait_for_at: bool=False) -> list[str]:
         """Read all pending responses from interrupt IN endpoint.
@@ -4053,37 +4039,66 @@ class NimbieDevice:
     # -- Autoloader mechanism commands --
 
     def accept_disc(self) -> None:
-        """Drop a lifted disc into the accept (done) pile."""
-        responses = self.send_and_read(CMD_ACCEPT, "ACCEPT_DISC",
-                                        timeout=20000, max_reads=5,
-                                        wait_for_at=False)
-        at = self.find_at_response(responses)
-
-        if at in (AT_OK, None):
-            # Poll until disc is no longer lifted
-            time.sleep(1)
-            self.poll_state(lambda s: not s["disc_lifted"], "disc to drop to accept", timeout=10)
-        elif at == AT_DROPPER_ERR:
-            warn("No disc lifted to accept (nothing to do)")
-        else:
-            err("031", f"Unexpected response from ACCEPT_DISC: {at}\n"
-                f"  All responses: {responses}")
+        """ACCEPT: the disc the LIFT marker names, lifted and the tray closed,
+        to the front bin (_drop)."""
+        dbg("accept_disc: the drop to the front bin")
+        self._drop(accept=True)
 
     def reject_disc(self) -> None:
-        """Drop a lifted disc into the reject pile."""
-        responses = self.send_and_read(CMD_REJECT, "REJECT_DISC",
-                                        timeout=20000, max_reads=5,
-                                        wait_for_at=False)
-        at = self.find_at_response(responses)
+        """REJECT: the disc the LIFT marker names, lifted and the tray closed,
+        to the lower bin (_drop)."""
+        dbg("reject_disc: the drop to the lower bin")
+        self._drop(accept=False)
 
-        if at in (AT_OK, None):
+    def _drop(self, accept: bool) -> None:
+        """The drop after b3's close, of the disc the LIFT marker names: the
+        marker refreshed (`motion=ACCEPT`), or the REJECT marker written
+        (`motion=REJECT`), then ACCEPT (52 02) or REJECT (52 03), sent once
+        (motion). b7: its `OK AT+O`, DROP_SETTLE_S, then bit 4 polled (1 s)
+        reads 0 within BIT4_CLEAR_S: ACCEPT removes the marker, REJECT keeps
+        its marker without `motion`. Every other case stops M with the marker
+        kept: b8 (bit 4 still 1), b9 (any other reply, its `reply=` written,
+        `motion` kept), b0 (a poll read out of shape; one that fails: U)."""
+        m = read_marker()
+        assert isinstance(m, Marker) and m.step == "LIFT" and m.motion is None, f"a drop follows b3's close: {m}"
+        n = f"#{'?' if m.nr is None else m.nr}"
+        name = "ACCEPT_DISC" if accept else "REJECT_DISC"
+        new = dataclasses.replace(m, step="LIFT" if accept else "REJECT", since=int(time.time()), pid=os.getpid(),
+                                  looked=False, motion="ACCEPT" if accept else "REJECT", unfinished=carried(m))
+        try:
+            write_marker(new)
+        except OSError as e:
+            stop("145", "the marker", Place("M", m.nr), f"{MARKER_FILE}: the {new.step} marker not written before "
+                 f"the drop ({e.strerror}): {name} not sent; {n} is lifted, the tray closed")
+        packets = self.motion(CMD_ACCEPT if accept else CMD_REJECT, MOTION_DEADLINE_S, name)
+        if rule_r(packets) != AT_OK:   # b9: S03, any other reply, none, or out of rule R's shape
+            what = (f"no reply to {name} within {MOTION_DEADLINE_S:.0f} s" if not packets
+                    else f"{name} answered {' '.join(packets)}" + ("" if rule_r(packets) else " (out of rule R's shape)"))
+            _, evidence = write_or_note(dataclasses.replace(new, reply=reply_word(packets)), what)
+            if accept:
+                stop("031", name, Place("M", m.nr), evidence)
+            stop("032", name, Place("M", m.nr), evidence)
+        time.sleep(DROP_SETTLE_S)
+        end = time.monotonic() + BIT4_CLEAR_S
+        while True:
+            state = self.read_or_stop(m.nr)   # b0
+            ddbg(f"_drop: the state after {name}'s AT+O: {state['raw']}")
+            if not state["disc_lifted"]:
+                break
+            if time.monotonic() + 1 > end:   # b8
+                stop("146", name, Place("M", m.nr), f"the drop answered AT+O but bit 4 still reads 1 "
+                     f"({state['raw']}): {n} may lie {'on top of the front bin' if accept else 'in the lower bin'}, "
+                     "or still be held: look there first")
             time.sleep(1)
-            self.poll_state(lambda s: not s["disc_lifted"], "disc to drop to reject", timeout=10)
-        elif at == AT_DROPPER_ERR:
-            warn("No disc lifted to reject (nothing to do)")
-        else:
-            err("032", f"Unexpected response from REJECT_DISC: {at}\n"
-                f"  All responses: {responses}")
+        dbg(f"_drop: {name} answered AT+O and bit 4 reads 0 ({state['raw']})")
+        if accept:   # b7: the disc left the gripper
+            remove_marker()
+            return
+        try:   # b7, REJECT: its marker stays, without motion
+            write_marker(dataclasses.replace(new, motion=None))
+        except OSError as e:
+            stop("147", "the marker", Place("M", m.nr), f"{MARKER_FILE}: REJECT completed, its marker not rewritten "
+                 f"({e.strerror})")
 
     # -- High-level operations --
 
@@ -4267,14 +4282,12 @@ class NimbieDevice:
         except OSError as e:
             stop("143", "the marker", Place("M", nr), f"{MARKER_FILE}: the close completed, the marker not "
                  f"rewritten ({e.strerror}); {n} is lifted")
-        # the drop: v2.3's until S1.10, which reads the LIFT marker; once it returned the marker goes
-        if accept:
+        if accept:   # the drop (b7-b9), of the disc the LIFT marker names
             vrb("  Dropping to accept bin...")
             self.accept_disc()
         else:
             vrb("  Dropping to reject bin...")
             self.reject_disc()
-        remove_marker()
 
     def _lift(self, nr: int | None, verb: str) -> Marker:
         """b1-b6 after the open: bit 3 polled (1 s) for BIT3_WAIT_S; the LIFT
@@ -4402,12 +4415,6 @@ class NimbieDeviceDryRun(NimbieDevice):
     def close_tray(self, place: Place | None = None) -> None:
         msg("  [DRY-RUN] Would close the tray")
         self._tray_out = False
-
-    def accept_disc(self) -> None:
-        msg("  [DRY-RUN] Would drop the lifted disc into the accept (done) bin")
-
-    def reject_disc(self) -> None:
-        msg("  [DRY-RUN] Would drop the lifted disc into the reject bin")
 
     def load_disc(self, nr: int | None, settle_s: float, flavor: str | None = None,
                   verb: str | None = None) -> LoadResult:
@@ -5208,15 +5215,8 @@ def cmd_eject(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             err("040", f"Cannot unmount {mount_point} — disc may be in use\n\n"
                 f"  Try: diskutil unmount force {mount_point}\n"
                 f"  Then: my-nimbie eject")
-    if getattr(args, "force", False):
-        msg("Force-eject: closing tray then sending CMD_ACCEPT directly...")
-        msg("  (Skipping disc_lifted sensor check — use when disc is stuck in cam wheel clamps.)")
-        nimbie.close_tray()
-        time.sleep(1)
-        nimbie.accept_disc()
-    else:
-        msg("Accepting disc (eject to done bin)...")
-        nimbie.eject_accept(None)
+    msg("Accepting disc (eject to done bin)...")
+    nimbie.eject_accept(None)
 
 def cmd_reject(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
     mount_point = config.get("nimbie", "mount_point")
@@ -5226,15 +5226,8 @@ def cmd_reject(nimbie: NimbieDevice, config: configparser.ConfigParser, args: ar
             err("041", f"Cannot unmount {mount_point} — disc may be in use\n\n"
                 f"  Try: diskutil unmount force {mount_point}\n"
                 f"  Then: my-nimbie reject")
-    if getattr(args, "force", False):
-        msg("Force-reject: closing tray then sending CMD_REJECT directly...")
-        msg("  (Skipping disc_lifted sensor check — use when disc is stuck in cam wheel clamps.)")
-        nimbie.close_tray()
-        time.sleep(1)
-        nimbie.reject_disc()
-    else:
-        msg("Rejecting disc (eject to reject bin)...")
-        nimbie.eject_reject(None)
+    msg("Rejecting disc (eject to reject bin)...")
+    nimbie.eject_reject(None)
 
 
 # ---------------------------------------------------------------------------
@@ -10080,7 +10073,8 @@ def _usb_io_error() -> OSError:
 class EjectCase:
     """One case of `eject` or `reject` in-process (_EjectRun._run_case): the
     state before (bit 5 from TRAY), whether drutil shows media, LIFT's reply
-    (None: none scripted) and the state it leaves; FAIL makes write_marker
+    (None: none scripted) and the state it leaves, the drop's reply and
+    whether bit 4 still reads 1 after it (HELD); FAIL makes write_marker
     fail for a marker of that step or motion; RIG one setup the fields do
     not name; then what comes out: the stop's code and a text in its line
     (CODE None: rc 0), the LIFT and drop writes, the tray moves, and the
@@ -10092,6 +10086,8 @@ class EjectCase:
     media: bool = True
     lift: tuple[bytes, ...] | None = (b"OK", b"AT+O")
     lifted: str = "000010000"
+    drop: tuple[bytes, ...] = (b"OK", b"AT+O")
+    held: bool = False
     fail: str = ""
     rig: str = ""
     nr: int | None = 7
@@ -10107,8 +10103,8 @@ class EjectCase:
 class _EjectRun(_LoadRun):
     """eject_accept and eject_reject called in-process on an IdleDev under the
     FakeClock: the disc in the closed drive (drutil shows media; bit 3 reads 1
-    once the tray is out), LIFT answering `OK AT+O`, the drop (v2.3's until
-    S1.10) `OK AT+O`, bit 4 then 0."""
+    once the tray is out), LIFT answering `OK AT+O`, the drop `OK AT+O`, bit 4
+    then 0."""
 
     LIFT_W: Final = "W " + bytes([0, 0, *CMD_LIFT_DISC, 0, 0, 0, 0]).hex()
     ACCEPT_W: Final = "W " + bytes([0, 0, *CMD_ACCEPT, 0, 0, 0, 0]).hex()
@@ -10143,10 +10139,28 @@ class _EjectRun(_LoadRun):
             dev.script(CMD_LIFT_DISC, *reply[:-1], FakeRead(reply[-1], hook=lifted))
 
     @staticmethod
-    def _drops(dev: IdleDev) -> None:
-        """ACCEPT and REJECT answer `OK AT+O`; bit 4 then reads 0."""
+    def _drops(dev: IdleDev, reply: tuple[bytes, ...] = (b"OK", b"AT+O"), held: bool = False) -> None:
+        """ACCEPT and REJECT answer REPLY; bit 4 then reads 0, or 1 with HELD."""
+        def dropped() -> None:
+            dev.state = "000010000" if held else "000000000"
         for cmd in (CMD_ACCEPT, CMD_REJECT):
-            dev.script(cmd, FakeRead(b"OK"), FakeRead(AT_OK.encode(), hook=lambda: setattr(dev, "state", "000000000")))
+            if reply:
+                dev.script(cmd, *reply[:-1], FakeRead(reply[-1], hook=dropped))
+            else:
+                dev.script(cmd)
+
+    @staticmethod
+    def _write_fails(dev: FakeDev, cmd: tuple[int, ...]) -> Any:
+        """A patch of DEV's write: a write of CMD is logged, then fails (EIO)."""
+        from unittest import mock
+        real = dev.write
+
+        def write(endpoint: int, data: bytes | bytearray, timeout: int | None = None) -> int:
+            n = real(endpoint, data, timeout)
+            if bytes(data)[2:2 + len(cmd)] == bytes(cmd):
+                raise _usb_io_error()
+            return n
+        return mock.patch.object(dev, "write", write)
 
     @staticmethod
     def _failing(what: str) -> Any:
@@ -10197,8 +10211,16 @@ class _EjectRun(_LoadRun):
             dev.script((CMD_GET_STATE[0], 0), b"OK", b"{000000000}", b"{000000000}", AT_OK.encode(), b"", b"")
         elif c.lift is not None:
             self._lifts(dev, c.lift, c.lifted)
-        self._drops(dev)
-        with self._failing(c.fail) if c.fail else contextlib.nullcontext():
+        if c.rig == "drop-malformed":   # the bit-4 poll's first read answers out of shape
+            def queued() -> None:
+                dev.state = "000000000"
+                dev.script((CMD_GET_STATE[0], 0), b"OK", b"{000000000}", b"{000000000}", AT_OK.encode(), b"", b"")
+            for cmd in (CMD_ACCEPT, CMD_REJECT):
+                dev.script(cmd, FakeRead(b"OK"), FakeRead(AT_OK.encode(), hook=queued))
+        else:
+            self._drops(dev, c.drop, c.held)
+        with self._failing(c.fail) if c.fail else contextlib.nullcontext(), \
+                self._write_fails(dev, CMD_LIFT_DISC) if c.rig == "lift-write-error" else contextlib.nullcontext():
             rc, out = self._eject(dev, c.nr, c.reject)
         flat = self._flat(out)
         what = f"{c.cell} {c.label}: {out}"
@@ -10383,6 +10405,16 @@ class TestTableA(_EjectRun):
         flat = self._flat(out)
         self.assertEqual(rc, 1, out)
         self.assertLess(flat.index("if ERROR is lit or flashes: nothing else to send"), flat.index("check-gripper"))
+
+    def test_h_a4_eject_with_force_runs_the_plain_path(self) -> None:
+        for verb, drop in (("eject", self.ACCEPT_W), ("reject", self.REJECT_W)):
+            new_scratch()
+            rc, out = self._main([verb, "--force"], IdleDev("000000000"))
+            self.assertEqual(rc, 1, out)
+            self.assertIn(f"ERROR 136 [1]: stopped at {verb}: nothing moved, nothing in hand; the drive shows no disc",
+                          self._flat(out))
+            self.assertEqual(self._tray_moves(), [], verb)
+            self.assertNotIn(drop, self._writes(), verb)
 
     def test_g_a3_eject_the_runs_drive_check(self) -> None:
         import contextlib, io
@@ -10641,11 +10673,12 @@ class TestLoadDisc(_LoadRun):
 class TestTableB(_EjectRun):
     """The decision table's part b, `eject` and `reject` after the open: the
     bit-3 poll (b1, b2), the LIFT marker and LIFT sent once (b2), its reply
-    (b3-b6) and the state read after LIFT_SETTLE_S (b0, b3, b4); the drop
-    (b7-b9) is S1.10's."""
+    (b3-b6) and the state read after LIFT_SETTLE_S (b0, b3, b4); the drop,
+    sent once after its marker (b7-b9), and the bit-4 poll after it (b0, b7,
+    b8)."""
 
     PART: Final = "b"
-    CELLS: Final = ("b0", "b1", "b2", "b3", "b4", "b5", "b6")   # the rows built so far: S1.9
+    CELLS: Final = ("b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9")   # the rows built so far: S1.9, S1.10
     M7: Final = "#7 may be in the mechanism; a marker, if any, is kept"
     CASES: Final[tuple[EjectCase, ...]] = (
         EjectCase("b0", "the read after LIFT_SETTLE_S out of shape", rig="malformed", code="122",
@@ -10664,7 +10697,7 @@ class TestTableB(_EjectRun):
                   lifts=0, drops=0, moves=("eject",)),
         EjectCase("b3", "bit 4 reads 1", lifted="000010000"),
         EjectCase("b3", "bit 4 reads 0", lifted="000000000"),
-        EjectCase("b3", "reject", reject=True),
+        EjectCase("b3", "reject", reject=True, marker=(7, "REJECT", None, None, None)),
         EjectCase("b3", "the CLOSE refresh failed", fail="CLOSE", code="142",
                   text=f"stopped at the marker: {M7}; ", drops=0, moves=("eject",),
                   marker=(7, "LIFT", None, None, None)),
@@ -10692,6 +10725,36 @@ class TestTableB(_EjectRun):
         EjectCase("b6", "a USB error on LIFT's read", rig="usb-error", code="133",
                   text="stopped at LIFT_DISC: a USB write or read failed; the read of its reply failed: ",
                   drops=0, moves=("eject",), marker=(7, "LIFT", "LIFT", None, None)),
+        EjectCase("b6", "a write error on LIFT's 47 01", rig="lift-write-error", code="024",
+                  text="stopped at LIFT_DISC: a USB write or read failed; USB write failed (",
+                  drops=0, moves=("eject",), marker=(7, "LIFT", "LIFT", None, None)),
+        EjectCase("b7", "OK, two empty packets, then AT+O", drop=(b"OK", b"", b"", b"AT+O")),
+        EjectCase("b7", "reject", reject=True, lifted="000000000", marker=(7, "REJECT", None, None, None)),
+        EjectCase("b0", "the bit-4 poll's read out of shape", rig="drop-malformed", code="122",
+                  text=f"stopped at the state read: {M7}; the device answered out of shape: OK {{000000000}} "
+                  "{000000000} AT+O", marker=(7, "LIFT", "ACCEPT", None, None)),
+        EjectCase("b7", "the ACCEPT marker write failed", fail="ACCEPT", code="145",
+                  text=f"stopped at the marker: {M7}; ", drops=0, marker=(7, "LIFT", None, None, None)),
+        EjectCase("b8", "bit 4 still 1", held=True, code="146",
+                  text=f"stopped at ACCEPT_DISC: {M7}; the drop answered AT+O but bit 4 still reads 1 (000010000): "
+                  "#7 may lie on top of the front bin, or still be held: look there first",
+                  marker=(7, "LIFT", "ACCEPT", None, None)),
+        EjectCase("b8", "reject, bit 4 still 1", reject=True, held=True, code="146",
+                  text="#7 may lie in the lower bin, or still be held: look there first",
+                  marker=(7, "REJECT", "REJECT", None, None)),
+        EjectCase("b9", "S03", drop=(b"OK", b"AT+S03"), code="031",
+                  text=f"stopped at ACCEPT_DISC: {M7}; ACCEPT_DISC answered OK AT+S03",
+                  marker=(7, "LIFT", "ACCEPT", None, "AT+S03")),
+        EjectCase("b9", "reject, S03", reject=True, drop=(b"OK", b"AT+S03"), code="032",
+                  text=f"stopped at REJECT_DISC: {M7}; REJECT_DISC answered OK AT+S03",
+                  marker=(7, "REJECT", "REJECT", None, "AT+S03")),
+        EjectCase("b9", "another reply", drop=(b"OK", b"AT+S00"), code="031", text="ACCEPT_DISC answered OK AT+S00",
+                  marker=(7, "LIFT", "ACCEPT", None, "AT+S00")),
+        EjectCase("b9", "no reply", drop=(), code="031", text="no reply to ACCEPT_DISC within 20 s",
+                  marker=(7, "LIFT", "ACCEPT", None, "-")),
+        EjectCase("b9", "GET_STATE's reply queued before ACCEPT's", drop=(b"{000010000}", b"OK", b"AT+O"), code="031",
+                  text="ACCEPT_DISC answered {000010000} OK AT+O (out of rule R's shape)",
+                  marker=(7, "LIFT", "ACCEPT", None, "AT+O")),
     )
 
     def test_a_its_cells(self) -> None:
@@ -10729,8 +10792,71 @@ class TestTableB(_EjectRun):
         self.assertEqual((lift.nr, lift.step, lift.motion), (7, "LIFT", "LIFT"))
         self.assertEqual((close.nr, close.step, close.motion, close.unfinished), (7, "LIFT", "CLOSE", None))
         self.assertGreaterEqual(close.since, lift.since + LIFT_SETTLE_S)
-        self.assertEqual((drop.step, drop.motion, drop.since), ("LIFT", None, close.since))
+        self.assertEqual((drop.step, drop.motion, drop.unfinished), ("LIFT", "ACCEPT", None))
+        self.assertGreaterEqual(drop.since, close.since)
         self.assertIsNone(read_marker())
+
+    def test_d_reject_writes_its_marker_before_52_03(self) -> None:
+        from unittest import mock
+        self._drutil(self.DRUTIL_MEDIA)
+        dev = self._in_drive()
+        self._lifts(dev)
+        self._drops(dev)
+        seen: list[Marker | Unreadable | None] = []
+        real = dev.write
+
+        def write(endpoint: int, data: bytes | bytearray, timeout: int | None = None) -> int:
+            if bytes(data)[2:4] == bytes(CMD_REJECT):
+                seen.append(read_marker())
+            return real(endpoint, data, timeout)
+        with mock.patch.object(dev, "write", write):
+            rc, out = self._eject(dev, reject=True)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([self._summary(m) for m in seen], [(7, "REJECT", "REJECT", None, None)])
+
+    def test_e_a_drop_that_died_holds_close_tray_for_its_window(self) -> None:
+        from unittest import mock
+        self._drutil(self.DRUTIL_MEDIA)
+        dev = self._in_drive()
+        self._lifts(dev)
+        written: list[float] = []
+        real = dev.write
+
+        def write(endpoint: int, data: bytes | bytearray, timeout: int | None = None) -> int:
+            if bytes(data)[2:4] == bytes(CMD_ACCEPT):
+                written.append(self.clock.now)
+            return real(endpoint, data, timeout)
+
+        def dies() -> None:
+            self.clock.advance(9)
+            raise _usb_io_error()
+        dev.script(CMD_ACCEPT, FakeRead(b"OK", hook=dies))
+        start = self.clock.now
+        with mock.patch.object(dev, "write", write):
+            rc, out = self._eject(dev)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 133 [1]: stopped at ACCEPT_DISC: a USB write or read failed", self._flat(out))
+        m = read_marker()
+        assert isinstance(m, Marker), m
+        self.assertEqual((m.step, m.motion, m.since), ("LIFT", "ACCEPT", int(written[0])))
+        self.assertGreaterEqual(written[0], start + 21)
+        self.clock.now = written[0] + MOTION_YOUNG_S - 1
+        rc, out = self._main(["close-tray"], IdleDev("000000000"))
+        self.assertIn("ERROR 101 [1]: ", self._flat(out))
+        self.clock.now = written[0] + MOTION_YOUNG_S + 1
+        rc, out = self._main(["close-tray"], IdleDev("000000000"))
+        self.assertNotIn("ERROR 101", out)
+
+    def test_f_a_completed_reject_holds_close_tray_for_no_window(self) -> None:
+        self._drutil(self.DRUTIL_MEDIA)
+        dev = self._in_drive()
+        self._lifts(dev, bits="000000000")
+        self._drops(dev)
+        rc, out = self._eject(dev, reject=True)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self._summary(read_marker()), (7, "REJECT", None, None, None))
+        rc, out = self._main(["close-tray"], IdleDev("000000000"))
+        self.assertNotIn("ERROR 101", out)
 
 
 class TestEjectLift(_EjectRun):
@@ -10772,6 +10898,66 @@ class TestEjectLift(_EjectRun):
         lift = seen[0]
         assert isinstance(lift, Marker), lift
         self.assertGreaterEqual(lift.since, start + PRE_LIFT_S)
+
+
+def _no_reconnect(_d: NimbieDevice) -> None:
+    """NimbieDevice.reconnect patched to succeed at once."""
+
+
+class TestWriteNotResent(_EjectRun):
+    """A write that fails stops U and is resent by no one: not by
+    _send_command's reconnect, not by the thread after another's."""
+
+    def test_a_a_write_error_on_52_01_writes_it_once(self) -> None:
+        import contextlib, io
+        from unittest import mock
+        dev = IdleDev()
+        d = NimbieDevice(ctx="run")
+        d.dev = dev
+        out = io.StringIO()
+        with self._write_fails(dev, CMD_PLACE_DISC), mock.patch.object(NimbieDevice, "reconnect", _no_reconnect), \
+                self.clock, contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
+                self.assertRaises(Stopped):
+            d.motion(CMD_PLACE_DISC, PLACE_YOUNG_S, "PLACE_DISC")
+        self.assertIn("ERROR 024 [1]: stopped at PLACE_DISC: a USB write or read failed; USB write failed (",
+                      self._flat(out.getvalue()))
+        self.assertIn("nothing resent", out.getvalue())
+        self.assertEqual(self._writes().count("W " + bytes([0, 0, *CMD_PLACE_DISC, 0, 0, 0, 0]).hex()), 1)
+
+    def test_b_a_write_error_on_the_collectors_get_state_lets_the_main_thread_write_nothing(self) -> None:
+        import contextlib, io
+        from unittest import mock
+        s = scratch()
+        dev = FakeDev()
+        d = NimbieDevice(ctx="run")
+        d.dev = dev
+        real = dev.write
+
+        def write(endpoint: int, data: bytes | bytearray, timeout: int | None = None) -> int:
+            n = real(endpoint, data, timeout)
+            if threading.current_thread() is not threading.main_thread():
+                raise _usb_io_error()
+            return n
+        out = io.StringIO()
+        with mock.patch.object(dev, "write", write), mock.patch.object(NimbieDevice, "reconnect", _no_reconnect), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            collector = _start_status_json_collector(d, os.path.join(s, "status.json"))
+            try:
+                deadline = _real_monotonic() + 10
+                while collector.is_alive():
+                    self.assertLess(_real_monotonic(), deadline, "the collector still runs after 10 s")
+                    _real_sleep(0.05)
+            finally:
+                collector.stop_event.set()
+                collector.join(5)
+            before = list(dev.writes)
+            with self.assertRaises(Stopped):
+                d.motion(CMD_ACCEPT, MOTION_DEADLINE_S, "ACCEPT_DISC")
+        self.assertEqual(len(before), 1, before)
+        self.assertEqual(dev.writes, before)
+        self.assertEqual([x.strip() for x in out.getvalue().splitlines() if "ERROR" in x],
+                         ["ERROR 024 [1]: stopped at GET_STATE: a USB write or read failed; "
+                          "recorded by thread status-json-collector"])
 
 
 class TestLiftDiscAt_S03Recovery(_EjectRun):
@@ -13465,7 +13651,8 @@ class TestDebugCalls(unittest.TestCase):
                     "lock_run", "held_content", "v23_run", "live_reader", "first_state",
                     "create_run", "marker_age", "status_command", "other_runs",
                     "NimbieDevice.motion", "NimbieDevice.load_disc",
-                    "NimbieDevice.eject_accept", "NimbieDevice.eject_reject")
+                    "NimbieDevice.eject_accept", "NimbieDevice.eject_reject",
+                    "NimbieDevice.accept_disc", "NimbieDevice.reject_disc")
 
     def test_each_listed_unit_calls_dbg(self) -> None:
         import ast
@@ -14187,13 +14374,12 @@ it up and drops it in the accept output bin.
 Use this after a successful rip to move the disc out of the drive.
 If a batch/next job is paused waiting for user input, use "accept" instead.
 
-Recovery: if the disc is already held in the cam wheel clamps (disc_lifted sensor
-shows False but disc is physically up — common after a crash mid-eject), use
---force to skip the tray-open/lift sequence and send CMD_ACCEPT directly.""")
+--force runs the same path as the plain verb: 2.3's force path (for a disc held
+in the cam wheel clamps: skip the tray-open/lift sequence and send CMD_ACCEPT
+directly) is gone, since it dropped with no look at where the disc was.""")
     _p.add_argument("--force", action="store_true",
-                    help="Force-eject: close tray and send CMD_ACCEPT directly, "
-                         "skipping disc_lifted sensor check. Use when disc is stuck "
-                         "in cam wheel clamps after a crash (disc_lifted=False sensor lie).")
+                    help="No effect: the plain path runs (2.3's force-eject, which sent CMD_ACCEPT "
+                         "with no look, is gone).")
     _p.epilog = _GLOBAL_EPILOG
 
     _p = sub.add_parser("reject",
@@ -14210,13 +14396,12 @@ Two modes:
 
 The reject bin is the separate output tray for discs that failed processing.
 
-Recovery: if the disc is already held in the cam wheel clamps (disc_lifted sensor
-shows False but disc is physically up — common after a crash mid-eject), use
---force to skip the tray-open/lift sequence and send CMD_REJECT directly.""")
+--force runs the same path as the plain verb: 2.3's force path (for a disc held
+in the cam wheel clamps: skip the tray-open/lift sequence and send CMD_REJECT
+directly) is gone, since it dropped with no look at where the disc was.""")
     _p.add_argument("--force", action="store_true",
-                    help="Force-reject: close tray and send CMD_REJECT directly, "
-                         "skipping disc_lifted sensor check. Use when disc is stuck "
-                         "in cam wheel clamps after a crash (disc_lifted=False sensor lie).")
+                    help="No effect: the plain path runs (2.3's force-reject, which sent CMD_REJECT "
+                         "with no look, is gone).")
     _p.epilog = _GLOBAL_EPILOG
 
     _p = sub.add_parser("unmount",

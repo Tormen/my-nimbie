@@ -1060,9 +1060,11 @@ procedure is:
 4. Re-find the device: `usb.core.find(idVendor=0x1723, idProduct=0x0945)`
 5. Re-configure and re-claim the interface
 
-my-nimbie implements automatic USB recovery: on the first I/O error, it attempts a
-clean reconnect; after 3 consecutive failures during state polling, it performs a
-full USB reset.
+A write is never resent: a write that fails stops U ("USB write failed; nothing
+resent"), since a motion written twice moves twice and the first may have reached
+the device. A state query with no reply still recovers: `get_state` attempts a clean
+reconnect (a full USB reset when that fails), `poll_state` a USB reset after 3
+failures in a row.
 
 ### Disc in Closed Drive Detection
 
