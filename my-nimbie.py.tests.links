@@ -47,3 +47,5 @@ _setup_log_tee	TestReaderInterrupt.test_c_a_signal_leaves_the_log_whole	batch -L
 _check_existing_dir	TestExistingTarget.test_a_a_second_run_stops_at_the_first_runs_folder	a second run without --offset: a folder of the disc's size was taken as already read and the disc ACCEPTed unread
 cmd_batch	TestExistingTarget.test_b_a_recorded_stop_at_this_folder_names_force	the run read the recorded stop after rotating STATUS_FILE away
 stop_existing_target	TestExistingTarget.test_c_the_same_command_again_names_force	the stop at an existing folder did not record it, so the same command again could not name --force
+cmd_status	TestAllowedPackets.test_n_status_after_a_crash_sends_no_lift	status after a crash sent v2.3's idle LIFT probe (47 01), refused in diagnostics
+cmd_status	TestAllowedPackets.test_o_idle_status_sends_no_lift	idle status sent v2.3's LIFT probe (47 01) to look for a disc in the clamps

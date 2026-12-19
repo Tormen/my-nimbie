@@ -312,7 +312,7 @@ _my-nimbie() {
         'cancel:Cancel running batch/next (sends SIGINT to the process)'
         'reset:Show the device state; bootloader recovery'
         'monitor:Start real-time status monitor (USB state + hardware polling)'
-        'probe:Scan Nimbie USB command space for reverse-engineering'
+        'probe:Send one read-only packet (--raw <hex>)'
     )
 
     local -a global_opts
@@ -369,24 +369,20 @@ _my-nimbie() {
                     ;;
                 reset)
                     _arguments -s : \
-                        '--exit-bootloader[Send RESET_DEVICE to bootloader (then power cycle)]' \
-                        '--diagnostics[Show device diagnostics]' \
-                        '--jump-to-app[AN1388 framed Jump-to-App (NOT supported on this device)]' \
+                        '--exit-bootloader[RESET_DEVICE (0x06): stops, only --sign-and-reset sends it]' \
+                        '--diagnostics[Show device diagnostics (state, DIAG values)]' \
+                        '--jump-to-app[AN1388 framed Jump-to-App: refused (byte 0x01 is denied)]' \
                         '--bl-query[QUERY_DEVICE (0x00) — show bootloader info]' \
-                        '--bl-scan[Scan bootloader commands 0x00-0xFF]' \
-                        '--bl-read-flash[Read flash reset vector + config area]' \
-                        '--bl-read-addr[Read flash at hex address]:addr:' \
+                        '--bl-scan[Send QUERY_DEVICE (0x00); stops at 0x01, the first refused byte]' \
+                        '--bl-read-flash[GET_DATA (0x05) of the reset vector: refused, in no allow set]' \
+                        '--bl-read-addr[GET_DATA (0x05) at a hex address: refused, in no allow set]:addr:' \
                         '--bl-read-len[Bytes to read (default 256)]:n:' \
-                        '--bl-raw[Send raw hex bytes to bootloader]:hex:' \
+                        '--bl-raw[Raw hex bytes to the bootloader: only 00 (QUERY_DEVICE) passes]:hex:' \
                         '--sign-and-reset[CONFIRMED recovery: PROGRAM_COMPLETE + SIGN_FLASH x2 + 60s + RESET_DEVICE (no power disconnect needed)]'
                     ;;
                 probe)
                     _arguments -s : \
-                        '--range[Command byte range to scan (e.g. 0x40-0x60)]:range:' \
-                        '--cmd[Command byte for param scanning (e.g. 0x52)]:cmd:' \
-                        '--params[Scan param bytes for --cmd]' \
-                        '--param-range[Param byte range]:range:' \
-                        '--raw[Send raw hex bytes to Nimbie]:hex:'
+                        '--raw[The one packet to send, hex: GET_STATE or DIAGNOSTICS only]:hex:'
                     ;;
                 status)
                     _arguments -s : \
@@ -483,6 +479,58 @@ BL_CMD_PROGRAM_COMPLETE = 0x04
 BL_CMD_GET_DATA         = 0x05
 BL_CMD_RESET_DEVICE     = 0x06
 BL_CMD_SIGN_FLASH       = 0x07
+
+# Who writes: the verbs that move (`run`), the read-only looks (`diagnostics`)
+# and the bootloader recovery (`sign-and-reset`); each write names its context.
+Ctx = Literal["run", "diagnostics", "sign-and-reset"]
+
+
+def _normal_pkt(cmd: int, param: int) -> bytes:
+    return bytes([0, 0, cmd, param, 0, 0, 0, 0])
+
+
+def _boot_pkt(cmd: int) -> bytes:
+    return bytes([cmd]) + bytes(63)
+
+
+# The packets each context may write, literal and whole, by endpoint (README
+# "Allowed packets"). 3F 00 and the EEPROM reads 49 01 are in none: v2.3 never
+# sends them.
+_ALLOWED: Final[dict[tuple[int, Ctx], frozenset[bytes]]] = {
+    (EP_OUT, "run"): frozenset(_normal_pkt(c, p) for c, p in
+                               ((0x43, 0), (0x49, 0), (0x52, 1), (0x52, 2), (0x52, 3), (0x47, 1))),
+    (EP_OUT, "diagnostics"): frozenset(_normal_pkt(c, p) for c, p in ((0x43, 0), (0x49, 0))),
+    (BL_EP_OUT, "diagnostics"): frozenset({_boot_pkt(0x00)}),
+    (BL_EP_OUT, "sign-and-reset"): frozenset(_boot_pkt(c) for c in (0x04, 0x07, 0x06)),
+}
+_DENIED_BYTE2: Final = (0x55, 0x56, 0x4A)                      # normal endpoint, byte 2
+_DENIED_CMDS: Final = ((0x52, 0x90), (0x52, 0x99), (0x47, 0x99))  # normal endpoint, bytes 2-3
+_DENIED_BOOT: Final = (0x01, 0x02, 0x03)                       # bootloader endpoint, byte 0
+
+
+def check_packet(ep: int, pkt: bytes, ctx: Ctx) -> str | None:
+    """None when CTX may write PKT to endpoint EP, else why not: "denied" (a
+    denied byte or packet, checked first, whatever the context) or "not in the
+    <ctx> set". Pure: the caller logs and stops."""
+    if ep == EP_OUT and len(pkt) >= 4 and (pkt[2] in _DENIED_BYTE2 or (pkt[2], pkt[3]) in _DENIED_CMDS):
+        return "denied"
+    if ep == BL_EP_OUT and pkt[:1] and pkt[0] in _DENIED_BOOT:
+        return "denied"
+    if pkt in _ALLOWED.get((ep, ctx), frozenset()):
+        return None
+    return f"not in the {ctx} set"
+
+
+def check_write(ep: int, pkt: bytes | bytearray, ctx: Ctx) -> None:
+    """The check before every write: a stop already recorded is raised
+    (raise_recorded), then a packet CTX may not write is a stop (N) naming its
+    hex; either way nothing is written."""
+    raise_recorded()
+    why = check_packet(ep, bytes(pkt), ctx)
+    if why is not None:
+        dbg(f"check_write: {ctx} refuses {bytes(pkt).hex()} to {ep:#04x}: {why}")
+        stop("081", "a refused packet", Place("N", next=f"none: {ctx} never writes it (README \"Allowed packets\")"),
+             f"{ctx} refuses {bytes(pkt).hex()} to endpoint {ep:#04x}: {why}")
 
 # AT+ response codes
 AT_OK          = "AT+O"         # operation success
@@ -1986,9 +2034,10 @@ class NimbieDevice:
     Responses: null-terminated ASCII strings ("OK", "{state}", "AT+code").
     """
 
-    def __init__(self, vid: int = NIMBIE_VID, pid: int = NIMBIE_PID) -> None:
+    def __init__(self, vid: int = NIMBIE_VID, pid: int = NIMBIE_PID, *, ctx: Ctx) -> None:
         self.vid = vid
         self.pid = pid
+        self.ctx: Ctx = ctx   # what this device may write (check_write)
         self.dev: UsbDevice | None = None
         self._kernel_detached = False
         self._drutil_drive_nr: str | None = None  # cached drutil drive number
@@ -2152,8 +2201,8 @@ class NimbieDevice:
     # -- Low-level USB I/O --
 
     def _send_command(self, cmd_tuple: tuple[int, ...], description: str="") -> None:
-        """Send a command via interrupt OUT endpoint, under the RLock; a stop another
-        thread recorded is raised first, so nothing is written after it.
+        """Send a command via interrupt OUT endpoint, under the RLock; check_write
+        first, so nothing is written after a stop, nor outside the device's ctx.
 
         cmd_tuple: tuple of command bytes, placed at byte[2] onward in an 8-byte packet.
         On USB I/O error, attempts automatic recovery via USB bus reset.
@@ -2166,7 +2215,7 @@ class NimbieDevice:
             pkt[2 + i] = b
 
         with self._usb_lock:
-            raise_recorded()   # a stop another thread recorded: nothing is written after it
+            check_write(EP_OUT, pkt, self.ctx)
             dbg(f"Sending {description}: {pkt.hex()}")
 
             try:
@@ -2932,8 +2981,8 @@ class NimbieDeviceDryRun(NimbieDevice):
     overridden here still reaches no hardware; the state is simulated: a hopper of
     three demo discs."""
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, *, ctx: Ctx) -> None:
+        super().__init__(ctx=ctx)
         self._load_count = 0
         self._max_demo_discs = 3
         self._tray_out = False
@@ -3012,11 +3061,12 @@ class NimbieDeviceDryRun(NimbieDevice):
         msg("  [DRY-RUN] Would eject disc to reject bin")
 
 
-def _make_device(config: configparser.ConfigParser) -> NimbieDevice:
-    """The device every command talks to: the dry-run stand-in under --dry, else the configured Nimbie."""
+def _make_device(config: configparser.ConfigParser, ctx: Ctx) -> NimbieDevice:
+    """The device a command talks to, writing what CTX allows: the dry-run
+    stand-in under --dry, else the configured Nimbie."""
     if dry_run:
-        return NimbieDeviceDryRun()
-    return NimbieDevice(int(config.get("nimbie", "vid"), 16), int(config.get("nimbie", "pid"), 16))
+        return NimbieDeviceDryRun(ctx=ctx)
+    return NimbieDevice(int(config.get("nimbie", "vid"), 16), int(config.get("nimbie", "pid"), 16), ctx=ctx)
 
 
 # ---------------------------------------------------------------------------
@@ -3862,13 +3912,15 @@ def _bl_connect() -> UsbDevice | None:
     return dev
 
 
-def _bl_send(dev: UsbDevice, cmd_bytes: Iterable[int], timeout: int=2000) -> bytes | None:
-    """Send command to bootloader, return response bytes or None."""
+def _bl_send(dev: UsbDevice, cmd_bytes: Iterable[int], ctx: Ctx, timeout: int=2000) -> bytes | None:
+    """Send command to bootloader, return response bytes or None; check_write
+    first, so a packet CTX may not write stops."""
     pkt = bytearray(64)
     for i, b in enumerate(cmd_bytes):
         if i < 64:
             pkt[i] = b
 
+    check_write(BL_EP_OUT, pkt, ctx)
     try:
         dev.write(BL_EP_OUT, pkt, timeout=5000)
     except Exception as e:
@@ -3884,10 +3936,10 @@ def _bl_send(dev: UsbDevice, cmd_bytes: Iterable[int], timeout: int=2000) -> byt
         return None
 
 
-def _bl_exit_bootloader(dev: UsbDevice):
+def _bl_exit_bootloader(dev: UsbDevice, ctx: Ctx):
     """Send RESET_DEVICE to bootloader. Returns True if command was sent."""
     msg("  Sending RESET_DEVICE to bootloader...")
-    resp = _bl_send(dev, [BL_CMD_RESET_DEVICE])
+    resp = _bl_send(dev, [BL_CMD_RESET_DEVICE], ctx)
     if resp:
         dbg(f"Bootloader RESET response: {resp.hex()}")
     return True
@@ -3907,7 +3959,7 @@ def _bl_crc16(data: Iterable[int]) -> int:
     return crc
 
 
-def _bl_jump_to_app(dev: UsbDevice):
+def _bl_jump_to_app(dev: UsbDevice, ctx: Ctx):
     """Send AN1388 framed 'Jump to Application' (command 0x05).
 
     Per AN1388B.pdf: the CORRECT way to exit the bootloader.
@@ -3929,6 +3981,7 @@ def _bl_jump_to_app(dev: UsbDevice):
     pkt = bytearray(64)
     for i, b in enumerate(frame):
         pkt[i] = b
+    check_write(BL_EP_OUT, pkt, ctx)
     try:
         dev.write(BL_EP_OUT, pkt, timeout=5000)
         msg(f"  TX OK.")
@@ -3949,10 +4002,10 @@ def _bl_jump_to_app(dev: UsbDevice):
     return False
 
 
-def _bl_query_device(dev: UsbDevice):
+def _bl_query_device(dev: UsbDevice, ctx: Ctx):
     """Send QUERY_DEVICE (0x00), print bootloader info."""
     msg("  Sending QUERY_DEVICE (0x00)...")
-    resp = _bl_send(dev, [BL_CMD_QUERY])
+    resp = _bl_send(dev, [BL_CMD_QUERY], ctx)
     if resp:
         msg(f"  Response ({len(resp)} bytes): {resp.hex()}")
         if len(resp) >= 1:
@@ -3967,7 +4020,7 @@ def _bl_query_device(dev: UsbDevice):
     return resp
 
 
-def _bl_sign_flash(dev: UsbDevice):
+def _bl_sign_flash(dev: UsbDevice, ctx: Ctx):
     """Send SIGN_FLASH (0x07).
 
     Writes the application validity signature to NVM.  Combined with
@@ -3978,7 +4031,7 @@ def _bl_sign_flash(dev: UsbDevice):
     Responds with echo byte 0x07.
     """
     msg("  Sending SIGN_FLASH (0x07)...")
-    resp = _bl_send(dev, [BL_CMD_SIGN_FLASH])
+    resp = _bl_send(dev, [BL_CMD_SIGN_FLASH], ctx)
     if resp:
         msg(f"  Response: {resp.hex()}")
     else:
@@ -3986,8 +4039,9 @@ def _bl_sign_flash(dev: UsbDevice):
     return resp
 
 
-def _bl_scan_commands(dev: UsbDevice) -> dict[int, str]:
-    """Scan bootloader command bytes 0x00-0xFF and show which respond.
+def _bl_scan_commands(dev: UsbDevice, ctx: Ctx) -> dict[int, str]:
+    """Scan bootloader command bytes 0x00-0xFF and show which respond; the
+    first byte CTX may not write stops the scan (check_write).
 
     Known responding commands on this device (discovered 2026-03-29):
       0x00  QUERY_DEVICE       — returns 4-byte info (family=0x07)
@@ -4012,17 +4066,12 @@ def _bl_scan_commands(dev: UsbDevice) -> dict[int, str]:
         BL_CMD_SIGN_FLASH:       "SIGN_FLASH",
         0x32:                    "UNKNOWN(0x32)",
     }
-    msg("  Scanning bootloader commands 0x00-0xFF...")
-    msg("  (ERASE_FLASH 0x02 / PROGRAM_FLASH 0x03 / UNLOCK_CONFIG 0x01 skipped — destructive)")
+    msg("  Scanning bootloader commands 0x00-0xFF; the first one the allow set refuses stops it...")
     msg("")
     results: dict[int, str] = {}
     for cmd in range(0x100):
         name = names.get(cmd, "UNKNOWN")
-        if cmd in (0x01, 0x02, 0x03):
-            msg(f"  SKIP 0x{cmd:02X} ({name}) — destructive")
-            results[cmd] = "SKIPPED"
-            continue
-        resp = _bl_send(dev, [cmd], timeout=1000)
+        resp = _bl_send(dev, [cmd], ctx, timeout=1000)
         if resp:
             results[cmd] = resp.hex()
             msg(f"  0x{cmd:02X} {name:<22s} → {resp.hex()}")
@@ -4033,12 +4082,12 @@ def _bl_scan_commands(dev: UsbDevice) -> dict[int, str]:
     msg("  === SUMMARY — commands that responded ===")
     for cmd in sorted(results):
         r = results[cmd]
-        if r not in ("(no response)", "SKIPPED"):
+        if r != "(no response)":
             msg(f"  0x{cmd:02X} {names.get(cmd, 'UNKNOWN'):<22s} → {r}")
     return results
 
 
-def _bl_read_flash_range(dev: UsbDevice, start_addr: int, total_bytes: int, chunk_size: int=32):
+def _bl_read_flash_range(dev: UsbDevice, start_addr: int, total_bytes: int, ctx: Ctx, chunk_size: int=32):
     """Read a range of flash using GET_DATA (0x05) and hex-dump the result."""
     import struct as _struct
     msg(f"  Reading flash: {start_addr:#08x} – {start_addr + total_bytes:#08x} ({total_bytes} bytes)")
@@ -4050,7 +4099,7 @@ def _bl_read_flash_range(dev: UsbDevice, start_addr: int, total_bytes: int, chun
         addr_b = _struct.pack('<I', addr)[:3]
         len_b = _struct.pack('<H', sz)
         pkt = [BL_CMD_GET_DATA] + list(addr_b) + list(len_b)
-        resp = _bl_send(dev, pkt, timeout=2000)
+        resp = _bl_send(dev, pkt, ctx, timeout=2000)
         if resp and len(resp) > 1:
             all_data.extend(resp[1:])  # skip cmd echo byte
         else:
@@ -4110,9 +4159,10 @@ def _probe_connect():
     return dev, kd
 
 
-def _probe_send_and_read(dev: UsbDevice, pkt_bytes: Iterable[int], label: str="", timeout: int=3000,
+def _probe_send_and_read(dev: UsbDevice, pkt_bytes: Iterable[int], ctx: Ctx, label: str="", timeout: int=3000,
                          max_reads: int=10) -> list[str]:
-    """Send 8-byte packet to Nimbie, read all responses. Returns list of decoded strings."""
+    """Send 8-byte packet to Nimbie (check_write first: a packet CTX may not
+    write stops), read all responses. Returns list of decoded strings."""
     pkt = bytearray(8)
     for i, b in enumerate(pkt_bytes):
         if i >= 8:
@@ -4122,6 +4172,7 @@ def _probe_send_and_read(dev: UsbDevice, pkt_bytes: Iterable[int], label: str=""
         msg(f"  TX [{label}]: {pkt.hex()}")
     else:
         msg(f"  TX: {pkt.hex()}")
+    check_write(EP_OUT, pkt, ctx)
     try:
         dev.write(EP_OUT, pkt, timeout=5000)
     except Exception as e:
@@ -4151,144 +4202,6 @@ def _probe_send_and_read(dev: UsbDevice, pkt_bytes: Iterable[int], label: str=""
     else:
         msg(f"  (no response)")
     return responses
-
-
-def _probe_init_scan(dev: UsbDevice) -> None:
-    """Scan unexplored command bytes with a long timeout, looking for AT+I (init/home) responses.
-
-    Pass 1: unexplored single-byte commands 0x40-0x54 + 0x57-0x60 with param=0x00
-    Pass 2: same commands with param=0x01 (many init commands need a non-zero trigger)
-    Pass 3: 0x47,XX params 0x02-0x98,0x9A-0xFF (the LIFT_DISC/CAM_LOWER family)
-    Uses 10s timeout per command — enough for a homing spin to complete.
-    Skips 0x47,0x01 (LIFT_DISC), 0x47,0x99 (CAM_LOWER), 0x55/0x56 (dangerous).
-    """
-    candidates = (
-        list(range(0x40, 0x43))   +  # 0x40-0x42
-        list(range(0x44, 0x47))   +  # 0x44-0x46
-        [0x48]                    +  # 0x48 (between LIFT_DISC and DIAGNOSTICS)
-        list(range(0x4B, 0x52))   +  # 0x4B-0x51
-        [0x53, 0x54]              +  # 0x53-0x54
-        list(range(0x57, 0x61))      # 0x57-0x60
-    )
-    # 0x47 params: skip 0x01 (LIFT_DISC) and 0x99 (CAM_LOWER)
-    params_47 = [p for p in range(0x00, 0x100) if p not in (0x01, 0x99)]
-
-    total = len(candidates) * 2 + len(params_47)
-    msg(f"  Init-scan: {total} probes total, 10s timeout each (~{total * 2 // 60 + 1} min)")
-    msg(f"  Pass 1: {len(candidates)} unexplored commands with param=0x00")
-    msg(f"  Pass 2: {len(candidates)} unexplored commands with param=0x01")
-    msg(f"  Pass 3: {len(params_47)} params for cmd=0x47 (LIFT_DISC/CAM_LOWER family)")
-    msg(f"  Watch the cam wheels — they should spin if the init command is found.")
-    msg("")
-
-    found_init: list[tuple[str, str]] = []
-    found_other: list[tuple[str, str]] = []
-
-    def _try(cmd: int, param: int, label: str) -> None:
-        resps = _probe_send_and_read(dev, [0x00, 0x00, cmd, param], label,
-                                     timeout=10000, max_reads=20)
-        resp_str = " | ".join(resps) if resps else "(no response)"
-        if any(r.startswith("AT+I") for r in resps):
-            msg(f"  *** INIT RESPONSE: {label} → {resp_str}  ← CANDIDATE HOMING COMMAND ***")
-            found_init.append((label, resp_str))
-        elif resps and resp_str not in ("(no response)",):
-            found_other.append((label, resp_str))
-        time.sleep(0.3)
-
-    msg("  --- Pass 1: param=0x00 ---")
-    for cmd in candidates:
-        _try(cmd, 0x00, f"0x{cmd:02X},0x00")
-
-    msg("")
-    msg("  --- Pass 2: param=0x01 ---")
-    for cmd in candidates:
-        _try(cmd, 0x01, f"0x{cmd:02X},0x01")
-
-    msg("")
-    msg("  --- Pass 3: cmd=0x47 params ---")
-    for param in params_47:
-        _try(0x47, param, f"0x47,0x{param:02X}")
-
-    msg("")
-    msg("  === INIT-SCAN SUMMARY ===")
-    if found_init:
-        msg("  AT+I responses (homing/init candidates):")
-        for label, resp in found_init:
-            msg(f"    {label}: {resp}")
-    else:
-        msg("  No AT+I responses found.")
-    if found_other:
-        msg("  Other unexpected responses (potential recovery commands):")
-        for label, resp in found_other:
-            msg(f"    {label}: {resp}")
-    if not found_init and not found_other:
-        msg("  Nothing new.")
-
-
-def _probe_scan_commands(dev: UsbDevice, start: int, end: int) -> dict[int, str]:
-    """Scan Nimbie command bytes start–end and print results."""
-    known = {0x43: "GET_STATE", 0x47: "LIFT_DISC", 0x49: "DIAGNOSTICS",
-             0x4A: "COUNTERS",  0x52: "PLACE/ACCEPT/REJECT"}
-    msg(f"  Scanning command bytes 0x{start:02X}–0x{end:02X} (param=0x00)")
-    msg(f"  Known: {', '.join(f'0x{k:02X}={v}' for k, v in sorted(known.items()))}")
-    msg("")
-    results: dict[int, str] = {}
-    for cmd in range(start, end + 1):
-        tag = known.get(cmd, "")
-        label = f"0x{cmd:02X}" + (f" ({tag})" if tag else "")
-        if cmd in (0x55, 0x56):
-            msg(f"  SKIP {label} — DANGEROUS (0x55=disconnect, 0x56=bootloader mode)")
-            results[cmd] = "DANGEROUS"
-            continue
-        if cmd in (0x47, 0x52):
-            msg(f"  SKIP {label} — mechanical, skipped for safety")
-            results[cmd] = "SKIPPED"
-            continue
-        resps = _probe_send_and_read(dev, [0x00, 0x00, cmd, 0x00], label,
-                                     timeout=2000, max_reads=10)
-        results[cmd] = " | ".join(resps) if resps else "(no response)"
-        time.sleep(0.15)
-    msg("")
-    msg("  === SUMMARY — commands that responded ===")
-    for cmd in sorted(results):
-        resp = results[cmd]
-        if resp not in ("(no response)", "SKIPPED", "DANGEROUS"):
-            msg(f"  0x{cmd:02X}: {resp}")
-    return results
-
-
-def _probe_scan_params(dev: UsbDevice, cmd_byte: int, start: int, end: int) -> dict[int, str]:
-    """Scan param bytes for a given Nimbie command byte."""
-    known_params = {
-        0x52: {0x01: "PLACE_DISC", 0x02: "ACCEPT", 0x03: "REJECT"},
-        0x47: {0x01: "LIFT_DISC"},
-    }
-    pnames = known_params.get(cmd_byte, {})
-    msg(f"  Scanning params 0x{start:02X}–0x{end:02X} for cmd 0x{cmd_byte:02X}")
-    msg("")
-    results: dict[int, str] = {}
-    for param in range(start, end + 1):
-        tag = pnames.get(param, "")
-        label = f"cmd=0x{cmd_byte:02X} param=0x{param:02X}" + (f" ({tag})" if tag else "")
-        if cmd_byte == 0x52 and param in (0x01, 0x02, 0x03):
-            msg(f"  SKIP {label} — known mechanical")
-            results[param] = "SKIPPED"
-            continue
-        if cmd_byte == 0x47 and param == 0x01:
-            msg(f"  SKIP {label} — known mechanical")
-            results[param] = "SKIPPED"
-            continue
-        resps = _probe_send_and_read(dev, [0x00, 0x00, cmd_byte, param], label,
-                                     timeout=2000, max_reads=10)
-        results[param] = " | ".join(resps) if resps else "(no response)"
-        time.sleep(0.15)
-    msg("")
-    msg(f"  === SUMMARY — params for cmd 0x{cmd_byte:02X} that responded ===")
-    for param in sorted(results):
-        resp = results[param]
-        if resp not in ("(no response)", "SKIPPED"):
-            msg(f"  0x{param:02X}: {resp}")
-    return results
 
 
 def _bl_require(bl_dev: UsbDevice | None) -> UsbDevice:
@@ -4324,7 +4237,7 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         msg("")
         dev = _bl_require(bl_dev)
         try:
-            ok = _bl_jump_to_app(dev)
+            ok = _bl_jump_to_app(dev, "diagnostics")
         finally:
             try:
                 usb_release(dev, 0)
@@ -4342,7 +4255,7 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         msg("Querying bootloader (QUERY_DEVICE 0x00)...")
         dev = _bl_require(bl_dev)
         try:
-            _bl_query_device(dev)
+            _bl_query_device(dev, "diagnostics")
         finally:
             try:
                 usb_release(dev, 0)
@@ -4351,10 +4264,10 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         return
 
     if args.bl_scan:
-        msg("Scanning bootloader commands 0x00-0x0F...")
+        msg("Scanning bootloader commands from 0x00...")
         dev = _bl_require(bl_dev)
         try:
-            _bl_scan_commands(dev)
+            _bl_scan_commands(dev, "diagnostics")
         finally:
             try:
                 usb_release(dev, 0)
@@ -4366,9 +4279,9 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         msg("Reading flash reset vector + bootloader area...")
         dev = _bl_require(bl_dev)
         try:
-            _bl_read_flash_range(dev, 0x0000, 256)
+            _bl_read_flash_range(dev, 0x0000, 256, "diagnostics")
             msg("")
-            _bl_read_flash_range(dev, 0x1FC00, 64)
+            _bl_read_flash_range(dev, 0x1FC00, 64, "diagnostics")
         finally:
             try:
                 usb_release(dev, 0)
@@ -4382,7 +4295,7 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         msg(f"Reading flash at {addr:#010x}, {length} bytes...")
         dev = _bl_require(bl_dev)
         try:
-            _bl_read_flash_range(dev, addr, length)
+            _bl_read_flash_range(dev, addr, length, "diagnostics")
         finally:
             try:
                 usb_release(dev, 0)
@@ -4396,7 +4309,7 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         msg(f"Sending raw bytes to bootloader: {bytes(raw_bytes).hex()}")
         dev = _bl_require(bl_dev)
         try:
-            resp = _bl_send(dev, raw_bytes, timeout=5000)
+            resp = _bl_send(dev, raw_bytes, "diagnostics", timeout=5000)
             if resp:
                 msg(f"  Response: {resp.hex()}")
             else:
@@ -4409,6 +4322,12 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         return
 
     if args.sign_and_reset:
+        # Its packets go to the bootloader alone: a normal Nimbie on the bus stops it before any write
+        if bl_dev is None or nimbie_dev is not None:
+            bl, nb = f"{BL_VID:04x}:{BL_PID:04x}", f"{NIMBIE_VID:04x}:{NIMBIE_PID:04x}"
+            stop("084", "the bootloader check", Place("N"),
+                 f"--sign-and-reset needs {bl} enumerated and {nb} not: {bl} "
+                 f"{'enumerated' if bl_dev else 'absent'}, {nb} {'enumerated' if nimbie_dev else 'absent'}")
         msg("Bootloader recovery: PROGRAM_COMPLETE + SIGN_FLASH x2 + 60s wait + RESET_DEVICE")
         msg("")
         msg("  No hardware power disconnect needed — the device self-resets after RESET_DEVICE")
@@ -4417,21 +4336,21 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         dev = _bl_require(bl_dev)
         try:
             msg("  Step 1: PROGRAM_COMPLETE (0x04)...")
-            resp = _bl_send(dev, [BL_CMD_PROGRAM_COMPLETE])
+            resp = _bl_send(dev, [BL_CMD_PROGRAM_COMPLETE], "sign-and-reset")
             if resp:
                 msg(f"    Response: {resp.hex()}")
             time.sleep(0.5)
             msg("  Step 2: SIGN_FLASH (0x07) — first write...")
-            _bl_sign_flash(dev)
+            _bl_sign_flash(dev, "sign-and-reset")
             time.sleep(1.0)
             msg("  Step 3: SIGN_FLASH (0x07) — second write (NVM commit)...")
-            _bl_sign_flash(dev)
+            _bl_sign_flash(dev, "sign-and-reset")
             msg("  Waiting 60 seconds for NVM write to fully commit...")
             for remaining in range(60, 0, -10):
                 msg(f"    {remaining}s...")
                 time.sleep(10.0)
             msg("  Step 4: RESET_DEVICE (0x06) — device will self-reset to normal mode...")
-            _bl_exit_bootloader(dev)
+            _bl_exit_bootloader(dev, "sign-and-reset")
         finally:
             try:
                 usb_release(dev, 0)
@@ -4463,7 +4382,7 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         dev = _bl_connect()
         if dev is None:
             err("047", "Cannot connect to bootloader device.")
-        _bl_exit_bootloader(dev)
+        _bl_exit_bootloader(dev, "diagnostics")
         try:
             usb_release(dev, 0)
         except Exception:
@@ -4490,7 +4409,7 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
             msg("")
             dev = _bl_connect()
             if dev is not None:
-                resp = _bl_send(dev, [BL_CMD_QUERY])
+                resp = _bl_send(dev, [BL_CMD_QUERY], "diagnostics")
                 if resp:
                     msg(f"  Bootloader QUERY response: {resp.hex()}")
                     if len(resp) >= 4:
@@ -4545,7 +4464,7 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         msg("=" * 60)
         msg("")
 
-        nimbie = NimbieDevice(NIMBIE_VID, NIMBIE_PID)
+        nimbie = NimbieDevice(NIMBIE_VID, NIMBIE_PID, ctx="diagnostics")
         nimbie.connect()
         try:
             # USB info
@@ -4611,25 +4530,6 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
                 msg("    (no response)")
             msg("")
 
-            # Counters command (0x4A)
-            msg("  Hardware counters (CMD 0x4A):")
-            counter_resps = nimbie.send_and_read((0x4A,), "COUNTERS", timeout=3000)
-            if counter_resps:
-                pairs = [r for r in counter_resps if r not in ("OK", "AT+O")]
-                if any(r == "AT+E09" for r in counter_resps):
-                    msg("    (command not supported on this device)")
-                else:
-                    for i in range(0, len(pairs) - 1, 2):
-                        name = pairs[i]
-                        value = pairs[i + 1] if i + 1 < len(pairs) else "?"
-                        try:
-                            msg(f"    {name:12s} = {int(value):,d}")
-                        except ValueError:
-                            msg(f"    {name:12s} = {value}")
-            else:
-                msg("    (no response)")
-            msg("")
-
             # Drive info via drutil
             msg("  Optical drive (via drutil):")
             result = run_tool("drutil", "status")
@@ -4642,7 +4542,6 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
             msg("    0x43       GET_STATE    — query hardware state bits")
             msg("    0x47,0x01  LIFT_DISC    — lift disc from tray with gripper")
             msg("    0x49       DIAGNOSTICS  — OL-Timer, Supply, Pulley counters")
-            msg("    0x4A       COUNTERS     — Pick, Release counters")
             msg("    0x52,0x01  PLACE_DISC   — drop disc from hopper onto tray")
             msg("    0x52,0x02  ACCEPT       — drop disc to accept (done) bin")
             msg("    0x52,0x03  REJECT       — drop disc to reject bin")
@@ -4659,7 +4558,7 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         dev = _bl_connect()
         if dev is None:
             err("050", "Cannot connect to bootloader device.")
-        _bl_exit_bootloader(dev)
+        _bl_exit_bootloader(dev, "diagnostics")
         try:
             usb_release(dev, 0)
         except Exception:
@@ -4679,7 +4578,7 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         msg("Nimbie is in normal mode.")
         msg("  In normal mode, without flags: prints the device state; moves nothing.")
         msg("")
-        nimbie = NimbieDevice(NIMBIE_VID, NIMBIE_PID)
+        nimbie = NimbieDevice(NIMBIE_VID, NIMBIE_PID, ctx="diagnostics")
         nimbie.connect()
         try:
             state = nimbie.get_state()
@@ -4703,45 +4602,26 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
 
 
 def cmd_probe(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, args: argparse.Namespace) -> None:
-    """Probe Nimbie command space for reverse-engineering (from nimbie-probe.py)."""
+    """Send one packet the diagnostics set allows (`--raw <hex>`) and print the reply."""
+    if dry_run:
+        err("082", "probe talks to the device; it has no dry run", 2)
+    if not args.probe_raw:
+        err("083", "probe sends one packet: `--raw <hex>`", 2)
     msg("")
     msg("=" * 60)
-    msg("  my-nimbie probe — Nimbie USB command scanner")
+    msg("  my-nimbie probe — send one read-only packet")
     msg("=" * 60)
     msg("")
-    msg("  CAUTION: Unknown commands may cause mechanical actions.")
-    msg("  Commands 0x55 and 0x56 are permanently skipped (dangerous).")
-    msg("  Known mechanical commands (0x47, 0x52) also skipped by default.")
+    msg("  probe sends one packet from the diagnostics set (README \"Allowed packets\");")
+    msg("  any other packet stops before it is written.")
     msg("")
 
     dev, kd = _probe_connect()
     try:
-        if args.probe_init_scan:
-            _probe_init_scan(dev)
-
-        elif args.probe_raw:
-            hex_str = args.probe_raw.replace(" ", "")
-            raw_bytes = list(bytes.fromhex(hex_str))
-            msg(f"  Sending raw bytes: {bytes(raw_bytes).hex()}")
-            _probe_send_and_read(dev, raw_bytes, "RAW", timeout=5000, max_reads=20)
-
-        elif args.probe_cmd and args.probe_params:
-            cmd_byte = int(args.probe_cmd, 0)
-            ps, pe = 0x00, 0xFF
-            if args.probe_param_range:
-                parts = args.probe_param_range.split("-")
-                ps = int(parts[0], 0)
-                pe = int(parts[1], 0) if len(parts) > 1 else ps
-            _probe_scan_params(dev, cmd_byte, ps, pe)
-
-        else:
-            start, end = 0x00, 0xFF
-            if args.probe_range:
-                parts = args.probe_range.split("-")
-                start = int(parts[0], 0)
-                end = int(parts[1], 0) if len(parts) > 1 else start
-            _probe_scan_commands(dev, start, end)
-
+        hex_str = args.probe_raw.replace(" ", "")
+        raw_bytes = list(bytes.fromhex(hex_str))
+        msg(f"  Sending raw bytes: {bytes(raw_bytes).hex()}")
+        _probe_send_and_read(dev, raw_bytes, "diagnostics", "RAW", timeout=5000, max_reads=20)
     finally:
         try:
             usb_release(dev, 0)
@@ -4882,36 +4762,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
                 msg(f"    my-nimbie eject    — open tray, lift disc, drop to accept bin")
                 msg(f"    my-nimbie reject   — open tray, lift disc, drop to reject bin")
             else:
-                # disc_lifted=False, disc_in_tray=False, no optical media.
-                # BUT the sensor may be lying: disc can be physically in the cam wheel
-                # clamps while disc_lifted=False (unreliable at top-clamp position, common
-                # after a USB crash/reconnect). Probe with LIFT_DISC to detect this:
-                #   AT+S03 → firmware says "already lifted" → sensor lie → disc in clamps
-                #   AT+S00 → firmware says "no disc in tray" → truly idle
-                # Only probe when tray is closed (tray_out=False); if tray is open,
-                # LIFT_DISC could inadvertently lift a disc on the tray.
-                clamp_stuck = False
-                if not state.get("tray_out"):
-                    try:
-                        probe_resps = nimbie.send_and_read(CMD_LIFT_DISC, "LIFT_DISC probe",
-                                                            timeout=5000, max_reads=5,
-                                                            wait_for_at=False)
-                        probe_at = nimbie.find_at_response(probe_resps)
-                        if probe_at == AT_DROPPER_ERR:
-                            clamp_stuck = True
-                    except Exception:
-                        pass
-                if clamp_stuck:
-                    msg(f"  *** DISC STUCK IN CAM WHEEL CLAMPS (sensor lie) ***")
-                    msg(f"  disc_lifted sensor=False, but firmware reports AT+S03 (disc already in gripper).")
-                    msg(f"  This happens when the batch crashes mid-eject after successfully lifting the disc.")
-                    msg(f"  The disc is physically held by the cam wheels above the tray.")
-                    msg(f"")
-                    msg(f"  Recovery: run 'eject' (handles sensor lie automatically):")
-                    msg(f"    my-nimbie eject    — close tray + CMD_ACCEPT → disc drops to accept bin")
-                    msg(f"    my-nimbie reject   — close tray + CMD_REJECT → disc drops to reject bin")
-                else:
-                    msg(f"  No disc in drive.")
+                msg(f"  No disc in drive.")
                 if state["disc_available"] and sf.get("current") == "loading":
                     msg("")
                     msg("  *** RETAINER WHEEL / CAM RING MAY BE STUCK — ERROR LED LIKELY LIT ***")
@@ -5025,7 +4876,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
             if _nimbie is None:
                 # Try to connect briefly for diagnostics (another process may hold USB)
                 try:
-                    _nimbie = _make_device(config)
+                    _nimbie = _make_device(config, "diagnostics")
                     # Suppress err() output during probe — redirect stderr
                     _old_stderr = sys.stderr
                     sys.stderr = open(os.devnull, "w")
@@ -5138,38 +4989,13 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
                   "    my-nimbie eject    — open tray, lift disc, drop to accept bin\n"
                   "    my-nimbie reject   — open tray, lift disc, drop to reject bin")
     elif not tray_out and not in_tray and not lifted:
-        # Sensor shows idle, but the disc_lifted sensor is unreliable at the top clamp
-        # position. Probe with LIFT_DISC to detect the "disc stuck in clamps, sensor lie"
-        # situation (AT+S03 = firmware says already lifted, disc IS physically in clamps).
-        _clamp_stuck = False
-        try:
-            _probe_resps = nimbie.send_and_read(CMD_LIFT_DISC, "LIFT_DISC probe",
-                                                 timeout=5000, max_reads=5,
-                                                 wait_for_at=False)
-            _probe_at = nimbie.find_at_response(_probe_resps)
-            if _probe_at == AT_DROPPER_ERR:
-                _clamp_stuck = True
-        except Exception:
-            pass
-
-        if _clamp_stuck:
-            stage = "4.5  Disc stuck in cam wheel clamps — sensor lie (disc_lifted=False, AT+S03)"
-            advice = ("  *** DISC IN CAM WHEEL CLAMPS — SENSOR LYING ***\n"
-                      "  disc_lifted sensor reports False, but firmware confirms disc is in gripper\n"
-                      "  (AT+S03 = 'already lifted'). Disc is physically held above the tray.\n"
-                      "  This happens when a batch/next crashed mid-eject after successfully lifting.\n"
-                      "\n"
-                      "  Recovery (eject handles sensor lie automatically):\n"
-                      "    my-nimbie eject    — close tray + CMD_ACCEPT → disc drops to accept bin\n"
-                      "    my-nimbie reject   — close tray + CMD_REJECT → disc drops to reject bin")
+        stage = "0/5  Idle — no disc in drive"
+        if avail:
+            advice = ("  Actions:\n"
+                      "    my-nimbie next <flavor>    — load and process one disc\n"
+                      "    my-nimbie batch <flavor>   — batch process all discs in hopper")
         else:
-            stage = "0/5  Idle — no disc in drive"
-            if avail:
-                advice = ("  Actions:\n"
-                          "    my-nimbie next <flavor>    — load and process one disc\n"
-                          "    my-nimbie batch <flavor>   — batch process all discs in hopper")
-            else:
-                advice = "  Load discs into the hopper to begin processing."
+            advice = "  Load discs into the hopper to begin processing."
     else:
         stage = "?    Unknown state combination"
         advice = "  Try: my-nimbie reset --diagnostics"
@@ -6979,15 +6805,18 @@ class FakeDev:
     GET_STATE, `OK`, `{bits}`, `AT+O` from STATE with bit 5 from <scratch>/tray.
     A read with nothing queued fails as libusb's timeout, after advancing the
     FakeClock by its timeout. Every write and read goes to <scratch>/fakedev.log
-    as `<seq> <thread> W|R <hex>`."""
+    as `<seq> <thread> W|R <hex>`. With BOOTLOADER it is the bootloader
+    (04D8:000B to fake_usb): its 64-byte writes to 0x01 are logged the same way,
+    and only scripted replies are read."""
 
     manufacturer: str | None = "FakeDev"
     product: str | None = "Nimbie"
     bDeviceClass: int = 0
     bNumConfigurations: int = 1
 
-    def __init__(self, state: str = "000000000") -> None:
+    def __init__(self, state: str = "000000000", bootloader: bool = False) -> None:
         self.state = state
+        self.bootloader = bootloader
         self.replies: dict[tuple[int, ...], list[list[FakeRead]]] = {}
         self.queue: list[FakeRead] = []
         self.writes: list[bytes] = []
@@ -7060,6 +6889,21 @@ class FakeDev:
 
     def reset(self) -> None:
         self._log("reset")
+
+
+def fake_usb(*devs: FakeDev) -> Any:
+    """A patch of usb_find, entered with `with`: each FakeDev of DEVS answers
+    its ids (the bootloader's 04D8:000B, else the Nimbie's 1723:0945); every
+    other id finds nothing."""
+    from unittest import mock
+
+    def find(vid: int, pid: int) -> UsbDevice | None:
+        for d in devs:
+            if (vid, pid) == ((BL_VID, BL_PID) if d.bootloader else (NIMBIE_VID, NIMBIE_PID)):
+                return d
+        return None
+
+    return mock.patch.object(sys.modules[__name__], "usb_find", find)
 
 
 def fakedev_log(s: str) -> list[str]:
@@ -7328,7 +7172,7 @@ class _ScriptedNimbie(NimbieDevice):
     """A NimbieDevice answering each command from a script and GET_STATE from a fixed state: no USB."""
 
     def __init__(self, responses: list[list[str]], disc_lifted: bool) -> None:
-        super().__init__()
+        super().__init__(ctx="run")
         self.responses = list(responses)
         self.sent: list[tuple[int, ...]] = []
         self.state: NimbieState = {"raw": "", "disc_lifted": disc_lifted, "disc_in_tray": False,
@@ -7422,7 +7266,9 @@ class TestStatusCrashedDiscInClosedDrive(unittest.TestCase):
         def no_device(_vid: int, _pid: int) -> UsbDevice | None:
             return None
 
-        nimbie = _ScriptedNimbie([], disc_lifted=False)
+        s = scratch()
+        nimbie = NimbieDevice(ctx="diagnostics")
+        nimbie.dev = FakeDev()
         mod = sys.modules[__name__]
         with tempfile.TemporaryDirectory() as tmp:
             status_file = os.path.join(tmp, "status")
@@ -7437,7 +7283,7 @@ class TestStatusCrashedDiscInClosedDrive(unittest.TestCase):
                 cmd_status(nimbie, configparser.ConfigParser(), argparse.Namespace())
             self.assertTrue(os.path.exists(status_file), "a stuck disc keeps the status file")
         self.assertIn("Disc in closed drive", out.getvalue())
-        self.assertNotIn(CMD_LIFT_DISC, nimbie.sent)
+        self.assertNotIn(TestStop.LIFT_W, fakedev_log(s))
 
 
 class TestCheckExistingDir(unittest.TestCase):
@@ -8096,8 +7942,10 @@ class TestNoStaleText(unittest.TestCase):
     """No removed flag and no falsified phrase is left in README.md, the help, the
     usage, the completion or the code (this class's own source aside)."""
 
-    REMOVED_FLAGS: list[tuple[str, str]] = []   # (verb, flag)
-    FALSIFIED: list[str] = ["--usb-reset", "drops any held disc", "same-size directories are skipped"]
+    REMOVED_FLAGS: list[tuple[str, str]] = [("probe", "--init-scan"), ("probe", "--range"), ("probe", "--cmd"),
+                                            ("probe", "--params"), ("probe", "--param-range")]   # (verb, flag)
+    FALSIFIED: list[str] = ["--usb-reset", "drops any held disc", "same-size directories are skipped",
+                            "scans all command bytes", "Scan USB command space", "Scan Nimbie USB command space"]
 
     def _readme(self) -> str:
         path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "README.md")
@@ -8144,7 +7992,7 @@ class TestUsbLock(unittest.TestCase):
     def test_a_get_state_waits_for_the_lift_reply(self) -> None:
         s = scratch()
         dev = FakeDev()
-        nimbie = NimbieDevice()
+        nimbie = NimbieDevice(ctx="run")
         nimbie.dev = dev
         others: list[threading.Thread] = []
 
@@ -8249,7 +8097,7 @@ class TestStop(unittest.TestCase):
         import contextlib, io
         from unittest import mock
         s = scratch()
-        nimbie = NimbieDevice()
+        nimbie = NimbieDevice(ctx="run")
         nimbie.dev = FakeDev()
         status = BatchStatus("readdvd", os.path.join(s, "mnt"), os.path.join(s, "out"), idx_offset=10, mode="batch")
         status.disc_nr = 3
@@ -8281,7 +8129,7 @@ class TestStop(unittest.TestCase):
     def test_b_no_thread_writes_after_a_second_threads_stop(self) -> None:
         s = scratch()
         dev = FakeDev()
-        nimbie = NimbieDevice()
+        nimbie = NimbieDevice(ctx="run")
         nimbie.dev = dev
         collector = _start_status_json_collector(nimbie, os.path.join(s, "status.json"))
         try:
@@ -8304,7 +8152,7 @@ class TestStop(unittest.TestCase):
     def test_c_a_caught_main_thread_err_lets_no_later_write_through(self) -> None:
         import contextlib, io
         s = scratch()
-        nimbie = NimbieDevice()
+        nimbie = NimbieDevice(ctx="run")
         nimbie.dev = FakeDev()
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(Stopped):
             err("999", "caught by the test")
@@ -8318,7 +8166,7 @@ class TestStop(unittest.TestCase):
         from unittest import mock
         s = scratch()
         dev = FakeDev()
-        nimbie = NimbieDevice()
+        nimbie = NimbieDevice(ctx="run")
         nimbie.dev = dev
         dev.script((CMD_GET_STATE[0], 0), FakeRead(b"", hook=self._second_thread_stops))
         buf = io.StringIO()
@@ -8704,6 +8552,155 @@ class TestExistingTarget(unittest.TestCase):
             self.assertIn(self._stop_line(1, d) + self._force_next(verb, 1), out)
 
 
+class TestAllowedPackets(unittest.TestCase):
+    """Every write passes check_packet for its context first (README "Allowed
+    packets"): a refused packet is a stop (N) and nothing is written. reset and
+    probe run in-process on a FakeDev, `status` through main in a child."""
+
+    GET_STATE: Final = "0000430000000000"
+    DIAG: Final = "0000490000000000"
+
+    @staticmethod
+    def _boot(cmd: int) -> str:
+        return bytes([cmd]).hex() + "00" * 63
+
+    @staticmethod
+    def _writes(s: str) -> list[str]:
+        return [x[2:] for x in fakedev_log(s) if x.startswith("W ")]
+
+    @staticmethod
+    def _run(fn: Callable[[NimbieDevice | None, configparser.ConfigParser, argparse.Namespace], None],
+             argv: list[str], *devs: FakeDev) -> tuple[int, str]:
+        """FN (cmd_reset or cmd_probe) on ARGV's arguments with DEVS on the bus,
+        under a FakeClock: its rc (0 when it returns) and its output."""
+        import contextlib, io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            args = build_parser().parse_args(argv)
+            with fake_usb(*devs), FakeClock():
+                try:
+                    fn(None, configparser.ConfigParser(), args)
+                except SystemExit as e:
+                    return (e.code if isinstance(e.code, int) else 1), out.getvalue()
+        return 0, out.getvalue()
+
+    def test_a_probe_refuses_a_place_packet(self) -> None:
+        s = scratch()
+        rc, out = self._run(cmd_probe, ["probe", "--raw", "0000520100000000"], FakeDev())
+        self.assertEqual((rc, self._writes(s)), (1, []), out)
+        self.assertIn("ERROR 081 [1]: stopped at a refused packet", out)
+        self.assertIn("0000520100000000", out)
+
+    def test_b_probe_refuses_55_and_56(self) -> None:
+        for raw in ("0000550000000000", "0000560000000000"):
+            s = new_scratch()
+            rc, out = self._run(cmd_probe, ["probe", "--raw", raw], FakeDev())
+            self.assertEqual((rc, self._writes(s)), (1, []), out)
+            self.assertIn("denied", out)
+
+    def test_c_probe_refuses_3f(self) -> None:
+        s = scratch()
+        rc, out = self._run(cmd_probe, ["probe", "--raw", "00003F00"], FakeDev())
+        self.assertEqual((rc, self._writes(s)), (1, []), out)
+
+    def test_d_probe_writes_get_state(self) -> None:
+        s = scratch()
+        rc, out = self._run(cmd_probe, ["probe", "--raw", "000043000000"], FakeDev())
+        self.assertEqual((rc, self._writes(s)), (0, [self.GET_STATE]), out)
+
+    def test_e_dry_probe_is_refused_before_it_looks_for_a_device(self) -> None:
+        from unittest import mock
+        s = scratch()
+        with mock.patch.object(sys.modules[__name__], "dry_run", True):
+            rc, out = self._run(cmd_probe, ["probe", "--raw", "000043000000"])
+        self.assertEqual(rc, 2, out)
+        self.assertEqual(_read_lines(os.path.join(s, "blocked")), [])
+
+    def test_f_plain_probe_names_raw(self) -> None:
+        rc, out = self._run(cmd_probe, ["probe"], FakeDev())
+        self.assertEqual(rc, 2, out)
+        self.assertIn("probe sends one packet: `--raw <hex>`", out)
+
+    def test_g_bl_scan_writes_only_query(self) -> None:
+        s = scratch()
+        dev = FakeDev(bootloader=True)
+        dev.script((0x00,), bytes(64))
+        rc, out = self._run(cmd_reset, ["reset", "--bl-scan"], dev)
+        self.assertEqual((rc, self._writes(s)), (1, [self._boot(0x00)]), out)
+        self.assertIn("ERROR 081 [1]", out)
+
+    def test_h_diagnostics_writes_no_4a(self) -> None:
+        s = scratch()
+        rc, out = self._run(cmd_reset, ["reset", "--diagnostics"], FakeDev())
+        writes = self._writes(s)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(self.DIAG, writes)
+        self.assertEqual(set(writes) - {self.GET_STATE, self.DIAG}, set(), out)
+
+    def test_i_diagnostics_refuses_a_place(self) -> None:
+        from unittest import mock
+        s = scratch()
+        get_state = NimbieDevice.get_state
+
+        def place_first(self: NimbieDevice, fatal: bool = True) -> NimbieState | None:
+            self._send_command(CMD_PLACE_DISC, "PLACE_DISC")   # pyright: ignore[reportPrivateUsage]
+            return get_state(self, fatal)
+
+        with mock.patch.object(NimbieDevice, "get_state", place_first):
+            rc, out = self._run(cmd_reset, ["reset", "--diagnostics"], FakeDev())
+        self.assertEqual((rc, self._writes(s)), (1, []), out)
+        self.assertIn("diagnostics refuses 0000520100000000", out)
+
+    def test_j_sign_and_reset_writes_04_07_07_06(self) -> None:
+        s = scratch()
+        rc, out = self._run(cmd_reset, ["reset", "--sign-and-reset"], FakeDev(bootloader=True))
+        self.assertEqual((rc, self._writes(s)), (0, [self._boot(c) for c in (0x04, 0x07, 0x07, 0x06)]), out)
+
+    def test_k_sign_and_reset_with_a_normal_nimbie_stops(self) -> None:
+        s = scratch()
+        rc, out = self._run(cmd_reset, ["reset", "--sign-and-reset"], FakeDev(bootloader=True), FakeDev())
+        self.assertEqual((rc, self._writes(s)), (1, []), out)
+        self.assertIn("ERROR 084 [1]: stopped at the bootloader check", out)
+
+    def test_l_one_reset_names_one_action(self) -> None:
+        s = scratch()
+        try:
+            rc, out = self._run(cmd_reset, ["reset", "--diagnostics", "--sign-and-reset"], FakeDev(bootloader=True))
+        except SystemExit as e:
+            rc, out = (e.code if isinstance(e.code, int) else 1), ""
+        self.assertEqual((rc, self._writes(s)), (2, []), out)
+
+    def test_m_a_caught_stop_lets_no_write_through(self) -> None:
+        import contextlib, io
+        s = scratch()
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(Stopped):
+            err("998", "the test's own stop", 1, Place("N"), "")
+        rc, out = self._run(cmd_reset, ["reset", "--bl-scan"], FakeDev(bootloader=True))
+        self.assertEqual((rc, self._writes(s)), (1, []), out)
+
+    def _status(self, state: str) -> tuple[int, str]:
+        """`status` through main in a child, STATUS_FILE's state STATE and its pid dead, the tray closed."""
+        with open(STATUS_FILE, "w") as f:
+            f.write(f"mode=batch\nstate={state}\npid=99999999\ndisc_nr=3\ncurrent=reading\n")
+        return TestStop._child("plain", "status")   # pyright: ignore[reportPrivateUsage]
+
+    def test_n_status_after_a_crash_sends_no_lift(self) -> None:
+        s = scratch()
+        rc, out = self._status("running")
+        self.assertNotIn(TestStop.LIFT_W, fakedev_log(s), out)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("ERROR", out)
+        self.assertIn("No disc in drive.", out)
+
+    def test_o_idle_status_sends_no_lift(self) -> None:
+        s = scratch()
+        rc, out = self._status("finished")
+        self.assertNotIn(TestStop.LIFT_W, fakedev_log(s), out)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("ERROR", out)
+        self.assertIn("0/5  Idle", out)
+
+
 class TestReaderInterrupt(unittest.TestCase):
     """Ctrl-C during a read: v2.3 started the reader in the run's own process
     group, so the terminal's SIGINT reached it too, and the read it cut short was
@@ -8801,17 +8798,24 @@ class TestDebugCalls(unittest.TestCase):
 
     UNITS: Final = ("run_tool", "start_tool", "usb_find", "in_scratch", "stop", "end_stopped", "raise_recorded",
                     "run_command",
-                    "stop_collector")
+                    "stop_collector",
+                    "check_write", "NimbieDevice._send_command")
 
     def test_each_listed_unit_calls_dbg(self) -> None:
         import ast
         with open(os.path.realpath(__file__), encoding="utf-8") as f:
             tree = ast.parse(f.read())
         logs: dict[str, bool] = {}
+        units: list[tuple[str, ast.FunctionDef]] = []
         for node in tree.body:
-            if isinstance(node, ast.FunctionDef) and node.name in self.UNITS:
-                logs[node.name] = any(isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
-                                      and c.func.id in ("dbg", "ddbg") for c in ast.walk(node))
+            if isinstance(node, ast.FunctionDef):
+                units.append((node.name, node))
+            if isinstance(node, ast.ClassDef):
+                units += [(f"{node.name}.{m.name}", m) for m in node.body if isinstance(m, ast.FunctionDef)]
+        for name, fn in units:
+            if name in self.UNITS:
+                logs[name] = any(isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+                                 and c.func.id in ("dbg", "ddbg") for c in ast.walk(fn))
         self.assertEqual({u: logs.get(u, False) for u in self.UNITS}, {u: True for u in self.UNITS})
 
 
@@ -9400,7 +9404,7 @@ COMMANDS: (can also be used as --command)
 
   Hardware:
     reset         Show the device state; bootloader recovery
-    probe         Scan USB command space (for reverse-engineering)
+    probe         Send one read-only packet (--raw <hex>)
 """,
         epilog=f"""\
 EXAMPLES:
@@ -9685,83 +9689,68 @@ The status_json path can be configured in the config file under [batch] status_j
                                   help=argparse.SUPPRESS,
                                   formatter_class=_NimbieFormatter,
                                   description="""\
-Detect and recover the Nimbie from various error states.
+Detect and recover the Nimbie from various error states; one action per call.
 
-Without flags, auto-detects the device state and recovers:
-  - If in bootloader mode: sends RESET command (then you power cycle)
+Without flags, auto-detects the device state:
+  - If in bootloader mode: stops at RESET (0x06), which only --sign-and-reset sends
   - In normal mode, without flags: prints the device state; moves nothing
 
 Standard recovery:
-  --exit-bootloader     Send RESET_DEVICE (0x06) to bootloader, then power cycle
-  --diagnostics         Show device diagnostics (counters, state, bootloader info)
+  --exit-bootloader     RESET_DEVICE (0x06): stops, only --sign-and-reset sends it
+  --diagnostics         Show device diagnostics (state, DIAG values, bootloader info)
 
-Bootloader operations (device must be in bootloader mode — LED: ERROR=RED):
-  --jump-to-app         AN1388 framed Jump-to-App — NOTE: NOT supported on this device
+Bootloader operations (device must be in bootloader mode — LED: ERROR=RED);
+each sends only what README "Allowed packets" allows:
+  --jump-to-app         AN1388 framed Jump-to-App: refused (byte 0x01 is denied)
   --bl-query            QUERY_DEVICE (0x00) — show bootloader version/info
-  --bl-scan             Scan bootloader commands 0x00-0xFF
-  --bl-read-flash       Read flash reset vector + bootloader config area
-  --bl-read-addr ADDR   Read flash at specific hex address (e.g. 0x0000)
+  --bl-scan             Send QUERY_DEVICE (0x00); stops at 0x01, the first refused byte
+  --bl-read-flash       GET_DATA (0x05) of the reset vector: refused, in no allow set
+  --bl-read-addr ADDR   GET_DATA (0x05) at ADDR: refused, in no allow set
   --bl-read-len N       Bytes to read with --bl-read-addr (default: 256)
-  --bl-raw HEX          Send raw hex bytes to bootloader (e.g. "0500")
+  --bl-raw HEX          Raw bytes to the bootloader: only 00 (QUERY_DEVICE) passes
   --sign-and-reset      CONFIRMED recovery: PROGRAM_COMPLETE + SIGN_FLASH x2 + 60s + RESET_DEVICE
 
 Confirmed working recovery procedure (NO power disconnect needed):
   my-nimbie reset --sign-and-reset
   my-nimbie status      # device self-resets, verify normal mode""")
-    reset_parser.add_argument("--exit-bootloader", action="store_true",
-                              help="send RESET_DEVICE to bootloader (use --sign-and-reset instead)")
-    reset_parser.add_argument("--diagnostics", action="store_true",
-                              help="show device diagnostics (counters, timers, state)")
-    reset_parser.add_argument("--jump-to-app", action="store_true",
-                              help="AN1388 framed Jump-to-App — NOTE: not supported on this device (echoes back)")
-    reset_parser.add_argument("--bl-query", action="store_true",
+    # One action per call: one context, and the packets of that one action
+    reset_action = reset_parser.add_mutually_exclusive_group()
+    reset_action.add_argument("--exit-bootloader", action="store_true",
+                              help="RESET_DEVICE (0x06) to the bootloader: stops, only --sign-and-reset sends it")
+    reset_action.add_argument("--diagnostics", action="store_true",
+                              help="show device diagnostics (state, DIAG values)")
+    reset_action.add_argument("--jump-to-app", action="store_true",
+                              help="AN1388 framed Jump-to-App: refused, its byte 0 (0x01) is denied")
+    reset_action.add_argument("--bl-query", action="store_true",
                               help="query bootloader: QUERY_DEVICE (0x00)")
-    reset_parser.add_argument("--bl-scan", action="store_true",
-                              help="scan bootloader commands 0x00-0xFF")
-    reset_parser.add_argument("--bl-read-flash", action="store_true",
-                              help="read flash reset vector + bootloader config area")
-    reset_parser.add_argument("--bl-read-addr", metavar="ADDR",
-                              help="read flash at hex address (e.g. 0x0000)")
+    reset_action.add_argument("--bl-scan", action="store_true",
+                              help="send QUERY_DEVICE (0x00); stops at 0x01, the first byte the allow set refuses")
+    reset_action.add_argument("--bl-read-flash", action="store_true",
+                              help="GET_DATA (0x05) of the reset vector + config area: refused, in no allow set")
+    reset_action.add_argument("--bl-read-addr", metavar="ADDR",
+                              help="GET_DATA (0x05) at hex address ADDR: refused, in no allow set")
     reset_parser.add_argument("--bl-read-len", type=int, default=256, metavar="N",
                               help="bytes to read with --bl-read-addr (default: 256)")
-    reset_parser.add_argument("--bl-raw", metavar="HEX",
-                              help="send raw hex bytes to bootloader (e.g. '0500')")
-    reset_parser.add_argument("--sign-and-reset", action="store_true",
+    reset_action.add_argument("--bl-raw", metavar="HEX",
+                              help="send raw hex bytes to the bootloader: only 00 (QUERY_DEVICE) passes the allow set")
+    reset_action.add_argument("--sign-and-reset", action="store_true",
                               help="CONFIRMED recovery: PROGRAM_COMPLETE + SIGN_FLASH x2 + power cycle")
 
-    # --- probe: scan Nimbie command space for reverse-engineering ---
+    # --- probe: send one read-only packet ---
     probe_parser = sub.add_parser("probe",
                                   help=argparse.SUPPRESS,
                                   formatter_class=_NimbieFormatter,
                                   description="""\
-Systematically probe the Nimbie's USB command space to discover
-undocumented commands and responses.
+Send one read-only packet to the Nimbie and print its reply.
 
-CAUTION: Unknown commands may trigger mechanical actions. Watch the device!
-Commands 0x55 (disconnect) and 0x56 (bootloader jump) are always skipped.
-Known mechanical commands (0x47 LIFT_DISC, 0x52 PLACE/ACCEPT/REJECT) are
-skipped by default to avoid unintended disc movement.
+probe sends one packet from the diagnostics set (README "Allowed packets"):
+GET_STATE (43 00) or DIAGNOSTICS (49 00). Any other packet, a motion
+command above all, stops before it is written.
 
-Without flags: scans all command bytes 0x00-0xFF.
-
-Examples:
-  my-nimbie probe                          scan all 0x00-0xFF
-  my-nimbie probe --init-scan              targeted scan for homing/init command (AT+I)
-  my-nimbie probe --range 0x40-0x60        scan a specific range
-  my-nimbie probe --cmd 0x52 --params      scan params for cmd 0x52
-  my-nimbie probe --raw 000043000000       send raw hex bytes""")
-    probe_parser.add_argument("--init-scan", dest="probe_init_scan", action="store_true",
-                              help="scan unexplored bytes with 10s timeout, looking for AT+I (cam wheel homing)")
-    probe_parser.add_argument("--range", dest="probe_range", metavar="RANGE",
-                              help="command byte range to scan (e.g. 0x40-0x60)")
-    probe_parser.add_argument("--cmd", dest="probe_cmd", metavar="CMD",
-                              help="command byte for param scanning (e.g. 0x52)")
-    probe_parser.add_argument("--params", dest="probe_params", action="store_true",
-                              help="scan param bytes for --cmd")
-    probe_parser.add_argument("--param-range", dest="probe_param_range", metavar="RANGE",
-                              help="param byte range (e.g. 0x00-0x10, default: 0x00-0xFF)")
+Example:
+  my-nimbie probe --raw 000043000000       GET_STATE""")
     probe_parser.add_argument("--raw", dest="probe_raw", metavar="HEX",
-                              help="send raw hex bytes to Nimbie (e.g. '000043000000')")
+                              help="the packet to send, hex (e.g. '000043000000'): GET_STATE or DIAGNOSTICS only")
 
     # --- next: process exactly one disc (same setup as batch, for testing) ---
     next_parser = sub.add_parser("next",
@@ -10179,7 +10168,7 @@ def main() -> None:
                 return
             # Process crashed — try to connect USB for hardware query, but don't fail if busy
             try:
-                nimbie = _make_device(config)
+                nimbie = _make_device(config, "diagnostics")
                 # Suppress err() output during probe
                 _old_stderr = sys.stderr
                 sys.stderr = open(os.devnull, "w")
@@ -10212,8 +10201,8 @@ def main() -> None:
         cmd_probe(None, config, args)
         return
 
-    # Create device
-    nimbie = _make_device(config)
+    # Create device: the verbs that move
+    nimbie = _make_device(config, "run")
 
     # Connect
     nimbie.connect()

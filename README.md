@@ -35,6 +35,7 @@ disc backup).
   - [Recovery Procedure](#recovery-procedure)
 - [Type Checking](#type-checking)
 - [Critical Implementation Notes](#critical-implementation-notes)
+  - [Allowed packets](#allowed-packets)
   - [USB Read Timeout](#usb-read-timeout)
   - [PLACE_DISC and USB Bus Death](#place_disc-and-usb-bus-death)
   - [Dropper Retraction Delay](#dropper-retraction-delay)
@@ -160,9 +161,14 @@ my-nimbie batch readdvd --target-dir /Volumes/ext-data/
 
 | Option | Description |
 |--------|-------------|
-| (none) | Normal mode: prints the device state, moves nothing (to move a disc: `eject`, `reject`, `close-tray`). Bootloader mode: sends RESET_DEVICE, then power cycle |
-| `--exit-bootloader` | Exit Microchip PIC bootloader mode (requires power cycle) |
-| `--diagnostics` | Show device diagnostics (counters, timers, state, bootloader info) |
+| (none) | Normal mode: prints the device state, moves nothing (to move a disc: `eject`, `reject`, `close-tray`). Bootloader mode: stops at RESET_DEVICE (`0x06`), which only `--sign-and-reset` sends |
+| `--exit-bootloader` | RESET_DEVICE (`0x06`) to the bootloader: stops, only `--sign-and-reset` sends it |
+| `--diagnostics` | Show device diagnostics (state, DIAG values, bootloader info) |
+| `--sign-and-reset` | Bootloader recovery: PROGRAM_COMPLETE, SIGN_FLASH twice, 60 s, RESET_DEVICE |
+
+One `reset` runs one action: its action flags exclude each other. The bootloader
+research flags (`--bl-*`, `--jump-to-app`) send only what
+[Allowed packets](#allowed-packets) allows.
 
 ---
 
@@ -398,16 +404,14 @@ my-nimbie next --use-loaded   # Process the disc that is already loaded
 ### Nimbie in Bootloader Mode
 
 ```bash
-my-nimbie reset                     # Bootloader mode: sends RESET (normal mode: shows the state, moves nothing)
-my-nimbie reset --exit-bootloader   # Explicit bootloader exit
-# Then: power switch OFF, wait 5s, switch ON
+my-nimbie reset --sign-and-reset    # PROGRAM_COMPLETE + SIGN_FLASH x2 + 60 s + RESET_DEVICE
 my-nimbie status                    # Verify recovery
 ```
 
 ### Device Diagnostics
 
 ```bash
-my-nimbie reset --diagnostics     # Show state bits, counters, timers, LED status
+my-nimbie reset --diagnostics     # Show state bits, DIAG values, LED status
 my-nimbie -v status               # Verbose status with hardware diagnostics
 ```
 
@@ -791,7 +795,8 @@ bytes zero). The bootloader responds with an echo of the command byte.
 
 ### Bootloader Commands
 
-Full command space scan (`0x00-0xFF`) performed 2026-03-29. Only these responded:
+Full command space scan (`0x00-0xFF`) performed 2026-03-29. Only these responded
+(what my-nimbie sends of them today: [Allowed packets](#allowed-packets)):
 
 | CMD | Name | Response | Description | Safe? |
 |-----|------|----------|-------------|-------|
@@ -872,6 +877,33 @@ The test is the same check; it is skipped without pyright, or without
 `pyrightconfig.json` beside the file (a deployed copy).
 
 ## Critical Implementation Notes
+
+### Allowed packets
+
+Every write passes one check first: a denied byte or packet is refused whatever
+the context, then the packet must be in the allow set of the caller's context.
+A refused packet stops the command (`ERROR 081`, naming its hex); nothing is written.
+
+```
+normal endpoint 0x02, 8 bytes 00 00 cc pp 00 00 00 00:
+  run          43 00, 49 00, 52 01, 52 02, 52 03, 47 01
+  diagnostics  43 00, 49 00
+bootloader endpoint 0x01, 64 bytes, byte 0 shown, the other 63 are 00:
+  diagnostics     00
+  sign-and-reset  04, 07, 06 (sent 04 07 07 06)
+denied first: normal byte 2 in {55, 56, 4A}; normal bytes 2-3 in
+  {52 90, 52 99, 47 99}; bootloader byte 0 in {01, 02, 03}
+```
+
+- `run`: the verbs that move (`load`, `eject`, `reject`, `next`, `batch`, ...), and
+  `status` with no crashed run.
+- `diagnostics`: `status` after a crashed run, `status -V`'s diagnostics,
+  `reset --diagnostics`, plain `reset`, `probe --raw` and the bootloader
+  research flags. A motion command is in no diagnostics set, so `probe --raw`
+  cannot send one; `--bl-scan` sends QUERY (`00`) and stops at `01`; `--bl-raw`
+  passes only `00`; `--bl-read-*` and `--jump-to-app` are refused.
+- `sign-and-reset`: `reset --sign-and-reset` alone, and only while the bootloader
+  (`04D8:000B`) is on the bus and the normal Nimbie (`1723:0945`) is not.
 
 ### USB Read Timeout
 
@@ -957,9 +989,6 @@ name/value pairs:
 | `Pick-E` | Pick error counter |
 | `Release-N` | Release (drop disc) normal counter |
 | `Release-E` | Release error counter |
-
-The `COUNTERS` command (`0x4A`) returns a subset (Pick/Release counters) on some
-units, or `AT+E09` (not supported) on others.
 
 Access via: `my-nimbie reset --diagnostics` or `my-nimbie -v status`
 
@@ -1501,9 +1530,8 @@ command byte is known to trigger them.
 **Next steps:**
 1. When Nimbie is idle (no batch), run a targeted probe of unknown command bytes
    in normal firmware mode looking for `AT+I` responses:
-   ```sh
-   my-nimbie probe --scan 0x44 0x51   # range around known commands
-   ```
+   `my-nimbie probe` sends only the diagnostics set ([Allowed packets](#allowed-packets)):
+   such a scan needs an allow set of its own first.
 2. Check if `AT+I00` / `AT+I99` appear in the monitor JSON log during normal
    operation (if the device sends them unsolicited).
 3. Decompile `BSUtility_3_0_0_1.exe` with Ghidra to find what binary command
