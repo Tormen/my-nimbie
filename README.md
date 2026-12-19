@@ -706,7 +706,7 @@ Packets are `00 00 CMD PARAM 00 00 00 00`; video times are good to about 0.5 s.
   stayed 0 with the disc in the gripper**; it never read 1 in this round. Inference,
   not tested: the firmware expects the tray to close and reopen between placing and
   lifting.
-- **`ACCEPT` (`52 02`) after closing the tray** (`eject --force`): replied `OK`, then
+- **`ACCEPT` (`52 02`) after closing the tray** (the v2.3 force-eject: close, then ACCEPT): replied `OK`, then
   `AT+O` 1.4 s later, with mechanism sound and the disc leaving the view within about
   1.5 s; the disc ended in the accept bin. Together with the empty-machine runs:
   `ACCEPT` answers `AT+O` when the gripper held a disc and `AT+S03` when it did not,

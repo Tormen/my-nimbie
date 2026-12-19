@@ -8353,27 +8353,6 @@ class TestCommandHelpDescriptions(unittest.TestCase):
         self.assertIn("--dry", p.epilog or "")
         self.assertIn("--debug", p.epilog or "")
 
-    def test_eject_has_force_flag(self) -> None:
-        p = self._get_subparser("eject")
-        flag_names = [s for a in p._actions for s in a.option_strings]
-        self.assertIn("--force", flag_names)
-
-    def test_reject_has_force_flag(self) -> None:
-        p = self._get_subparser("reject")
-        flag_names = [s for a in p._actions for s in a.option_strings]
-        self.assertIn("--force", flag_names)
-
-    def test_eject_description_mentions_force_recovery(self) -> None:
-        """eject --help must explain the --force flag for cam-wheel clamp recovery."""
-        p = self._get_subparser("eject")
-        self.assertIn("--force", p.description or "")
-        self.assertIn("cam wheel", p.description or "")
-
-    def test_reject_description_mentions_force_recovery(self) -> None:
-        """reject --help must explain the --force flag for cam-wheel clamp recovery."""
-        p = self._get_subparser("reject")
-        self.assertIn("--force", p.description or "")
-        self.assertIn("cam wheel", p.description or "")
 
 
 # ---------------------------------------------------------------------------
@@ -10951,15 +10930,15 @@ class TestTableA(_EjectRun):
         self.assertEqual(rc, 1, out)
         self.assertLess(flat.index("if ERROR is lit or flashes: nothing else to send"), flat.index("check-gripper"))
 
-    def test_h_a4_eject_with_force_runs_the_plain_path(self) -> None:
-        for verb, drop in (("eject", self.ACCEPT_W), ("reject", self.REJECT_W)):
+    def test_h_eject_and_reject_force_is_a_usage_error(self) -> None:
+        for argv in (["eject", "--force"], ["reject", "--force"], ["eject", "go", "--force"]):
             new_scratch()
-            rc, out = self._main([verb, "go", "--force"], IdleDev("000000000"))
-            self.assertEqual(rc, 1, out)
-            self.assertIn(f"ERROR 136 [1]: stopped at {verb}: nothing moved, nothing in hand; the drive shows no disc",
-                          self._flat(out))
-            self.assertEqual(self._tray_moves(), [], verb)
-            self.assertNotIn(drop, self._writes(), verb)
+            dev = IdleDev("000000000")
+            rc, out = self._main(argv, dev)
+            self.assertEqual(rc, 2, out)
+            self.assertIn("unrecognized arguments: --force", out)
+            self.assertNotIn("the plan, nothing moved", out)
+            self.assertEqual((self._tray_moves(), dev.writes), ([], []), argv)
 
     def test_g_a3_eject_the_runs_drive_check(self) -> None:
         import contextlib, io
@@ -12994,7 +12973,8 @@ class TestNoStaleText(unittest.TestCase):
 
     REMOVED_FLAGS: list[tuple[str, str]] = [("probe", "--init-scan"), ("probe", "--range"), ("probe", "--cmd"),
                                             ("probe", "--params"), ("probe", "--param-range"),
-                                            ("reset", "--exit-bootloader")]   # (verb, flag)
+                                            ("reset", "--exit-bootloader"), ("eject", "--force"),
+                                            ("reject", "--force")]   # (verb, flag)
     FALSIFIED: list[str] = ["--usb-reset", "drops any held disc", "same-size directories are skipped",
                             "scans all command bytes", "Scan USB command space", "Scan Nimbie USB command space",
                             "Try unplugging and reconnecting", "NVM write commit time", "finds valid app, runs it",
@@ -16502,14 +16482,8 @@ whether it was read): #N from the run's recorded stop when it says the disc is
 in the drive or on the open tray, else #?. Take it off the bin then.
 
 Beside any marker go refuses; plain eject prints that refusal with the plan.
-If a batch/next job is paused waiting for user input, use "accept" instead.
-
---force has no effect: 2.3's force path (for a disc held in the
-cam wheel clamps: skip the tray-open/lift sequence and send CMD_ACCEPT
-directly) is gone, since it dropped with no look at where the disc was.""")
+If a batch/next job is paused waiting for user input, use "accept" instead.""")
     _p.add_argument("go", nargs="?", choices=["go"], metavar="go", help="run the plan: the disc moves")
-    _p.add_argument("--force", action="store_true",
-                    help="No effect: 2.3's force-eject, which sent CMD_ACCEPT with no look, is gone.")
     _p.epilog = _GLOBAL_EPILOG
 
     _p = sub.add_parser("reject",
@@ -16526,14 +16500,8 @@ disc lies in the lower bin; the REJECT marker stays until reset
 --check-gripper (hopper empty, no lit ERROR) checks the gripper.
 
 reject answers no paused batch or next: a failed read stays in the drive
-(accept, retry or stop answer a paused run).
-
---force has no effect: 2.3's force path (for a disc held in the
-cam wheel clamps: skip the tray-open/lift sequence and send CMD_REJECT
-directly) is gone, since it dropped with no look at where the disc was.""")
+(accept, retry or stop answer a paused run).""")
     _p.add_argument("go", nargs="?", choices=["go"], metavar="go", help="run the plan: the disc moves")
-    _p.add_argument("--force", action="store_true",
-                    help="No effect: 2.3's force-reject, which sent CMD_REJECT with no look, is gone.")
     _p.epilog = _GLOBAL_EPILOG
 
     _p = sub.add_parser("unmount",
