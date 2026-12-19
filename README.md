@@ -176,15 +176,14 @@ my-nimbie batch readdvd --target-dir /Volumes/ext-data/
 | Command | Description |
 |---------|-------------|
 | `load` | Load the next disc from the hopper into the drive |
-| `eject` | Eject the current disc to the accept (done) bin |
-| `reject` | Eject the current disc to the reject bin |
+| `eject [go]` | Plain: prints the plan, moves nothing. `go`: the disc in the drive (or on the open tray) to the front (accept) bin, a result line UNVERIFIED (#N from the run's recorded stop D or T, else `#?`) |
+| `reject [go]` | Plain: prints the plan, moves nothing. `go`: the disc in the drive (or on the open tray) to the lower (reject) bin, a result line UNVERIFIED; the REJECT marker stays until `reset --check-gripper` |
 | `unmount` | Unmount the disc from the optical drive (no USB needed) |
 | `status` | Show device state, or batch progress if a batch is running |
 | `next <flavor>` | Process exactly one disc (same setup as batch, for testing) |
 | `batch <flavor>` | Batch mode: load, process, accept/reject, repeat until hopper empty |
 | `accept` | Tell a paused batch/next to accept the current disc |
 | `retry` | Tell a paused batch/next to retry the command |
-| `reject` | (also) Tell a paused batch/next to reject the current disc |
 | `stop` | Tell a paused batch or next to stop; the disc stays in the drive |
 | `cancel` | Cancel a running batch/next (sends SIGINT to the process) |
 | `reset` | Show the device state; bootloader recovery; `--check-gripper`, the marker's last exit |
@@ -219,7 +218,7 @@ my-nimbie batch readdvd --target-dir /Volumes/ext-data/
 
 | Option | Description |
 |--------|-------------|
-| (none) | Normal mode: prints the device state, moves nothing (to move a disc: `eject`, `reject`, `close-tray`). Bootloader mode: prints `my-nimbie reset --sign-and-reset`, sends nothing |
+| (none) | Normal mode: prints the device state, moves nothing (to move a disc: `eject go`, `reject go`, `close-tray`). Bootloader mode: prints `my-nimbie reset --sign-and-reset`, sends nothing |
 | `--diagnostics` | Show device diagnostics (state, DIAG values, bootloader info) |
 | `--check-gripper` | With the hopper empty and no lit or flashing ERROR: looks at the tray and the drive, then sends ACCEPT (`52 02`) once and says where the disc went (see "Monitoring") |
 | `--sign-and-reset` | Bootloader recovery: PROGRAM_COMPLETE, SIGN_FLASH twice, 60 s, RESET_DEVICE |
@@ -242,8 +241,8 @@ Each flavor maps to a command in the config file:
 | (none) | `on_load_DEFAULT` | Default command or synonym for another flavor |
 
 The special command value `pause` loads the disc but runs no command. The disc stays
-mounted and my-nimbie waits for an interactive command (`accept`, `reject`, `retry`,
-`stop`) from another terminal.
+mounted and my-nimbie waits for an interactive command (`accept`, `retry`, `stop`)
+from another terminal.
 
 ---
 
@@ -419,9 +418,10 @@ and the collector writes nothing after a stop of the run.
 
 One verb uses the Nimbie at a time. Every verb that opens USB or runs `drutil` or
 `diskutil` holds `run` (see "State and log files") for its lifetime: one that moves
-(`load`, `next`, `batch`, `eject`, `reject`, `open-tray`, `close-tray`, `reset
+(`load`, `next`, `batch`, `eject go`, `reject go`, `open-tray`, `close-tray`, `reset
 --sign-and-reset`, `reset --check-gripper`) alone, the others (`status`, `reset`,
-`probe`, `unmount`) shared.
+`probe`, `unmount`) shared. Plain `eject` and `reject` print the plan: they open
+nothing and take no lock.
 Beside a run that moves, a second such verb refuses with ERROR 087, its line ending
 "load by <user> since <time>; next: wait, or `my-nimbie cancel` as <user>" (and,
 when that run is stopped by Ctrl-Z, "`kill -CONT <pid>` lets it go on"); beside a
@@ -430,7 +430,8 @@ skipped: a live run <pid> (<verb>)"). `--dry` takes no lock but refuses the same
 `monitor` reads files only and holds no lock. `my-nimbie cancel` sends SIGINT to
 the run that holds `run`, when it is the invoking user's (ERROR 064 when nothing
 holds it); `accept`, `retry` and `stop` answer only a paused run that still holds
-it (ERROR 095 otherwise, no command written).
+it (ERROR 095 otherwise, no command written). `reject` answers no paused run: a
+failed read stays in the drive.
 
 A reader a killed run left behind (its parent gone, its process group still
 running) refuses the next verb that moves, and `unmount`, with ERROR 097: "a reader
@@ -458,8 +459,9 @@ refuse with ERROR 102 ("a verb that moves (`my-nimbie close-tray`) resets it").
 An unreadable marker is replaced by a verb that moves with a HAND `#?` marker and
 ERROR 104, which names the look; its content is kept as
 `disc-in-mechanism.unreadable-<time>`. A read-only verb refuses it with ERROR 107.
-Beside any marker `load`, `next`, `batch`, `eject` and `reject` refuse with ERROR
-105; `open-tray` and `close-tray` go on. `reset --sign-and-reset` under a marker
+Beside any marker `load`, `next`, `batch`, `eject go` and `reject go` refuse with
+ERROR 105 (plain `eject` and `reject` print that refusal with their plan);
+`open-tray` and `close-tray` go on. `reset --sign-and-reset` under a marker
 asks the look once (ERROR 106) and sends at the next call; it writes a HAND `#?`
 marker when there is none and marks the marker `motion=RESET` at its RESET_DEVICE,
 which the next verb's first state read ends.
@@ -558,9 +560,9 @@ at a time, and run again with the stop line's `--offset` (without `--use-loaded`
 
 ```bash
 my-nimbie status              # Detects crashed process, shows disc location
-my-nimbie eject               # Eject disc to accept bin
-my-nimbie reject              # Eject disc to reject bin
-my-nimbie next --use-loaded   # Process the disc that is already loaded
+my-nimbie next --use-loaded   # Read the disc that is already loaded again
+my-nimbie eject go            # Or: the disc to the front bin, recorded UNVERIFIED
+my-nimbie reject go           # Or: the disc to the lower bin, recorded UNVERIFIED
 ```
 
 ### Nimbie in Bootloader Mode
@@ -1060,7 +1062,7 @@ denied first: normal byte 2 in {55, 56, 4A}; normal bytes 2-3 in
   {52 90, 52 99, 47 99}; bootloader byte 0 in {01, 02, 03}
 ```
 
-- `run`: the verbs that move (`load`, `eject`, `reject`, `next`, `batch`, ...).
+- `run`: the verbs that move (`load`, `eject go`, `reject go`, `next`, `batch`, ...).
 - `diagnostics`: `status` (plain and `-V`), `reset --diagnostics`, plain
   `reset`, `probe --raw` and the bootloader research flags. A motion command is in no diagnostics set, so `probe --raw`
   cannot send one; `--bl-scan` sends QUERY (`00`) and stops at `01`; `--bl-raw`
