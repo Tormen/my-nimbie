@@ -3322,70 +3322,39 @@ def _verify_disc_read(mount_point: str | None, dir_name: str, source_size: int, 
     return True, ""   # disc size unknown — cannot verify, pass
 
 
-def _check_existing_dir(dir_name: str, source_size: int, force: bool=False, mount_point: str | None=None):
-    """Check whether the target directory for a disc already exists and decide what to do.
+ExistAction = Literal["ok", "overwrite", "stop"]
 
-    Called before running the on_load command so we can skip or overwrite a disc
-    that was already read in a previous batch run.
 
-    Args:
-        dir_name:    Full path of the disc's output directory (e.g. /Volumes/ext-data/351 - DVD)
-        source_size: Byte count of the mounted disc content (from _get_mount_size / statvfs).
-                     0 means "unknown".
-        force:       True if --force was passed to next/batch.
-        mount_point: If provided and currently mounted, use _get_dir_size(mount_point) for an
-                     apples-to-apples comparison (both sides walk+getsize).  This is the only
-                     reliable way to confirm 100% of bytes were written — statvfs (source_size)
-                     includes filesystem overhead and will never exactly equal dir bytes.
-
-    Returns tuple (action, reason):
-        ("ok",        "")       — dir doesn't exist; proceed normally
-        ("skip",      reason)   — dir exists with complete byte count; skip re-read
-        ("overwrite", reason)   — dir exists but bytes are missing (or --force); trash it and re-read
-    """
+def _check_existing_dir(dir_name: str, force: bool=False) -> tuple[ExistAction, str]:
+    """What to do with the disc's target folder DIR_NAME before its read:
+    ("ok", "") when there is none; with --force ("overwrite", <the warning>): it
+    is moved to the Trash and read again; else ("stop", <its size>): the run
+    stops with the disc in the drive, since a folder of the same size proves
+    nothing (its number may repeat an earlier run's, for another disc)."""
     if not dir_name or not os.path.isdir(dir_name):
         return ("ok", "")
-
-    existing_size = _get_dir_size(dir_name)
-
+    existing_size = _format_size(_get_dir_size(dir_name))
     if force:
-        return ("overwrite",
-                f"  Target dir exists ({_format_size(existing_size)}) — --force: moving it to the Trash and re-reading.")
+        return ("overwrite", f"  Target dir exists ({existing_size}) — --force: moving it to the Trash and re-reading.")
+    return ("stop", existing_size)
 
-    # Apples-to-apples: compare walk-based bytes on both sides.
-    # source_size (statvfs) is NOT used here — it includes filesystem overhead
-    # and will always differ from the written file bytes for a fully-read disc.
-    if mount_point and mounted(mount_point):
-        disc_dir_size = _get_dir_size(mount_point)
-        if disc_dir_size > 0:
-            if existing_size >= disc_dir_size:
-                return ("skip",
-                        f"  Target dir already exists and is complete "
-                        f"({_format_size(existing_size)} written = {_format_size(disc_dir_size)} on disc) — "
-                        f"disc appears already read.\n"
-                        f"  Skipping re-read. Use --force to overwrite.")
-            why = (f"disc={_format_size(disc_dir_size)}, dir={_format_size(existing_size)} — "
-                   f"sizes differ (partial read?)")
-            return ("overwrite",
-                    f"  Target dir exists ({_format_size(existing_size)}) but {why}. "
-                    f"Moving it to the Trash and re-reading.")
 
-    # Fallback: no mount_point available (e.g. dry-run or pre-check) — use source_size.
-    # source_size is statvfs-based so comparison is approximate; any mismatch → overwrite.
-    if source_size > 0 and existing_size >= source_size * 0.97:
-        return ("skip",
-                f"  Target dir already exists ({_format_size(existing_size)} ≥ 97% of "
-                f"~{_format_size(source_size)} disc size) — disc appears already read.\n"
-                f"  Skipping re-read. Use --force to overwrite.")
-
-    # Sizes differ (partial read, wrong disc, or unknown source size) → overwrite
-    if source_size == 0:
-        why = "disc size unknown — cannot verify"
+def stop_existing_target(status: BatchStatus, nr: int, dir_name: str, size: str,
+                         recorded: RecordedStop | None) -> NoReturn:
+    """Stop D: #NR's target folder DIR_NAME exists (SIZE). Its next is D's own:
+    `--force` when RECORDED, the stop this run read before it rotated
+    STATUS_FILE, is #NR's at this same folder; else the hint that the number may
+    repeat an earlier run's. STATUS_FILE gets the folder first, so the stop it
+    records holds it."""
+    run = f"my-nimbie {status.mode} {status.flavor} --use-loaded --offset"
+    if recorded is not None and recorded.nr == nr and recorded.disc_target_dir == dir_name:
+        nxt = f"`{run} {nr - 1} --force`: it reads #{nr} again and trashes the folder"
     else:
-        why = f"disc≈{_format_size(source_size)}, dir={_format_size(existing_size)} — sizes differ"
-    return ("overwrite",
-            f"  Target dir exists ({_format_size(existing_size)}) but {why}. "
-            f"Moving it to the Trash and re-reading.")
+        nxt = (f"its number may repeat an earlier run's: `{run} <K>`, K the last number the result file "
+               f"{status.result_file} lists; add `--force` only if '{dir_name}' holds this same disc")
+    status.update("target exists", disc_target_dir=dir_name)
+    stop("080", "the target folder", Place("D", nr, status.flavor, status.mode, next=nxt),
+         f"#{nr}: '{dir_name}' exists ({size})")
 
 
 def trash_dir(path: str) -> None:
@@ -5435,6 +5404,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
         effective_offset = config.getint("naming", "idx_offset", fallback=0)
     result_file = config.get("batch", "result_file", fallback=DEFAULT_RESULT_FILE)
     status_json = config.get("batch", "status_json", fallback=DEFAULT_STATUS_JSON)
+    recorded = BatchStatus.read_stop()   # the last run's stop, before the rotation moves STATUS_FILE away
     if not dry_run:
         _rotate_run_files(status_json=status_json)
     status = BatchStatus(flavor, mount_point, target_dir, idx_offset=effective_offset, mode="next", result_file=result_file,
@@ -5537,21 +5507,11 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
         # Get source size before running command (for result tracking)
         source_size = _get_mount_size(mount_point)
 
-        # Duplicate check: if the target dir already exists with the same byte count,
-        # the disc was already read. Skip re-reading unless --force is set.
+        # An existing target folder stops the run, the disc in the drive; --force reads it again
         force_flag = getattr(args, "force", False)
-        exist_action, exist_reason = _check_existing_dir(dir_name, source_size, force_flag, mount_point=mount_point)
-        if exist_action == "skip":
-            warn(f"Disc #{disc_nr + (effective_offset or 0)}: already read — {exist_reason}")
-            if not dry_run:
-                unmount_disc(mount_point)
-                nimbie.eject_accept()
-            status.record_accept(index=disc_nr + (effective_offset or 0), dir_name=dir_name,
-                                 source_size=source_size, elapsed=0.0,
-                                 total_elapsed=status.get_disc_total_elapsed())
-            stop_collector(_collector_thread)
-            status.finish()
-            return
+        exist_action, exist_reason = _check_existing_dir(dir_name, force_flag)
+        if exist_action == "stop":
+            stop_existing_target(status, disc_nr + (effective_offset or 0), dir_name, exist_reason, recorded)
         elif exist_action == "overwrite":
             warn(f"Disc #{disc_nr + (effective_offset or 0)}: {exist_reason}")
             if not dry_run and os.path.isdir(dir_name):
@@ -5730,6 +5690,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         effective_offset = config.getint("naming", "idx_offset", fallback=0)
     result_file = config.get("batch", "result_file", fallback=DEFAULT_RESULT_FILE)
     status_json = config.get("batch", "status_json", fallback=DEFAULT_STATUS_JSON)
+    recorded = BatchStatus.read_stop()   # the last run's stop, before the rotation moves STATUS_FILE away
     if not dry_run:
         _rotate_run_files(status_json=status_json)
     status = BatchStatus(flavor, mount_point, target_dir, idx_offset=effective_offset, mode="batch", result_file=result_file,
@@ -5886,22 +5847,11 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             # Get source size for result tracking (index_val already computed at top of loop)
             source_size = _get_mount_size(mount_point)
 
-            # Duplicate check: if the target dir already exists with the same byte count,
-            # the disc was already read. Skip re-reading unless --force is set.
+            # An existing target folder stops the run, the disc in the drive; --force reads it again
             force_flag = getattr(args, "force", False)
-            exist_action, exist_reason = _check_existing_dir(dir_name, source_size, force_flag, mount_point=mount_point)
-            if exist_action == "skip":
-                warn(f"  Disc #{index_val}: already read —{exist_reason}")
-                if not dry_run:
-                    unmount_disc(mount_point)
-                    nimbie.eject_accept()
-                status.record_accept(index=index_val, dir_name=dir_name,
-                                     source_size=source_size, elapsed=0.0,
-                                     total_elapsed=status.get_disc_total_elapsed())
-                if not has_more:
-                    msg("  Hopper empty. Stopping.")
-                    break
-                continue
+            exist_action, exist_reason = _check_existing_dir(dir_name, force_flag)
+            if exist_action == "stop":
+                stop_existing_target(status, index_val, dir_name, exist_reason, recorded)
             elif exist_action == "overwrite":
                 warn(f"  Disc #{index_val}:{exist_reason}")
                 if not dry_run and os.path.isdir(dir_name):
@@ -6939,6 +6889,13 @@ def new_scratch() -> str:
     return s
 
 
+def empty_out(s: str) -> None:
+    """Remove the target folders in <S>/out: run_command creates one for each read
+    (--dry too), and an existing folder stops the next run of a test."""
+    for x in os.listdir(os.path.join(s, "out")):
+        shutil.rmtree(os.path.join(s, "out", x))
+
+
 def calls(s: str) -> list[str]:
     """The fake tools' calls in scratch S, one "<tool> <args>" per call."""
     try:
@@ -7305,6 +7262,23 @@ def _stopped_case(argv: list[str]) -> None:
 _CHILD_CASES["stopped"] = _stopped_case
 
 
+def _existing_case(argv: list[str]) -> None:
+    """The stopped case `mounted` with every folder and the disc 7 GB in size:
+    a target folder an earlier run left reads as large as the disc in the drive."""
+    from unittest import mock
+    seven = 7 * 1024 ** 3
+
+    def size(_path: str) -> int:
+        return seven
+
+    with mock.patch.object(sys.modules[__name__], "_get_dir_size", size), \
+            mock.patch.object(sys.modules[__name__], "_get_mount_size", size):
+        _stopped_case(["mounted", *argv])
+
+
+_CHILD_CASES["existing"] = _existing_case
+
+
 def _collector_blocked_case(argv: list[str]) -> None:
     """batch with a FakeDev whose collector read blocks on <scratch>/release when
     load_disc errs; ARGV[0] `expire` patches COLLECTOR_JOIN_S to 0.2 and records
@@ -7467,66 +7441,33 @@ class TestStatusCrashedDiscInClosedDrive(unittest.TestCase):
 
 
 class TestCheckExistingDir(unittest.TestCase):
-    """_check_existing_dir() must correctly classify ok / skip / overwrite."""
+    """_check_existing_dir(): no folder is ok; an existing one stops, whatever its
+    size (v2.3 skipped a folder at least the disc's size as "already read");
+    --force overwrites it."""
 
-    def _make_dir(self, tmpdir: str, files: dict[str, int]) -> str:
-        """Create files in tmpdir with given sizes (dict name→bytes). Returns path."""
-        import tempfile, os
-        d = tempfile.mkdtemp(dir=tmpdir)
+    @staticmethod
+    def _make_dir(files: dict[str, int]) -> str:
+        """A new folder in the scratch with these files (name -> bytes); its path."""
+        import tempfile
+        d = tempfile.mkdtemp(dir=scratch())
         for name, size in files.items():
             with open(os.path.join(d, name), "wb") as f:
                 f.write(b"\x00" * size)
         return d
 
     def test_dir_does_not_exist(self) -> None:
-        """Non-existent dir → ok (proceed normally)."""
-        action, _ = _check_existing_dir("/tmp/__nimbie_nonexistent_12345__", 1000)
-        self.assertEqual(action, "ok")
+        self.assertEqual(_check_existing_dir(os.path.join(scratch(), "none")), ("ok", ""))
 
-    def test_same_size_no_force_skip(self) -> None:
-        """Dir exists with same byte count and no --force → skip."""
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            d = self._make_dir(tmp, {"VIDEO_TS": 5000, "AUDIO_TS": 200})
-            total = 5000 + 200
-            action, reason = _check_existing_dir(d, total, force=False)
-            self.assertEqual(action, "skip")
-            self.assertIn("already read", reason)
+    def test_an_existing_folder_stops_whatever_its_size(self) -> None:
+        for files in ({"VIDEO_TS": 5000, "AUDIO_TS": 200}, {"file.vob": 1000}, {}):
+            d = self._make_dir(files)
+            self.assertEqual(_check_existing_dir(d), ("stop", _format_size(sum(files.values()))), files)
 
-    def test_same_size_with_force_overwrite(self) -> None:
-        """Dir exists with same byte count but --force → overwrite."""
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            d = self._make_dir(tmp, {"file.vob": 3000})
-            action, reason = _check_existing_dir(d, 3000, force=True)
-            self.assertEqual(action, "overwrite")
-            self.assertIn("--force", reason)
-
-    def test_different_size_no_force_overwrite(self) -> None:
-        """Dir exists but sizes differ (partial read) → overwrite without --force."""
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            d = self._make_dir(tmp, {"file.vob": 1000})
-            action, reason = _check_existing_dir(d, 9000, force=False)
-            self.assertEqual(action, "overwrite")
-            self.assertIn("sizes differ", reason)
-
-    def test_source_size_zero_overwrite(self) -> None:
-        """Source size unknown (0) → cannot verify → overwrite."""
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            d = self._make_dir(tmp, {"file.vob": 1000})
-            action, reason = _check_existing_dir(d, 0, force=False)
-            self.assertEqual(action, "overwrite")
-            self.assertIn("unknown", reason)
-
-    def test_skip_reason_mentions_force(self) -> None:
-        """Skip reason must tell user how to force overwrite."""
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            d = self._make_dir(tmp, {"a": 42})
-            _, reason = _check_existing_dir(d, 42, force=False)
-            self.assertIn("--force", reason)
+    def test_force_overwrites(self) -> None:
+        d = self._make_dir({"file.vob": 3000})
+        action, reason = _check_existing_dir(d, force=True)
+        self.assertEqual(action, "overwrite")
+        self.assertIn("--force: moving it to the Trash", reason)
 
 
 class TestVerifyDiscRead(unittest.TestCase):
@@ -8008,6 +7949,7 @@ class TestDryRunCommands(unittest.TestCase):
     def test_each_command_runs_without_an_exception(self) -> None:
         s = scratch()
         for c in self.COMMANDS:
+            empty_out(s)   # --dry next's run_command creates its target folder
             log = os.path.join(s, "tests", f"dry-{c}.log")
             r = subprocess.run([sys.executable, "-B", os.path.realpath(__file__), "--config", os.path.join(s, "conf"),
                                 "-L", log, "--dry", c],
@@ -8155,7 +8097,7 @@ class TestNoStaleText(unittest.TestCase):
     usage, the completion or the code (this class's own source aside)."""
 
     REMOVED_FLAGS: list[tuple[str, str]] = []   # (verb, flag)
-    FALSIFIED: list[str] = ["--usb-reset", "drops any held disc"]
+    FALSIFIED: list[str] = ["--usb-reset", "drops any held disc", "same-size directories are skipped"]
 
     def _readme(self) -> str:
         path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "README.md")
@@ -8682,6 +8624,86 @@ class TestTrashTarget(unittest.TestCase):
                           f"read; cannot trash '{d}': rc 1, trash: cannot move it", out)
 
 
+class TestExistingTarget(unittest.TestCase):
+    """An existing target folder stops the run with the disc in the drive (D): v2.3
+    took a folder at least the disc's size for "already read", ACCEPTed the disc
+    unread and recorded it as read; disc numbers start at 1 in every run, so a
+    second run without --offset met the first run's folders."""
+
+    VERBS: Final = ("batch", "next")
+    # v2.3's ACCEPT starts with LIFT; on a FakeDev it ends there, so neither may be written
+    MOVES: Final = (TestStop.LIFT_W, "W " + bytes([0, 0, *CMD_ACCEPT, 0, 0, 0, 0]).hex())
+
+    @staticmethod
+    def _folder(nr: int) -> str:
+        """#NR's target folder for the flavor readdvd, with a file in it."""
+        import contextlib, io
+        s = scratch()
+        with contextlib.redirect_stdout(io.StringIO()):
+            cfg = load_config(os.path.join(s, "conf"))
+        d = os.path.join(s, "out", build_dir_name(cfg, 1, os.path.join(s, "mnt"), "readdvd", {"idx_offset": nr - 1}))
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "x"), "w") as f:
+            f.write("x\n")
+        return d
+
+    def _run(self, *argv: str) -> tuple[int, str]:
+        """The `existing` case with ARGV; its rc and output, after checking that
+        no disc moved and no line says a disc was read."""
+        s = scratch()
+        log0, out0 = len(fakedev_log(s)), len(child_output(s))
+        child = start_child_case("existing", *argv)
+        child.wait(timeout=120)
+        out = child_output(s)[out0:]
+        for move in self.MOVES:
+            self.assertNotIn(move, fakedev_log(s)[log0:], f"{argv}: {out[-1500:]}")
+        self.assertEqual([x for x in _read_lines(DEFAULT_RESULT_FILE) if "successful" in x], [], out[-1500:])
+        self.assertNotIn("already read", out)
+        return child.returncode, out
+
+    @staticmethod
+    def _stop_line(nr: int, d: str) -> str:
+        return (f"ERROR 080 [1]: stopped at the target folder: #{nr} in the closed drive, not known to be read; "
+                f"#{nr}: '{d}' exists ({_format_size(7 * 1024 ** 3)}); next: ")
+
+    @staticmethod
+    def _force_next(verb: str, nr: int) -> str:
+        return (f"`my-nimbie {verb} readdvd --use-loaded --offset {nr - 1} --force`: "
+                f"it reads #{nr} again and trashes the folder")
+
+    def _owners_case(self, verb: str) -> str:
+        """A second run of VERB without --offset meets #1's folder (the first run
+        ended normally: no recorded stop); the folder."""
+        BatchStatus.remove_file()
+        d = self._folder(1)
+        rc, out = self._run(verb, "readdvd")
+        self.assertEqual(rc, 1, out[-1500:])
+        self.assertIn(self._stop_line(1, d) + "its number may repeat an earlier run's: "
+                      f"`my-nimbie {verb} readdvd --use-loaded --offset <K>`, K the last number the result file "
+                      f"{DEFAULT_RESULT_FILE} lists; add `--force` only if '{d}' holds this same disc", out)
+        return d
+
+    def test_a_a_second_run_stops_at_the_first_runs_folder(self) -> None:
+        for verb in self.VERBS:
+            self._owners_case(verb)
+
+    def test_b_a_recorded_stop_at_this_folder_names_force(self) -> None:
+        for verb in self.VERBS:
+            d = self._folder(7)
+            with open(STATUS_FILE, "w") as f:
+                f.write(f"state=stopped\nmode=batch\nflavor=readdvd\ndisc_target_dir={d}\nstop=080 D 7\n")
+            rc, out = self._run(verb, "readdvd", "--use-loaded", "--offset", "6")
+            self.assertEqual(rc, 1, out[-1500:])
+            self.assertIn(self._stop_line(7, d) + self._force_next(verb, 7), out)
+
+    def test_c_the_same_command_again_names_force(self) -> None:
+        for verb in self.VERBS:
+            d = self._owners_case(verb)
+            rc, out = self._run(verb, "readdvd", "--use-loaded", "--offset", "0")
+            self.assertEqual(rc, 1, out[-1500:])
+            self.assertIn(self._stop_line(1, d) + self._force_next(verb, 1), out)
+
+
 class TestReaderInterrupt(unittest.TestCase):
     """Ctrl-C during a read: v2.3 started the reader in the run's own process
     group, so the terminal's SIGINT reached it too, and the read it cut short was
@@ -8708,6 +8730,7 @@ class TestReaderInterrupt(unittest.TestCase):
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(os.path.join(s, name))
         write_fake_tool(s, "reader", reader)
+        empty_out(s)   # the folder the previous verb's read created would stop this one
         start = len(child_output(s))
         child = start_child_case("stopped", "mounted", *verb)
         try:
@@ -9791,9 +9814,8 @@ Per-disc directory naming:
                              help="process a disc already in the drive (skip loading from hopper). "
                              "Use after a crash left a disc in the drive.")
     next_parser.add_argument("--force", action="store_true",
-                             help="overwrite the target directory even if it already exists with "
-                             "the same size (disc was already read). Without --force, same-size "
-                             "directories are skipped; different-size directories are always overwritten.")
+                             help="read again into an existing target folder, which is trashed first; "
+                             "without it, an existing folder stops the run with the disc in the drive")
     next_parser.epilog = _GLOBAL_EPILOG
 
     # --- batch: process all discs in hopper ---
@@ -9847,10 +9869,8 @@ Progress is tracked in """ + STATE_DIR_HELP + """/status and can be queried:
                               help="process a disc already in the drive as first disc (skip loading). "
                               "Use after a crash left a disc in the drive.")
     batch_parser.add_argument("--force", action="store_true",
-                              help="overwrite target directories that already exist with the same size "
-                              "(discs already read). Without --force, same-size directories are skipped "
-                              "(disc ejected to accept bin, batch continues); different-size directories "
-                              "are always overwritten (partial reads are re-read automatically).")
+                              help="read again into an existing target folder, which is trashed first; "
+                              "without it, an existing folder stops the run with the disc in the drive")
     batch_parser.add_argument("--max", metavar="N", type=int,
                               help="max discs to process (overrides config max_discs, 0 = unlimited)")
     batch_parser.epilog = _GLOBAL_EPILOG

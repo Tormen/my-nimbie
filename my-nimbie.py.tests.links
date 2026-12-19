@@ -44,3 +44,6 @@ run_command	TestReaderInterrupt.test_a_a_signal_ends_the_reader_and_stops_d	Ctrl
 signal_handler	TestReaderInterrupt.test_a_a_signal_ends_the_reader_and_stops_d	next exited at the first signal during a read
 _reader_watchdog	TestReaderInterrupt.test_b_two_signals_leave_no_reader_behind	a second Ctrl-C exited and left the reader running
 _setup_log_tee	TestReaderInterrupt.test_c_a_signal_leaves_the_log_whole	batch -L: Ctrl-C ended tee with the run's group, the stop line never reached the log
+_check_existing_dir	TestExistingTarget.test_a_a_second_run_stops_at_the_first_runs_folder	a second run without --offset: a folder of the disc's size was taken as already read and the disc ACCEPTed unread
+cmd_batch	TestExistingTarget.test_b_a_recorded_stop_at_this_folder_names_force	the run read the recorded stop after rotating STATUS_FILE away
+stop_existing_target	TestExistingTarget.test_c_the_same_command_again_names_force	the stop at an existing folder did not record it, so the same command again could not name --force
