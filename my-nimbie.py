@@ -1107,10 +1107,10 @@ def _fsync_dir(folder: str) -> None:
 
 
 def shared_temp(path: str, text: str) -> str:
-    """A temp file beside PATH, a file of the cross-user folder, holding TEXT
-    (mode 0660, so each user of the folder's group can replace PATH by it;
-    F_FULLFSYNC): its path. A failure raises its OSError, the temp file
-    removed."""
+    """A temp file beside PATH holding TEXT (mode 0660, so in the cross-user
+    folder each user of its group can replace PATH by it; in the user's own
+    0700 state folder it reaches nobody else; F_FULLFSYNC): its path. A
+    failure raises its OSError, the temp file removed."""
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=f".{os.path.basename(path)}.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -1128,9 +1128,10 @@ def shared_temp(path: str, text: str) -> str:
 
 
 def write_shared(path: str, text: str) -> None:
-    """Replace PATH, a file of the cross-user folder, by TEXT: shared_temp,
-    os.replace, then a folder fsync. A failure raises its OSError with the
-    temp file removed and PATH as it was."""
+    """Replace PATH -- the marker, the reader's pid file, STATUS_FILE -- by
+    TEXT: shared_temp, os.replace, then a folder fsync. A failure raises its
+    OSError with the temp file removed and PATH as it was: never a truncated
+    PATH."""
     folder = os.path.dirname(path)
     tmp = shared_temp(path, text)
     try:
@@ -2648,10 +2649,9 @@ class BatchStatus:
                 lines.append(f"last_disc=#{d['index']} {d['result']}, rc={d['rc']}, "
                              f"cmd={cmd_str}, total={total_str}, size={size_str}")
 
-            with open(STATUS_FILE, "w") as f:
-                f.write("\n".join(lines) + "\n")
+            write_shared(STATUS_FILE, "\n".join(lines) + "\n")
         except OSError as e:
-            dbg(f"Failed to write status file: {e}")
+            dbg(f"Failed to write status file (the previous one kept): {e}")
 
     def print_summary(self) -> None:
         """Print human-readable status to stderr (for SIGUSR1)."""
@@ -2704,10 +2704,7 @@ class BatchStatus:
             return
         new = ["state=finished" if ln.startswith("state=") else ln for ln in old if not ln.startswith("stop=")]
         dbg(f"clear_stop: {STATUS_FILE} without its stop= line")
-        tmp = f"{STATUS_FILE}.tmp"
-        with open(tmp, "w") as f:
-            f.write("\n".join(new) + "\n")
-        os.replace(tmp, STATUS_FILE)
+        write_shared(STATUS_FILE, "\n".join(new) + "\n")
 
     @staticmethod
     def read_file() -> dict[str, str]:
@@ -7694,6 +7691,103 @@ class TestBatchStatusFmtElapsed(unittest.TestCase):
 
     def test_hours(self) -> None:
         self.assertEqual(BatchStatus.fmt_elapsed(3661), "1h 01m 01s")
+
+
+class TestStatusFileWrite(unittest.TestCase):
+    """STATUS_FILE is replaced whole (write_shared): `_write_file` truncated it
+    with open('w') first, so a write cut mid-way left half a status file, and
+    `clear_stop`'s temp+replace synced neither the file nor the folder."""
+
+    OLD: Final = "state=stopped\nmode=batch\nstop=121 U 7\n"
+
+    def _status(self) -> str:
+        from unittest import mock
+        folder = os.path.join(scratch(), "status-dir")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "status")
+        with open(path, "w") as f:
+            f.write(self.OLD)
+        p = mock.patch.object(sys.modules[__name__], "STATUS_FILE", path)
+        p.start()
+        self.addCleanup(p.stop)
+        return path
+
+    @staticmethod
+    def _cut(path: str) -> Any:
+        """A patch under which a file opened for writing in PATH's folder (by
+        its path, or by an fd as os.fdopen does) takes half of a write, then
+        raises ENOSPC: a write cut mid-way."""
+        import builtins, contextlib, io
+        from unittest import mock
+        real = io.open
+        folder = os.path.dirname(path)
+
+        class Cut:
+            def __init__(self, f: Any) -> None:
+                self.f = f
+
+            def write(self, text: str) -> int:
+                self.f.write(text[:len(text) // 2])
+                self.f.flush()
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+            def __enter__(self) -> Cut:
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                self.f.close()
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self.f, name)
+
+        def cut_open(file: Any, mode: str = "r", *a: Any, **k: Any) -> Any:
+            f = real(file, mode, *a, **k)
+            ours = isinstance(file, int) or os.path.dirname(os.path.abspath(str(file))) == folder
+            return Cut(f) if "w" in mode and ours else f
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(io, "open", cut_open))
+        stack.enter_context(mock.patch.object(builtins, "open", cut_open))
+        return stack
+
+    def test_a_a_status_write_cut_midway_keeps_the_previous_file_whole(self) -> None:
+        path = self._status()
+        b = BatchStatus("readdvd", "/Volumes/DVD", "/out", mode="batch", result_file=os.path.join(scratch(), "r"))
+        with self._cut(path):
+            b.update("running", disc_nr=8)
+        with open(path) as f:
+            self.assertEqual(f.read(), self.OLD)
+        self.assertEqual(os.listdir(os.path.dirname(path)), ["status"])
+        b.update("running", disc_nr=8)
+        self.assertEqual(BatchStatus.read_file()["disc_nr"], "8")
+
+    def test_b_a_clear_stop_cut_midway_keeps_the_stop_and_leaves_no_temp(self) -> None:
+        path = self._status()
+        with self._cut(path), self.assertRaises(OSError):
+            BatchStatus.clear_stop()
+        with open(path) as f:
+            self.assertEqual(f.read(), self.OLD)
+        self.assertEqual(os.listdir(os.path.dirname(path)), ["status"])
+
+    def test_c_each_status_write_syncs_the_file_and_its_folder(self) -> None:
+        from unittest import mock
+        path = self._status()
+        synced: list[str] = []
+        full: list[int] = []
+        real_fcntl = fcntl.fcntl
+
+        def fcntl_rec(fd: int, cmd: int, arg: int = 0) -> int:
+            if cmd == fcntl.F_FULLFSYNC:
+                full.append(fd)
+            return real_fcntl(fd, cmd, arg)
+
+        with mock.patch.object(sys.modules[__name__], "_fsync_dir", synced.append), \
+                mock.patch.object(fcntl, "fcntl", fcntl_rec):
+            BatchStatus.clear_stop()
+            self.assertEqual((len(full), synced), (1, [os.path.dirname(path)]))
+            BatchStatus("readdvd", "/Volumes/DVD", "/out", result_file=os.path.join(scratch(), "r")).update("running")
+            self.assertEqual((len(full), synced), (2, [os.path.dirname(path)] * 2))
+        self.assertEqual(BatchStatus.read_file()["state"], "running")
 
 
 class TestBatchStatusRecordDisc(unittest.TestCase):
