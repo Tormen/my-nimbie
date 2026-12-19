@@ -262,6 +262,7 @@ if os.path.realpath(sys.prefix) != os.path.realpath(VENV_DIR):
 import argparse
 import configparser
 import datetime
+import errno
 import fcntl
 import grp
 import pwd
@@ -1035,11 +1036,15 @@ def write_shared(path: str, text: str) -> None:
 
 def write_marker(m: Marker) -> None:
     """Write M as the marker (write_shared). One that names a motion is
-    written only while no stop is recorded (raise_recorded). A failure
-    raises its OSError, the old marker kept: the caller stops before its
-    motion."""
+    written only while no stop is recorded (raise_recorded) and, while this
+    process holds `run`, only while RUN_FILE is still the file it holds; a
+    HAND write without one is never suppressed (it records a disc that may
+    be held). A failure raises its OSError, the old marker kept: the caller
+    stops before its motion."""
     if m.motion is not None:
         raise_recorded()
+        if _RUN_FD is not None and not _run_file_is(_RUN_FD):
+            raise OSError(errno.ESTALE, f"{RUN_FILE} was removed or replaced while this run held it")
     dbg(f"write_marker: {MARKER_FILE}: {m.line()}")
     write_shared(MARKER_FILE, m.line() + "\n")
 
@@ -1067,6 +1072,220 @@ def marker_young(m: Marker | Unreadable, now: float) -> float | None:
     else:
         until = m.since + (PLACE_YOUNG_S if m.motion == "PLACE" else MOTION_YOUNG_S)
     return until if now < until else None
+
+
+# ---------------------------------------------------------------------------
+# The run lock: `run` in the cross-user folder, flock'ed by every verb that
+# opens USB or runs drutil or diskutil, for its process's lifetime
+# ---------------------------------------------------------------------------
+_RUN_FD: int | None = None   # `run`, held by lock_run; main's finally lets it go (release_run)
+_RUN_EX = False              # held LOCK_EX: this process wrote its content and empties it at exit
+
+
+@dataclasses.dataclass(frozen=True)
+class Holder:
+    """`run`'s content as its LOCK_EX holder writes it, `<pid> <user> <verb>
+    <since>`; "?" (pid None) for a field a content it has not written yet lacks."""
+    pid: int | None
+    user: str
+    verb: str
+    since: str    # local time, as the texts print it
+
+
+def parse_holder(content: str) -> Holder:
+    """CONTENT as lock_run writes it (the verb may hold a space:
+    `reset --sign-and-reset`)."""
+    words = content.split()
+    pid = int(words[0]) if words and words[0].isdigit() else None
+    user = words[1] if len(words) > 1 else "?"
+    full = len(words) > 3 and words[-1].isdigit()
+    verb = " ".join(words[2:-1]) if full else "?"
+    since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(words[-1]))) if full else "?"
+    return Holder(pid, user, verb, since)
+
+
+@dataclasses.dataclass(frozen=True)
+class RunRefusal:
+    """Why `run` was not locked: KIND, the line's EVIDENCE and NEXT (None:
+    N's table next), the SKIP status prints instead, and, for "held", the
+    holder's PID (refuse_run names it when it is stopped)."""
+    kind: Literal["held", "read-only", "replaced", "open"]
+    evidence: str
+    next: str | None
+    skip: str
+    pid: int | None = None
+
+
+def held_refusal(content: str) -> RunRefusal:
+    """The refusal beside the LOCK_EX holder whose content is CONTENT."""
+    h = parse_holder(content)
+    return RunRefusal("held", f"{h.verb} by {h.user} since {h.since}", f"wait, or `my-nimbie cancel` as {h.user}",
+                      f"a live run {'?' if h.pid is None else h.pid} ({h.verb})", h.pid)
+
+
+def _run_file_is(fd: int) -> bool:
+    """Whether RUN_FILE is still the file FD holds open: not removed or replaced."""
+    try:
+        st = os.stat(RUN_FILE)
+    except FileNotFoundError:
+        return False
+    held = os.fstat(fd)
+    return (st.st_dev, st.st_ino) == (held.st_dev, held.st_ino)
+
+
+def lock_run(verb: str) -> RunRefusal | None:
+    """Hold `run` (RUN_FILE) for this process's lifetime: flock LOCK_EX for a
+    verb that moves (LOCK_EX_VERBS; its content becomes `<pid> <user> <verb>
+    <since>`), LOCK_SH for one that opens USB or runs drutil or diskutil and
+    moves nothing (LOCK_SH_VERBS; it writes nothing), both LOCK_NB. None once
+    held; else why not, for refuse_run: another holder (run_holder names a
+    LOCK_EX one), a `run` replaced between its open and its flock, or one it
+    cannot open. The kernel drops the lock when the process dies, so no
+    stale lock exists, and `run` is never removed."""
+    global _RUN_FD, _RUN_EX
+    ex = verb in LOCK_EX_VERBS
+    kind = "LOCK_EX" if ex else "LOCK_SH"
+    try:
+        try:
+            fd = os.open(RUN_FILE, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o660)
+            os.fchmod(fd, 0o660)   # the umask may have cut the group's bits
+            dbg(f"lock_run: {RUN_FILE} created")
+        except FileExistsError:
+            fd = os.open(RUN_FILE, os.O_RDWR)
+    except OSError as e:
+        dbg(f"lock_run: {RUN_FILE} not opened: {e.strerror}")
+        hint = ("the folder must be group-writable (the root command)"
+                if e.errno in (errno.EACCES, errno.EPERM) else None)
+        evidence = f"cannot open {RUN_FILE}: {e.strerror}"
+        return RunRefusal("open", evidence, hint, evidence)
+    try:
+        fcntl.flock(fd, (fcntl.LOCK_EX if ex else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        content = run_holder()
+        dbg(f"lock_run: {RUN_FILE} {kind} refused; LOCK_EX holder: {content!r}")
+        if content is not None:
+            return held_refusal(content)
+        return RunRefusal("read-only", "a read-only my-nimbie verb uses the device",
+                          "wait for it or end it (`pgrep -lf my-nimbie` lists the my-nimbie ones); one stopped by "
+                          "Ctrl-Z: `kill -CONT` on the pid `pgrep -lf my-nimbie` lists first, or `fg`; then the "
+                          "command again", "a read-only my-nimbie verb uses the device")
+    except OSError as e:
+        os.close(fd)
+        dbg(f"lock_run: {RUN_FILE} {kind} failed: {e.strerror}")
+        evidence = f"cannot lock {RUN_FILE}: {e.strerror}"
+        return RunRefusal("open", evidence, None, evidence)
+    if not _run_file_is(fd):
+        os.close(fd)
+        dbg(f"lock_run: {RUN_FILE} replaced between its open and its flock")
+        evidence = f"{RUN_FILE} was replaced while this verb opened it"
+        return RunRefusal("replaced", evidence, "the command again", evidence)
+    _RUN_FD, _RUN_EX = fd, ex   # pyright: ignore[reportConstantRedefinition]
+    if not ex:
+        dbg(f"lock_run: {RUN_FILE} locked LOCK_SH")
+        return None
+    content = f"{os.getpid()} {pwd.getpwuid(os.getuid()).pw_name} {verb} {int(time.time())}"
+    try:
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, (content + "\n").encode(), 0)
+    except OSError as e:   # the lock is held all the same; the refusals beside it read "?"
+        dbg(f"lock_run: {RUN_FILE} locked LOCK_EX, its content not written: {e.strerror}")
+        return None
+    dbg(f"lock_run: {RUN_FILE} locked LOCK_EX: {content}")
+    return None
+
+
+def release_run() -> None:
+    """Let `run` go (main's finally; new_scratch's safety net): a LOCK_EX
+    holder empties its content first; the close drops the lock. It logs
+    nothing: it runs after a stop line, which prints last."""
+    global _RUN_FD, _RUN_EX
+    fd, ex = _RUN_FD, _RUN_EX
+    if fd is None:
+        return
+    _RUN_FD, _RUN_EX = None, False   # pyright: ignore[reportConstantRedefinition]
+    try:
+        if ex:
+            os.ftruncate(fd, 0)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def run_holder() -> str | None:
+    """`run`'s content while a LOCK_EX holder holds it; None when nothing
+    does (no `run`, no holder, or LOCK_SH holders only). It tries LOCK_SH
+    with LOCK_NB on a fresh fd and lets it go at once, so it keeps no lock:
+    only a verb that holds none asks it (a second flock on a held fd would
+    convert that lock, flock(2)). A `run` it cannot open stops N."""
+    try:
+        fd = os.open(RUN_FILE, os.O_RDONLY)
+    except FileNotFoundError:
+        dbg(f"run_holder: no {RUN_FILE}: no holder")
+        return None
+    except OSError as e:
+        stop("091", "the run lock", Place("N", next="the folder must be group-writable (the root command)"
+                                          if e.errno in (errno.EACCES, errno.EPERM) else None),
+             f"cannot open {RUN_FILE}: {e.strerror}")
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            content = os.read(fd, 4096).decode("utf-8", "replace")
+            dbg(f"run_holder: {RUN_FILE} is held LOCK_EX: {content.strip()!r}")
+            return content
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        dbg(f"run_holder: {RUN_FILE}: no LOCK_EX holder")
+        return None
+    finally:
+        os.close(fd)
+
+
+def ps_lines(*args: str) -> list[str]:
+    """`ps ARGS`' stdout lines, the one owner of a ps call. For `-o ... -p
+    <pid>`, rc 1 with an empty stdout is no such process ([]; its stderr is
+    not read: /bin/ps writes "process id too large" there for a pid past
+    its range). Every other rc != 0, and no answer in 10 s, stops N: a ps
+    that failed is never read as "no process"."""
+    try:
+        r = run_tool("ps", *args, timeout=10)
+    except subprocess.TimeoutExpired:
+        failed = "no answer in 10 s"
+    else:
+        if r.returncode == 0:
+            return r.stdout.splitlines()
+        if r.returncode == 1 and not r.stdout.strip() and "-p" in args:
+            return []
+        first = ((r.stderr or r.stdout).strip().splitlines() or [""])[0]
+        failed = f"rc {r.returncode}, {first}"
+    stop("092", "the process list", Place("N"), f"ps failed: {failed}")
+
+
+def pid_stopped(pid: int) -> bool:
+    """Whether PID is stopped (Ctrl-Z, SIGSTOP): its `ps` state starts with T."""
+    lines = ps_lines("-o", "stat=", "-p", str(pid))
+    return bool(lines) and lines[0].strip().startswith("T")
+
+
+def refuse_run(verb: str, r: RunRefusal) -> str:
+    """VERB, whose `run` lock R refused, refuses N, each text its next; only
+    `status` never refuses: it gets the text its USB look is skipped for."""
+    if verb == "status":
+        dbg(f"refuse_run: status skips its USB look: {r.skip}")
+        return r.skip
+    if r.kind == "held":
+        nxt = r.next
+        if r.pid is not None and pid_stopped(r.pid):
+            nxt = (f"{nxt}; pid {r.pid} is stopped: `kill -CONT {r.pid}` lets it go on; "
+                   f"`cancel` reaches it only then")
+        stop("087", "the run lock", Place("N", next=nxt), r.evidence)
+    if r.kind == "read-only":
+        stop("088", "the run lock", Place("N", next=r.next), r.evidence)
+    if r.kind == "replaced":
+        stop("089", "the run lock", Place("N", next=r.next), r.evidence)
+    stop("090", "the run lock", Place("N", next=r.next), r.evidence)
+
 
 # ---------------------------------------------------------------------------
 # Globals
@@ -1608,8 +1827,8 @@ def cmd_pause(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, a
     try:
         with open(CMD_CHILD_PID_FILE) as f:
             child_pid = int(f.read().strip())
-        os.kill(child_pid, signal.SIGSTOP)
-        msg(f"  Running command (PID {child_pid}) suspended (SIGSTOP).")
+        os.killpg(child_pid, signal.SIGSTOP)   # the reader runs in its own session: its whole group
+        msg(f"  Running command (process group {child_pid}) suspended (SIGSTOP).")
     except FileNotFoundError:
         msg("  No active command process found — batch will pause before next disc.")
     except (ValueError, ProcessLookupError, OSError) as e:
@@ -1626,8 +1845,8 @@ def cmd_unpause(_nimbie: NimbieDevice | None, config: configparser.ConfigParser,
     try:
         with open(CMD_CHILD_PID_FILE) as f:
             child_pid = int(f.read().strip())
-        os.kill(child_pid, signal.SIGCONT)
-        msg(f"  Running command (PID {child_pid}) resumed (SIGCONT).")
+        os.killpg(child_pid, signal.SIGCONT)
+        msg(f"  Running command (process group {child_pid}) resumed (SIGCONT).")
     except FileNotFoundError:
         pass  # No active child — that's fine
     except (ValueError, ProcessLookupError, OSError) as e:
@@ -7036,16 +7255,20 @@ def _scratch_conf(s: str) -> str:
 
 def new_scratch() -> str:
     """A fresh <root>/<k>/ for the next test: bin/ with the default fakes,
-    tests/ (the user folder), my-nimbie/ (the cross-user folder), mnt/, out/ and
-    conf; test mode set to it, the state paths pointed into it, and the module
-    state put back to the runner's start values. Its path."""
+    tests/ (the user folder), my-nimbie/ (the cross-user folder, with an empty
+    `run`), mnt/, out/ and conf; test mode set to it, the state paths pointed
+    into it, and the module state put back to the runner's start values (a
+    `run` fd an in-process test left open closed). Its path."""
     global interrupted, dry_run, debug, verbose, deepdebug, _debug_log_fh, _STOP, _IN_RUN, _SKIP_DISCONNECT, _TEE_PROC
     root = _test_root
     assert root is not None, "new_scratch() runs under _run_tests"
     root.count += 1
     s = os.path.join(root.path, str(root.count))
+    release_run()   # a safety net: main's finally is the close the tests rely on
     for d in ("bin", "tests", "my-nimbie", "mnt", "out"):
         os.makedirs(os.path.join(s, d))
+    with open(os.path.join(s, "my-nimbie", "run"), "w"):
+        pass
     for name, body in _FAKE_TOOLS.items():
         write_fake_tool(s, name, body)
     with open(os.path.join(s, "conf"), "w") as f:
@@ -7554,6 +7777,28 @@ def _collector_blocked_case(argv: list[str]) -> None:
 _CHILD_CASES["collector-blocked"] = _collector_blocked_case
 
 
+def _held_case(argv: list[str]) -> None:
+    """main with ARGV on a FakeDev whose first read (connect's drain, or
+    probe's reply) blocks on the FIFO <scratch>/release: the child opens it
+    for reading only after its flock, so the parent knows `run` is held once
+    its O_NONBLOCK open of the FIFO succeeds; a line there lets it go on, and
+    load_disc then errs 999."""
+    from unittest import mock
+    s = scratch()
+    dev = FakeDev()
+    dev.queue.append(FakeRead(b"", block=True))
+
+    def load(*_a: object) -> NoReturn:
+        err("999", "the test's load_disc")
+
+    sys.argv = ["my-nimbie", "--config", os.path.join(s, "conf"), *argv]
+    with fake_usb(dev), mock.patch.object(NimbieDevice, "load_disc", load):
+        main()
+
+
+_CHILD_CASES["held"] = _held_case
+
+
 def _read_lines(path: str) -> list[str]:
     """PATH's lines, none when it does not exist."""
     try:
@@ -8056,7 +8301,8 @@ class TestMarkerFile(unittest.TestCase):
         with mock.patch.object(os, "replace", fails), self.assertRaises(OSError):
             write_marker(self._m(motion="LIFT"))
         self.assertEqual(read_marker(), old)
-        self.assertEqual(os.listdir(os.path.dirname(MARKER_FILE)), ["disc-in-mechanism"])
+        self.assertEqual([x for x in os.listdir(os.path.dirname(MARKER_FILE)) if x.startswith(".disc-in-mechanism.")],
+                         [])
 
     def test_marker_young(self) -> None:
         now = 10_000.0
@@ -8090,6 +8336,7 @@ class TestMarkerFile(unittest.TestCase):
 
     def test_a_missing_folder_stops_load_with_the_root_command(self) -> None:
         s = scratch()
+        os.unlink(RUN_FILE)
         os.rmdir(os.path.join(s, "my-nimbie"))
         rc, out = TestNoPowerCycle._main(["load"], FakeDev())   # pyright: ignore[reportPrivateUsage]
         self.assertEqual(rc, 1, out)
@@ -8100,6 +8347,7 @@ class TestMarkerFile(unittest.TestCase):
 
     def test_a_missing_folder_skips_status_usb_look(self) -> None:
         s = scratch()
+        os.unlink(RUN_FILE)
         os.rmdir(os.path.join(s, "my-nimbie"))
         with open(STATUS_FILE, "w") as f:
             f.write("mode=batch\nstate=finished\npid=99999999\n")
@@ -8231,6 +8479,310 @@ cat '{pid_file}' > '{s}/pid-content'
         self.assertEqual(cast(Marker, got).since, m.since)
         self.assertTrue(cast(Marker, got).looked)
         self.assertEqual(len(set(TABLE_CELLS)), 51)
+
+
+class TestRunLock(unittest.TestCase):
+    """`run`, the one lock of every verb that opens USB or runs drutil or
+    diskutil: LOCK_EX for a verb that moves, LOCK_SH for one that does not.
+    Beside a live run a verb refuses N, naming its holder, and status skips
+    its USB look; cancel and the pause answers reach only a run that holds
+    it; a pid in `run` without its lock is no run."""
+
+    ME: Final = pwd.getpwuid(os.getuid()).pw_name
+    SINCE: Final = r"since \d{4}-\d\d-\d\d \d\d:\d\d:\d\d"
+
+    def setUp(self) -> None:
+        self.held: list[tuple[subprocess.Popen[bytes], int]] = []
+
+    def tearDown(self) -> None:
+        for child, _fd in list(self.held):
+            self._end(child)
+
+    def _hold(self, *argv: str) -> subprocess.Popen[bytes]:
+        """Start the child case `held ARGV`; return once it holds `run`."""
+        import errno as errno_
+        s = scratch()
+        fifo = os.path.join(s, "release")
+        if not os.path.exists(fifo):
+            release_fifo(s)
+        child = start_child_case("held", *argv)
+        deadline = _real_monotonic() + 10
+        while True:
+            try:
+                fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                break
+            except OSError as e:
+                if e.errno != errno_.ENXIO:
+                    raise
+                if child.poll() is not None or _real_monotonic() > deadline:
+                    child.kill()
+                    child.wait(10)
+                    self.fail(f"the held child never opened its FIFO: {child_output(s)}")
+                _real_sleep(0.05)
+        self.held.append((child, fd))
+        return child
+
+    def _end(self, child: subprocess.Popen[bytes]) -> None:
+        """SIGKILL CHILD's group and wait for it; close its FIFO end."""
+        for c, fd in list(self.held):
+            if c is child:
+                if child.poll() is None:
+                    os.killpg(child.pid, signal.SIGKILL)
+                child.wait(10)
+                os.close(fd)
+                self.held.remove((c, fd))
+
+    @staticmethod
+    def _main(argv: list[str], dev: FakeDev | None = None) -> tuple[int, str]:
+        """main in-process on ARGV (TestNoPowerCycle._main), load_disc erring 999."""
+        from unittest import mock
+
+        def load(*_a: object) -> NoReturn:
+            err("999", "the test's load_disc")
+
+        with mock.patch.object(NimbieDevice, "load_disc", load):
+            return TestNoPowerCycle._main(argv, *([] if dev is None else [dev]))   # pyright: ignore[reportPrivateUsage]
+
+    def _load_runs(self) -> None:
+        """An in-process `load` is not refused: it reaches the test's load_disc."""
+        rc, out = self._main(["load"], FakeDev())
+        self.assertIn("ERROR 999 [1]: the test's load_disc", out)
+        self.assertNotIn("stopped at the run lock", out)
+        self.assertEqual(rc, 1, out)
+
+    def test_a_beside_a_held_load_every_verb_that_opens_usb_refuses_and_status_skips(self) -> None:
+        s = scratch()
+        child = self._hold("load")
+        with open(RUN_FILE) as f:
+            self.assertRegex(f.read(), rf"^{child.pid} {self.ME} load \d+\n$")
+        dev = FakeDev()
+        rc, out = self._main(["load"], dev)
+        self.assertEqual(dev.writes, [], out)
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r"ERROR 087 \[1\]: stopped at the run lock: nothing moved, nothing in hand; "
+                         rf"load by {self.ME} {self.SINCE}; next: wait, or `my-nimbie cancel` as {self.ME}\n")
+        for argv in (["probe", "--raw", "000043000000"], ["unmount"], ["close"], ["open"]):
+            dev = FakeDev()
+            rc, out = self._main(argv, dev)
+            self.assertEqual([c for c in calls(s) if c.startswith(("drutil", "diskutil"))], [], f"{argv}: {out}")
+            self.assertEqual(dev.writes, [], f"{argv}: {out}")
+            self.assertEqual(rc, 1, f"{argv}: {out}")
+            self.assertIn(f"ERROR 087 [1]: stopped at the run lock: nothing moved, nothing in hand; load by {self.ME}",
+                          out)
+        dev = FakeDev()
+        rc, out = self._main(["status"], dev)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"USB look skipped: a live run {child.pid} (load)", out)
+        self.assertEqual(dev.writes, [])
+
+    def test_b_beside_a_read_only_holder_a_mover_refuses_and_names_no_pid(self) -> None:
+        self._hold("probe", "--raw", "000043000000")
+        dev = FakeDev()
+        rc, out = self._main(["load"], dev)
+        self.assertEqual(rc, 1, out)
+        flat = " ".join(out.split())
+        self.assertIn("ERROR 088 [1]: stopped at the run lock: nothing moved, nothing in hand; "
+                      "a read-only my-nimbie verb uses the device; next: wait for it or end it", flat)
+        self.assertIn("`kill -CONT` on the pid `pgrep -lf my-nimbie` lists", flat)
+        self.assertNotIn("<pid>", out)
+        self.assertNotIn("my-nimbie cancel", out)
+        self.assertEqual(dev.writes, [])
+        with open(RUN_FILE) as f:
+            self.assertEqual(f.read(), "")   # a LOCK_SH holder writes nothing
+
+    def test_c_a_killed_holder_holds_nothing_and_its_content_names_no_cancel(self) -> None:
+        child = self._hold("load")
+        self._end(child)
+        with open(RUN_FILE) as f:
+            self.assertRegex(f.read(), rf"^{child.pid} {self.ME} load \d+\n$")   # left by the SIGKILLed holder
+        self._hold("probe", "--raw", "000043000000")
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("a read-only my-nimbie verb uses the device", out)
+        self.assertNotIn("my-nimbie cancel", out)
+        for c, _fd in list(self.held):
+            self._end(c)
+        self._load_runs()
+
+    def test_d_a_stopped_holder_is_named_with_kill_cont(self) -> None:
+        child = self._hold("load")
+        os.killpg(child.pid, signal.SIGSTOP)
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"next: wait, or `my-nimbie cancel` as {self.ME}; pid {child.pid} is stopped: "
+                      f"`kill -CONT {child.pid}` lets it go on; `cancel` reaches it only then", out)
+
+    def test_e_cancel_signals_the_holder_and_without_one_is_064(self) -> None:
+        child = self._hold("load")
+        rc, out = self._main(["cancel"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"Sent SIGINT to PID {child.pid} (load by {self.ME} ", out)
+        self.assertEqual(child.wait(10), 130, child_output(scratch()))
+        self._end(child)
+        rc, out = self._main(["cancel"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 064 [1]: no running 2.4 run (nothing holds the lock)", out)
+        os.unlink(RUN_FILE)   # no `run` at all: no holder either
+        rc, out = self._main(["cancel"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 064 [1]: no running 2.4 run (nothing holds the lock)", out)
+
+    def test_f_a_dry_load_beside_a_holder_is_refused_and_writes_nothing(self) -> None:
+        self._hold("load")
+        with open(RUN_FILE) as f:
+            before = f.read()
+        dev = FakeDev()
+        rc, out = self._main(["--dry", "load"], dev)
+        self.assertEqual(dev.writes, [], out)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 087 [1]: stopped at the run lock", out)
+        with open(RUN_FILE) as f:
+            self.assertEqual(f.read(), before)
+
+    def test_g_status_after_a_crash_beside_a_live_run_skips_usb(self) -> None:
+        child = self._hold("load")
+        with open(STATUS_FILE, "w") as f:
+            f.write("mode=batch\nstate=running\npid=99999999\ndisc_nr=3\ncurrent=reading\n")
+        dev = FakeDev()
+        rc, out = self._main(["status"], dev)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"USB look skipped: a live run {child.pid} (load)", out)
+        self.assertNotIn("unplug", out)
+        self.assertEqual(dev.writes, [])
+
+    def test_h_a_pause_answer_reaches_only_the_paused_run_that_holds_run(self) -> None:
+        def paused(pid: int) -> None:
+            with open(STATUS_FILE, "w") as f:
+                f.write(f"mode=batch\nstate=PAUSED — command failed, waiting for: accept / reject / retry\n"
+                        f"pid={pid}\n")
+
+        paused(99999999)
+        for verb in ("accept", "retry", "stop"):
+            rc, out = self._main([verb])
+            self.assertEqual(rc, 1, out)
+            self.assertIn("ERROR 095 [1]: stopped at the pause answer: nothing moved, nothing in hand; the paused "
+                          "run 99999999 is not a running 2.4 run (it holds no lock); next: `my-nimbie status` shows "
+                          "where the disc is", out)
+            self.assertFalse(os.path.exists(COMMAND_FILE))
+        child = self._hold("load")
+        rc, out = self._main(["stop"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 095 [1]", out)
+        self.assertFalse(os.path.exists(COMMAND_FILE))
+        paused(child.pid)
+        rc, out = self._main(["stop"])
+        self.assertEqual(rc, 0, out)
+        with open(COMMAND_FILE) as f:
+            self.assertEqual(f.read(), "stop\n")
+
+    def test_i_a_pid_in_run_without_its_lock_is_no_run(self) -> None:
+        sleeper = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
+        try:
+            def content() -> None:
+                with open(RUN_FILE, "w") as f:
+                    f.write(f"{sleeper.pid} {self.ME} load {int(time.time())}\n")
+
+            content()
+            self._load_runs()
+            content()
+            rc, out = self._main(["cancel"])
+            self.assertEqual(rc, 1, out)
+            self.assertIn("ERROR 064 [1]", out)
+            self.assertIsNone(sleeper.poll())   # no signal sent
+        finally:
+            sleeper.kill()
+            sleeper.wait(10)
+
+    def test_j_a_run_replaced_while_it_was_opened_refuses(self) -> None:
+        from unittest import mock
+        real = fcntl.flock
+
+        def replacing(fd: int, op: int) -> None:
+            new = RUN_FILE + ".new"
+            with open(new, "w"):
+                pass
+            os.replace(new, RUN_FILE)
+            real(fd, op)
+
+        dev = FakeDev()
+        with mock.patch.object(fcntl, "flock", replacing):
+            rc, out = self._main(["load"], dev)
+        self.assertEqual(dev.writes, [], out)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"ERROR 089 [1]: stopped at the run lock: nothing moved, nothing in hand; {RUN_FILE} was "
+                      f"replaced while this verb opened it; next: the command again", out)
+
+    def test_k_a_run_removed_under_the_held_fd_fails_a_motion_marker_write(self) -> None:
+        self.assertIsNone(lock_run("load"))
+        try:
+            old = Marker(7, 1000, "HAND", "-", 4242)
+            write_marker(old)
+            os.unlink(RUN_FILE)
+            with self.assertRaises(OSError) as cm:
+                write_marker(Marker(7, 1000, "LIFT", "000101100", 4242, motion="LIFT"))
+            self.assertIn(f"{RUN_FILE} was removed or replaced while this run held it", str(cm.exception))
+            self.assertEqual(read_marker(), old)
+            hand = Marker(None, 1001, "HAND", "-", 4242, why="seen")
+            write_marker(hand)   # a HAND write without motion is never suppressed
+            self.assertEqual(read_marker(), hand)
+        finally:
+            release_run()
+
+    def test_l_a_run_it_cannot_open_refuses(self) -> None:
+        os.chmod(RUN_FILE, 0)
+        if os.access(RUN_FILE, os.R_OK):
+            self.skipTest("running as root: mode 000 is still readable")
+        dev = FakeDev()
+        rc, out = self._main(["load"], dev)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"ERROR 090 [1]: stopped at the run lock: nothing moved, nothing in hand; cannot open "
+                      f"{RUN_FILE}: Permission denied; next: the folder must be group-writable (the root command)",
+                      out)
+        self.assertEqual(dev.writes, [])
+
+    def test_m_two_loads_in_one_process_each_lock_and_let_go(self) -> None:
+        self._load_runs()
+        self._load_runs()
+        with open(RUN_FILE) as f:
+            self.assertEqual(f.read(), "")   # emptied at the end
+
+    def test_n_ps_lines(self) -> None:
+        import contextlib, io
+        s = scratch()
+        self.assertEqual(ps_lines("-o", "command=", "-p", "99999999"), [])   # /bin/ps: rc 1, stderr only
+        write_fake_tool(s, "ps", 'echo "ps: error"; exit 1\n')
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(Stopped) as cm:
+            ps_lines("-o", "stat=", "-p", "1")
+        self.assertEqual(cm.exception.stop.code, "092")
+        self.assertIn("ps failed: rc 1, ps: error", cm.exception.stop.line())
+
+    def test_o_pause_and_unpause_signal_the_readers_group(self) -> None:
+        s = scratch()
+        gc = os.path.join(s, "grandchild")
+        reader = subprocess.Popen(["/bin/dash", "-c", f"/bin/sleep 30 & echo $! > '{gc}'; wait"],
+                                  start_new_session=True)
+        try:
+            deadline = _real_monotonic() + 10
+            while not (os.path.exists(gc) and os.path.getsize(gc)):
+                self.assertLess(_real_monotonic(), deadline)
+                _real_sleep(0.05)
+            with open(gc) as f:
+                sleeper = int(f.read())
+            with open(CMD_CHILD_PID_FILE, "w") as f:
+                f.write(f"{reader.pid}\n")
+
+            def state() -> str:
+                return ps_lines("-o", "stat=", "-p", str(sleeper))[0].strip()
+
+            rc, out = self._main(["pause"])
+            self.assertEqual(rc, 0, out)
+            self.assertTrue(state().startswith("T"), out)   # the reader's group, not its first pid only
+            rc, out = self._main(["unpause"])
+            self.assertEqual(rc, 0, out)
+            self.assertFalse(state().startswith("T"), out)
+        finally:
+            os.killpg(reader.pid, signal.SIGKILL)
+            reader.wait(10)
 
 
 class TestNoVenvNeeded(unittest.TestCase):
@@ -9733,7 +10285,8 @@ class TestDebugCalls(unittest.TestCase):
                     "run_command",
                     "stop_collector",
                     "check_write", "NimbieDevice._send_command",
-                    "write_marker", "remove_marker")
+                    "write_marker", "remove_marker",
+                    "lock_run", "run_holder")
 
     def test_each_listed_unit_calls_dbg(self) -> None:
         import ast
@@ -10593,9 +11146,11 @@ Alias for 'my-nimbie unpause'. Resume a batch/next paused with 'my-nimbie pause'
                         formatter_class=_NimbieFormatter,
                         help=argparse.SUPPRESS,
                         description="""\
-Cancel a running batch/next job by sending SIGINT to its process.
+Cancel the running run by sending SIGINT to its process.
 
-Reads the PID from the status file and sends SIGINT (same as CTRL+C).
+Sends SIGINT (same as CTRL+C) to the verb that holds the run lock (`run`,
+in the folder every user shares), when it is this user's; another user's
+run: `my-nimbie cancel` as that user. Nothing holds the lock: ERROR 064.
 The job will finish its current disc operation cleanly (accept or reject),
 write a final summary, and exit.
 
@@ -11032,23 +11587,27 @@ def _main() -> None:
         cmd_config(None, config, args)
         return
 
-    # Cancel command: send SIGINT to running batch/next process
+    # Cancel: SIGINT to the run that holds `run` LOCK_EX (run_holder), of this user
     if args.command == "cancel":
-        sf = BatchStatus.read_file()
-        if not sf or sf.get("state") in TERMINAL_STATES:
-            err("064", "No running batch/next process to cancel.\n\n"
-                "  There is no active batch or next process.")
-        pid_str = sf.get("pid")
-        if not pid_str:
-            err("065", "No PID in status file — cannot cancel.")
-        pid = int(pid_str)
+        content = run_holder()
+        if content is None:
+            err("064", "no running 2.4 run (nothing holds the lock)")
+        h = parse_holder(content)
+        me = pwd.getpwuid(os.getuid()).pw_name
+        if h.user != me:
+            stop("093", "cancel", Place("N", next=f"run `my-nimbie cancel` as {h.user}"),
+                 f"{h.verb} by {h.user} since {h.since}")
+        if h.pid is None:
+            stop("094", "cancel", Place("N", next="the command again"),
+                 f"{RUN_FILE} is held but names no pid yet ({content.strip()!r})")
+        if pid_stopped(h.pid):
+            msg(f"  pid {h.pid} is stopped: `kill -CONT {h.pid}` lets it go on; `cancel` reaches it only then")
         try:
-            os.kill(pid, 0)  # check if alive
-        except OSError:
-            err("066", f"Process {pid} is not running (already dead).\n\n"
-                f"  Run 'my-nimbie status' to see crash details.")
-        os.kill(pid, signal.SIGINT)
-        msg(f"Sent SIGINT to PID {pid} — batch/next should stop gracefully; "
+            os.kill(h.pid, signal.SIGINT)
+        except ProcessLookupError:
+            msg(f"  pid {h.pid} ({h.verb}) ended before its SIGINT: nothing to cancel")
+            return
+        msg(f"Sent SIGINT to PID {h.pid} ({h.verb} by {h.user} since {h.since}) — it stops gracefully; "
             f"a running reader is ended by the run itself.")
         return
 
@@ -11064,6 +11623,12 @@ def _main() -> None:
     if args.command in ("accept", "retry", "stop"):
         sf = BatchStatus.read_file()
         if sf and "PAUSED" in sf.get("state", ""):
+            # only to a paused run that still holds `run` LOCK_EX, under STATUS_FILE's pid
+            content = run_holder()
+            paused = sf.get("pid", "?")
+            if content is None or str(parse_holder(content).pid) != paused:
+                stop("095", "the pause answer", Place("N", next="`my-nimbie status` shows where the disc is"),
+                     f"the paused run {paused} is not a running 2.4 run (it holds no lock)")
             _send_pause_command(args.command)
         else:
             err("067", f"No paused batch/next process found.\n\n"
@@ -11090,96 +11655,112 @@ def _main() -> None:
                     f"machine shares.  As root, once:\n\n    {root_command}")
             folder_skip = f"{folder} is missing: as root, {root_command}"
 
-    # Unmount command: no USB needed
-    if args.command == "unmount":
-        cmd_unmount(None, config, args)
-        return
-
-    # Status command: check for bootloader mode first — show that instead of failing to connect
-    if args.command == "status" and folder_skip is None:
-        try:
-            if usb_find(BL_VID, BL_PID) is not None:
-                cmd_status(None, config, args)
-                return
-        except Exception:
-            pass
-
-    # Status command: try reading status file first, only connect if no batch running
-    if args.command == "status":
-        sf = BatchStatus.read_file()
-        if sf and sf.get("state") not in TERMINAL_STATES:
-            # Check if process is still alive
-            pid_str = sf.get("pid")
-            process_alive = False
-            if pid_str:
-                try:
-                    os.kill(int(pid_str), 0)
-                    process_alive = True
-                except (OSError, ValueError):
-                    pass
-            if process_alive:
-                # Batch/next is running — show status from file, don't grab USB
-                cmd_status(None, config, args)
-                return
-        if folder_skip is not None:
-            cmd_status(None, config, args, skip=folder_skip)
-            return
-        crashed = bool(sf) and sf.get("state") not in TERMINAL_STATES
-        # Idle or crashed: a failed look is no exit 021; after a crash, a failed
-        # query too shows the status without hardware
-        nimbie, skip = _status_look(config)
-        if nimbie is None:
-            cmd_status(None, config, args, skip=skip)
-            return
-        try:
-            cmd_status(nimbie, config, args)
-        except (SystemExit, Exception) as e:
-            if not crashed:
-                raise
-            cmd_status(None, config, args, skip=_look_failed(e))
-        finally:
-            nimbie.disconnect()
-        return
-
-    # reset command handles its own USB (may talk to bootloader, not normal Nimbie)
-    if args.command == "reset":
-        cmd_reset(None, config, args)
-        return
-
-    # monitor command manages its own connection (waits for device to appear)
-    if args.command == "monitor":
-        cmd_monitor(None, config, args)
-        return
-
-    # probe command does its own raw USB connect
-    if args.command == "probe":
-        cmd_probe(None, config, args)
-        return
-
-    # Create device: the verbs that move
-    nimbie = _make_device(config, "run")
-
-    # Connect
-    nimbie.connect()
+    # The run lock (lock_run), held from here to the end of the dispatch; beside
+    # a live run a verb refuses and status skips its USB look (refuse_run)
+    skip = folder_skip
+    verb = lock_verb(args)
+    if skip is None and verb in LOCK_EX_VERBS | LOCK_SH_VERBS:
+        if dry_run:   # --dry takes no lock and creates nothing: it asks run_holder
+            content = run_holder()
+            refusal = None if content is None else held_refusal(content)
+        else:
+            refusal = lock_run(verb)
+        if refusal is not None:
+            skip = refuse_run(verb, refusal)
 
     try:
-        commands = {
-            "load":       cmd_load,
-            "eject":      cmd_eject,
-            "reject":     cmd_reject,
-            "status":     cmd_status,
-            "next":       cmd_next,
-            "batch":      cmd_batch,
-            "monitor":    cmd_monitor,
-            "open-tray":  cmd_open_tray,
-            "open":       cmd_open_tray,
-            "close-tray": cmd_close_tray,
-            "close":      cmd_close_tray,
-        }
-        commands[args.command](nimbie, config, args)
+        # Unmount command: no USB needed
+        if args.command == "unmount":
+            cmd_unmount(None, config, args)
+            return
+
+        # Status command: check for bootloader mode first — show that instead of failing to connect
+        if args.command == "status" and skip is None:
+            try:
+                if usb_find(BL_VID, BL_PID) is not None:
+                    cmd_status(None, config, args)
+                    return
+            except Exception:
+                pass
+
+        # Status command: try reading status file first, only connect if no batch running
+        if args.command == "status":
+            sf = BatchStatus.read_file()
+            if sf and sf.get("state") not in TERMINAL_STATES:
+                # Check if process is still alive
+                pid_str = sf.get("pid")
+                process_alive = False
+                if pid_str:
+                    try:
+                        os.kill(int(pid_str), 0)
+                        process_alive = True
+                    except (OSError, ValueError):
+                        pass
+                if process_alive:
+                    # Batch/next is running — show status from file, don't grab USB
+                    cmd_status(None, config, args)
+                    return
+            if skip is not None:
+                cmd_status(None, config, args, skip=skip)
+                return
+            crashed = bool(sf) and sf.get("state") not in TERMINAL_STATES
+            # Idle or crashed: a failed look is no exit 021; after a crash, a failed
+            # query too shows the status without hardware
+            nimbie, skip = _status_look(config)
+            if nimbie is None:
+                cmd_status(None, config, args, skip=skip)
+                return
+            try:
+                cmd_status(nimbie, config, args)
+            except (SystemExit, Exception) as e:
+                if not crashed:
+                    raise
+                cmd_status(None, config, args, skip=_look_failed(e))
+            finally:
+                nimbie.disconnect()
+            return
+
+        # reset command handles its own USB (may talk to bootloader, not normal Nimbie)
+        if args.command == "reset":
+            cmd_reset(None, config, args)
+            return
+
+        # monitor reads files only: no USB, no lock
+        if args.command == "monitor":
+            cmd_monitor(None, config, args)
+            return
+
+        # probe command does its own raw USB connect
+        if args.command == "probe":
+            cmd_probe(None, config, args)
+            return
+
+        # Create device: the verbs that move
+        nimbie = _make_device(config, "run")
+
+        # Connect
+        nimbie.connect()
+
+        try:
+            commands = {
+                "load":       cmd_load,
+                "eject":      cmd_eject,
+                "reject":     cmd_reject,
+                "status":     cmd_status,
+                "next":       cmd_next,
+                "batch":      cmd_batch,
+                "monitor":    cmd_monitor,
+                "open-tray":  cmd_open_tray,
+                "open":       cmd_open_tray,
+                "close-tray": cmd_close_tray,
+                "close":      cmd_close_tray,
+            }
+            commands[args.command](nimbie, config, args)
+        finally:
+            if not _SKIP_DISCONNECT:   # a collector's read may be in flight: nothing is closed under it
+                nimbie.disconnect()
     finally:
-        if not _SKIP_DISCONNECT:   # a collector's read may be in flight: nothing is closed under it
-            nimbie.disconnect()
+        release_run()
 
 
 def _look_failed(e: BaseException) -> str:

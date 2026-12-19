@@ -55,3 +55,11 @@ cmd_next	TestStop.test_s_a_threads_stop_after_the_last_write_stops_the_run_at_u	
 _exit_under_live_read	TestStop.test_t_a_tee_that_reads_to_its_eof_gets_the_stop_line	an end under a live read: the -L log lacked the stop line at the exit
 _exit_under_live_read	TestStop.test_t_a_tee_that_outlives_its_eof_is_not_waited_for	a tee that never ends kept the run from its exit
 cmd_next	TestStop.test_t_a_normal_end_under_a_live_read_warns_and_closes_nothing	a normal end under a live read: no warning, and the exit closed the device
+lock_run	TestRunLock.test_a_beside_a_held_load_every_verb_that_opens_usb_refuses_and_status_skips	held load: a second load, probe, unmount, close, open refused (ERROR 087); status skips its USB look
+run_holder	TestRunLock.test_b_beside_a_read_only_holder_a_mover_refuses_and_names_no_pid	held probe --raw: load refused as beside a read-only verb (ERROR 088), no pid, no cancel
+run_holder	TestRunLock.test_c_a_killed_holder_holds_nothing_and_its_content_names_no_cancel	a SIGKILLed held load: its content beside a held probe names no cancel; load then runs
+refuse_run	TestRunLock.test_d_a_stopped_holder_is_named_with_kill_cont	a SIGSTOPped held load: the refusal names kill -CONT <pid>
+main	TestRunLock.test_e_cancel_signals_the_holder_and_without_one_is_064	cancel beside a held load: SIGINT, rc 130; none: ERROR 064
+main	TestRunLock.test_f_a_dry_load_beside_a_holder_is_refused_and_writes_nothing	--dry load beside a held load: ERROR 087, nothing written
+main	TestRunLock.test_g_status_after_a_crash_beside_a_live_run_skips_usb	status, crashed STATUS_FILE, beside a held load: USB look skipped
+main	TestRunLock.test_h_a_pause_answer_reaches_only_the_paused_run_that_holds_run	accept/retry/stop: only to the paused run that holds run (ERROR 095 otherwise)

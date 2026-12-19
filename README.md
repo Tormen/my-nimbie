@@ -297,7 +297,8 @@ Every state file of a user lives in `$DATA_BASE_DIR/<user>/my-nimbie/` (mode 700
 the log (`-L`) is `$LOG_BASE_DIR/<user>/my-nimbie.log`. What every user shares, since
 there is one machine, lives in `$DATA_BASE_DIR/my-nimbie/` (mode 2770, the group of
 `$DATA_BASE_DIR`; see "Upgrading from 2.3"): `cmd-child.pid`, the running reader's
-pid, and `disc-in-mechanism` and `run`, which no verb uses yet. Both bases
+pid, `run`, the lock every verb that opens USB or runs `drutil` or `diskutil`
+holds (see "Monitoring"), and `disc-in-mechanism`, which no verb uses yet. Both bases
 come from `/LINKS/default/site.conf` (`DATA_BASE_DIR`, `LOG_BASE_DIR`); without it
 they are `/var/db` and `/var/log`. `<user>` is the user my-nimbie runs as.
 A missing `<base>/<user>` stops the run with ERROR 068 and the one root command that
@@ -373,6 +374,20 @@ nothing under the read and exits at once, and the kernel releases the interface.
 After a stop nothing is sent, by any thread: a stop in the
 status collector is raised by the run before its next USB write or `drutil tray`,
 and the collector writes nothing after a stop of the run.
+
+One verb uses the Nimbie at a time. Every verb that opens USB or runs `drutil` or
+`diskutil` holds `run` (see "State and log files") for its lifetime: one that moves
+(`load`, `next`, `batch`, `eject`, `reject`, `open-tray`, `close-tray`, `reset
+--sign-and-reset`) alone, the others (`status`, `reset`, `probe`, `unmount`) shared.
+Beside a run that moves, a second such verb refuses with ERROR 087, its line ending
+"load by <user> since <time>; next: wait, or `my-nimbie cancel` as <user>" (and,
+when that run is stopped by Ctrl-Z, "`kill -CONT <pid>` lets it go on"); beside a
+read-only verb, a verb that moves refuses with ERROR 088; `status` prints the status file and skips its USB look ("USB look
+skipped: a live run <pid> (<verb>)"). `--dry` takes no lock but refuses the same.
+`monitor` reads files only and holds no lock. `my-nimbie cancel` sends SIGINT to
+the run that holds `run`, when it is the invoking user's (ERROR 064 when nothing
+holds it); `accept`, `retry` and `stop` answer only a paused run that still holds
+it (ERROR 095 otherwise, no command written).
 
 Ctrl-C (or `my-nimbie cancel`, which sends SIGINT to the run) during a read
 ends the reader and leaves the disc in the closed drive: the reader runs in its
