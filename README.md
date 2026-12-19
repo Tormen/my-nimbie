@@ -128,7 +128,7 @@ my-nimbie batch readdvd --target-dir /Volumes/ext-data/
 | `reject` | (also) Tell a paused batch/next to reject the current disc |
 | `stop` | Tell a paused batch/next to reject the current disc and stop |
 | `cancel` | Cancel a running batch/next (sends SIGINT to the process) |
-| `reset` | Recover from error states (bootloader mode, stuck disc) |
+| `reset` | Show the device state; bootloader recovery |
 
 ### Global Options
 
@@ -160,6 +160,7 @@ my-nimbie batch readdvd --target-dir /Volumes/ext-data/
 
 | Option | Description |
 |--------|-------------|
+| (none) | Normal mode: prints the device state, moves nothing (to move a disc: `eject`, `reject`, `close-tray`). Bootloader mode: sends RESET_DEVICE, then power cycle |
 | `--exit-bootloader` | Exit Microchip PIC bootloader mode (requires power cycle) |
 | `--diagnostics` | Show device diagnostics (counters, timers, state, bootloader info) |
 
@@ -380,7 +381,7 @@ my-nimbie next --use-loaded   # Process the disc that is already loaded
 ### Nimbie in Bootloader Mode
 
 ```bash
-my-nimbie reset                     # Auto-detect and recover
+my-nimbie reset                     # Bootloader mode: sends RESET (normal mode: shows the state, moves nothing)
 my-nimbie reset --exit-bootloader   # Explicit bootloader exit
 # Then: power switch OFF, wait 5s, switch ON
 my-nimbie status                    # Verify recovery

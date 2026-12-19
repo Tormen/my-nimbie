@@ -178,7 +178,7 @@ _my-nimbie() {
         'continue:Resume a paused batch/next (alias for unpause)'
         'unmount:Unmount disc from optical drive'
         'cancel:Cancel running batch/next (sends SIGINT to the process)'
-        'reset:Recover Nimbie from error states (bootloader, stuck disc)'
+        'reset:Show the device state; bootloader recovery'
         'monitor:Start real-time status monitor (USB state + hardware polling)'
         'probe:Scan Nimbie USB command space for reverse-engineering'
     )
@@ -3956,7 +3956,7 @@ def _probe_init_scan(dev: UsbDevice) -> None:
         for label, resp in found_other:
             msg(f"    {label}: {resp}")
     if not found_init and not found_other:
-        msg("  Nothing new. Try: my-nimbie reset --usb-reset (USB re-enumeration may trigger init).")
+        msg("  Nothing new.")
 
 
 def _probe_scan_commands(dev: UsbDevice, start: int, end: int) -> dict[int, str]:
@@ -4040,7 +4040,9 @@ def _bl_require(bl_dev: UsbDevice | None) -> UsbDevice:
 
 
 def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, args: argparse.Namespace) -> None:
-    """Reset / recover the Nimbie from various error states."""
+    """Show the device state (normal mode) or recover it (bootloader mode)."""
+    if dry_run:
+        err("072", "reset talks to the device; it has no dry run", 2)
 
     # Step 1: Detect current state
     nimbie_dev = usb_find(NIMBIE_VID, NIMBIE_PID)
@@ -4207,30 +4209,6 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         msg("")
         msg("  After power cycle, the Nimbie should return to normal operation.")
         msg("  Verify with: my-nimbie status")
-        return
-
-    if args.usb_reset:
-        # USB device reset — causes the device to re-enumerate.
-        # The firmware may run its power-on init sequence (cam wheel homing spin) on re-enumeration.
-        dev = usb_find(NIMBIE_VID, NIMBIE_PID)
-        if not dev:
-            err("048", "Nimbie not found in normal mode.")
-        msg("Sending USB device reset (re-enumeration)...")
-        msg("  Watch the cam wheels — if firmware runs power-on init they should spin now.")
-        try:
-            usb_dev_reset(dev)
-        except Exception as e:
-            # reset() raises after the reset is sent — that's expected
-            msg(f"  (reset sent, device re-enumerating: {e})")
-        msg("")
-        msg("  Waiting 3 seconds for device to come back...")
-        time.sleep(3)
-        dev2 = usb_find(NIMBIE_VID, NIMBIE_PID)
-        if dev2:
-            msg("  Device re-enumerated successfully.")
-            msg("  Verify with: my-nimbie status")
-        else:
-            msg("  Device not yet visible — may still be enumerating. Try: my-nimbie status")
         return
 
     if args.diagnostics:
@@ -4430,58 +4408,20 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         return
 
     if nimbie_dev:
-        # Hardware reset: close tray, drop any held disc, cycle mechanism to home position.
-        # Based on archive/nimbiestatemachine/scripts/reset_hardware_advanced.py
-        msg("Nimbie is in normal mode — running hardware reset sequence...")
-        msg("  (closes tray, drops any held disc, cycles cam wheels to home position)")
+        # A disc is never moved here: only the user knows whether a held disc
+        # was read, and eject / reject / close-tray name what they move.
+        msg("Nimbie is in normal mode.")
+        msg("  In normal mode, without flags: prints the device state; moves nothing.")
         msg("")
         nimbie = NimbieDevice(NIMBIE_VID, NIMBIE_PID)
         nimbie.connect()
         try:
             state = nimbie.get_state()
-            bits = state["raw"]
-            disc_lifted  = state["disc_lifted"]
-            tray_out     = state["tray_out"]
-            disc_in_tray = state["disc_in_tray"]
-            msg(f"  State: bits={{{bits}}}  disc_lifted={disc_lifted}  tray_out={tray_out}  disc_in_tray={disc_in_tray}")
+            msg(f"  State: bits={{{state['raw']}}}  disc_lifted={state['disc_lifted']}  "
+                f"tray_out={state['tray_out']}  disc_in_tray={state['disc_in_tray']}")
             msg("")
-
-            # Step 1: drop any held disc
-            if disc_lifted:
-                msg("  Disc is in gripper — dropping to reject pile...")
-                if tray_out:
-                    msg("  Closing tray first...")
-                    nimbie.close_tray()
-                nimbie.reject_disc()
-                msg("  Disc dropped.")
-            elif tray_out:
-                msg("  Tray is open — closing...")
-                nimbie.close_tray()
-                msg("  Tray closed.")
-
-            # Step 2: unconditional REJECT attempt to cycle mechanism to home position.
-            # After REJECT the cam wheels return to their disengaged/home position.
-            # AT+S03 (dropper error — nothing to drop) is expected and suppressed.
-            msg("  Cycling cam wheels to home position (unconditional REJECT)...")
-            responses = nimbie.send_and_read(CMD_REJECT, "REJECT (home)", timeout=5000,
-                                              max_reads=5, wait_for_at=False)
-            at = nimbie.find_at_response(responses)
-            if at in (AT_OK, None):
-                time.sleep(1)
-                msg("  Cam wheels cycled — mechanism at home position.")
-            elif at == AT_DROPPER_ERR:
-                msg("  AT+S03 (no disc to drop) — mechanism homed anyway.")
-            else:
-                warn(f"  Unexpected response from REJECT (home): {at}")
-
-            # Final state
-            state2 = nimbie.get_state()
-            bits2 = state2["raw"]
-            msg("")
-            msg(f"  Final state: {{{bits2}}}  disc_lifted={state2['disc_lifted']}  tray_out={state2['tray_out']}")
-            msg("")
-            msg("  Hardware reset complete.")
-            msg("  Use 'my-nimbie reset --diagnostics' to view full device diagnostics.")
+            msg("  To move a disc: my-nimbie eject | reject | close-tray")
+            msg("  Full device diagnostics: my-nimbie reset --diagnostics")
         finally:
             nimbie.disconnect()
         return
@@ -7558,6 +7498,14 @@ class TestDryRunCommands(unittest.TestCase):
 
     COMMANDS = ("open-tray", "close-tray", "eject", "reject", "next", "status", "batch")
 
+    def test_dry_reset_is_refused_before_it_looks_for_a_device(self) -> None:
+        s = scratch()
+        r = subprocess.run([sys.executable, "-B", os.path.realpath(__file__), "--config", os.path.join(s, "conf"),
+                            "--dry", "reset"], capture_output=True, text=True, timeout=120, env=test_env(s))
+        self.assertEqual(r.returncode, 2, (r.stdout + r.stderr)[-600:])
+        self.assertIn("ERROR 072 [2]: reset talks to the device; it has no dry run", r.stderr)
+        self.assertEqual(_read_lines(os.path.join(s, "blocked")), [])
+
     def test_each_command_runs_without_an_exception(self) -> None:
         s = scratch()
         for c in self.COMMANDS:
@@ -7641,6 +7589,88 @@ class TestChildEnv(unittest.TestCase):
                         if not (isinstance(v, ast.Call) and isinstance(v.func, ast.Name) and v.func.id == "test_env"):
                             hits.append(f"line {v.lineno} in {cls.name}")
         self.assertEqual(hits, [], "env= must be test_env(...):\n  " + "\n  ".join(hits))
+
+
+class TestResetCommand(unittest.TestCase):
+    """`reset` without flags, in normal mode, prints the state and moves nothing:
+    it closed the tray, dropped a held disc and sent an unconditional REJECT;
+    and every `reset` died on args.usb_reset, a flag removed in 2.1.0."""
+
+    def test_without_a_device_each_reaches_its_error_not_a_traceback(self) -> None:
+        s = scratch()
+        for args, code in ((["reset", "--diagnostics"], "ERROR 049"), (["reset"], "ERROR 051")):
+            r = subprocess.run([sys.executable, "-B", os.path.realpath(__file__), "--config", os.path.join(s, "conf"),
+                                *args], capture_output=True, text=True, timeout=120, env=test_env(s))
+            both = r.stdout + r.stderr
+            self.assertNotIn("Traceback", both, args)
+            self.assertIn(code, r.stderr, f"{args}: {both[-600:]}")
+
+    def test_plain_reset_with_a_held_disc_and_the_tray_out_moves_nothing(self) -> None:
+        import contextlib, io
+        from unittest import mock
+        s = scratch()
+        with open(os.path.join(s, "tray"), "w") as f:
+            f.write("out\n")
+        dev = FakeDev(state="000010000")   # bit 4 disc_lifted; bit 5 tray_out from <scratch>/tray
+
+        def find(vid: int, _pid: int) -> UsbDevice | None:
+            return dev if vid == NIMBIE_VID else None
+
+        args = build_parser().parse_args(["reset"])
+        with FakeClock(), mock.patch.object(sys.modules[__name__], "usb_find", find), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            try:
+                cmd_reset(None, load_config(os.path.join(s, "conf")), args)
+            except SystemExit:
+                pass   # the writes below say what it did
+        self.assertTrue(dev.writes, "GET_STATE was not written")
+        self.assertEqual([w.hex() for w in dev.writes if w[2:4] != bytes((CMD_GET_STATE[0], 0))], [])
+        self.assertEqual([c for c in _read_lines(os.path.join(s, "calls")) if c.startswith("drutil")], [])
+        self.assertIn("moves nothing", out.getvalue())
+
+
+class TestNoStaleText(unittest.TestCase):
+    """No removed flag and no falsified phrase is left in README.md, the help, the
+    usage, the completion or the code (this class's own source aside)."""
+
+    REMOVED_FLAGS: list[tuple[str, str]] = []   # (verb, flag)
+    FALSIFIED: list[str] = ["--usb-reset", "drops any held disc"]
+
+    def _readme(self) -> str:
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "README.md")
+        if not os.path.isfile(path):
+            self.skipTest("no README.md beside the file (a deployed copy)")
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+
+    def test_no_falsified_phrase_anywhere(self) -> None:
+        import inspect
+        readme = self._readme()
+        with open(os.path.realpath(__file__), encoding="utf-8") as f:
+            source = f.read().replace(inspect.getsource(TestNoStaleText), "")
+        parser = build_parser()
+        helps = "\n".join([parser.format_help()] + [p.format_help() for p in subcommand_parsers(parser).values()])
+        texts = {"README.md": readme, "my-nimbie.py": source, "the help": helps}
+        hits = [f"{phrase!r} in {where}" for where, text in texts.items() for phrase in self.FALSIFIED
+                if " ".join(phrase.split()) in " ".join(text.split())]
+        self.assertEqual(hits, [])
+
+    def test_no_removed_flag_in_its_verb(self) -> None:
+        import inspect
+        readme = self._readme()
+        completion = inspect.getsource(_install_zsh_completions)
+        parsers = subcommand_parsers(build_parser())
+        hits: list[str] = []
+        for verb, flag in self.REMOVED_FLAGS:
+            word = re.compile(rf"(?<![\w-]){re.escape(flag)}(?![\w-])")
+            if word.search(parsers[verb].format_usage()):
+                hits.append(f"{verb} {flag}: in its parser")
+            block = re.search(rf"(?ms)^\s+{re.escape(verb)}\)\n(.*?);;", completion)
+            if block and word.search(block.group(1)):
+                hits.append(f"{verb} {flag}: in its completion block")
+            if any(verb in ln.split() and word.search(ln) for ln in readme.splitlines()):
+                hits.append(f"{verb} {flag}: in README.md")
+        self.assertEqual(hits, [])
 
 
 class TestRunTestsStatePaths(unittest.TestCase):
@@ -8208,7 +8238,7 @@ COMMANDS: (can also be used as --command)
     stop          Tell paused batch to reject disc and stop
 
   Hardware:
-    reset         Recover Nimbie from error states (bootloader, stuck disc)
+    reset         Show the device state; bootloader recovery
     probe         Scan USB command space (for reverse-engineering)
 """,
         epilog=f"""\
@@ -8498,7 +8528,7 @@ Detect and recover the Nimbie from various error states.
 
 Without flags, auto-detects the device state and recovers:
   - If in bootloader mode: sends RESET command (then you power cycle)
-  - If in normal mode: closes tray, drops any held disc, cycles cam wheels to home position
+  - In normal mode, without flags: prints the device state; moves nothing
 
 Standard recovery:
   --exit-bootloader     Send RESET_DEVICE (0x06) to bootloader, then power cycle
