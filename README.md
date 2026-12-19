@@ -305,7 +305,7 @@ the log (`-L`) is `$LOG_BASE_DIR/<user>/my-nimbie.log`. What every user shares, 
 there is one machine, lives in `$DATA_BASE_DIR/my-nimbie/` (mode 2770, the group of
 `$DATA_BASE_DIR`; see "Upgrading from 2.3"): `cmd-child.pid`, the running reader's
 pid, `run`, the lock every verb that opens USB or runs `drutil` or `diskutil`
-holds (see "Monitoring"), and `disc-in-mechanism`, the marker, which only `status` reads yet. Both bases
+holds (see "Monitoring"), and `disc-in-mechanism`, the marker (see "Monitoring"). Both bases
 come from `/LINKS/default/site.conf` (`DATA_BASE_DIR`, `LOG_BASE_DIR`); without it
 they are `/var/db` and `/var/log`. `<user>` is the user my-nimbie runs as.
 A missing `<base>/<user>` stops the run with ERROR 068 and the one root command that
@@ -406,6 +406,22 @@ reader to suspend (<why>)"), rc 0. Both act only on the invoking user's run (ERR
 099 otherwise). `status` prints the marker first, `marker <path>: #N since <t> at
 <step>`, followed by "; in flight: <verb> pid <P>" beside a live run, or by "; wait
 until <t>" while the motion it names may still run.
+
+A verb that opens USB reads the marker first. While its motion may still run (a
+PLACE 125 s, any other motion 36 s; an unreadable marker 125 s from its file's
+time) every such verb refuses with ERROR 101, "next: wait until <t>, then the
+command again"; `status` skips its USB look ("the marker is young until <t>") and
+`unmount` prints the marker line and goes on. A marker's time more than 5 s ahead
+of the clock is reset to now by a verb that moves, which says so; the others
+refuse with ERROR 102 ("a verb that moves (`my-nimbie close-tray`) resets it").
+An unreadable marker is replaced by a verb that moves with a HAND `#?` marker and
+ERROR 104, which names the look; its content is kept as
+`disc-in-mechanism.unreadable-<time>`. A read-only verb refuses it with ERROR 107.
+Beside any marker `load`, `next`, `batch`, `eject` and `reject` refuse with ERROR
+105; `open-tray` and `close-tray` go on. `reset --sign-and-reset` under a marker
+asks the look once (ERROR 106) and sends at the next call; it writes a HAND `#?`
+marker when there is none and marks the marker `motion=RESET` at its RESET_DEVICE,
+which the next verb's first state read ends.
 
 Ctrl-C (or `my-nimbie cancel`, which sends SIGINT to the run) during a read
 ends the reader and leaves the disc in the closed drive: the reader runs in its

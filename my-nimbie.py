@@ -1011,19 +1011,34 @@ def _fsync_dir(folder: str) -> None:
         os.close(fd)
 
 
-def write_shared(path: str, text: str) -> None:
-    """Replace PATH, a file of the cross-user folder, by TEXT: a temp file
-    beside it (mode 0660, so each user of the folder's group can replace
-    it), F_FULLFSYNC, os.replace, then a folder fsync. A failure raises its
-    OSError with the temp file removed and PATH as it was."""
-    folder = os.path.dirname(path)
-    fd, tmp = tempfile.mkstemp(dir=folder, prefix=f".{os.path.basename(path)}.")
+def shared_temp(path: str, text: str) -> str:
+    """A temp file beside PATH, a file of the cross-user folder, holding TEXT
+    (mode 0660, so each user of the folder's group can replace PATH by it;
+    F_FULLFSYNC): its path. A failure raises its OSError, the temp file
+    removed."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=f".{os.path.basename(path)}.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             os.fchmod(f.fileno(), 0o660)
             f.write(text)
             f.flush()
             fcntl.fcntl(f.fileno(), fcntl.F_FULLFSYNC)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return tmp
+
+
+def write_shared(path: str, text: str) -> None:
+    """Replace PATH, a file of the cross-user folder, by TEXT: shared_temp,
+    os.replace, then a folder fsync. A failure raises its OSError with the
+    temp file removed and PATH as it was."""
+    folder = os.path.dirname(path)
+    tmp = shared_temp(path, text)
+    try:
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -1550,6 +1565,232 @@ def live_check(verb: str) -> tuple[str | None, Live | None]:
             stop("097", "the reader check", Place("N", next=nxt), evidence)
         msg(f"  {evidence}: {nxt}")
     return None, None
+
+
+# ---------------------------------------------------------------------------
+# The marker rules: a verb that opens USB meets the marker before it does
+# ---------------------------------------------------------------------------
+AHEAD_S: Final = 5   # a marker's time more than this after now rests on another clock
+# The verbs a marker refuses (M; G for HAND); until S1.17 plain eject and reject move:
+MARKER_REFUSED_VERBS: Final = frozenset({"load", "next", "batch", "eject", "reject"})
+# --sign-and-reset's next for every stop after its enumeration check:
+SIGN_AND_RESET_NEXT: Final = ("the Nimbie stays in bootloader mode: fix what the line names, then `my-nimbie reset "
+                              "--sign-and-reset` again")
+# The unreadable marker's G, after its look: what the person runs then
+_REPLACED_THEN: Final = ("(hopper empty) `my-nimbie reset --check-gripper` (in bootloader mode: `my-nimbie reset "
+                         "--sign-and-reset` first, which keeps this marker)")
+
+
+def marker_time(m: Marker | Unreadable) -> float:
+    """M's time: its <since>, an unreadable marker's mtime."""
+    return m.mtime if isinstance(m, Unreadable) else m.since
+
+
+def marker_line(m: Marker | Unreadable, now: float, in_flight: str | None = None) -> str:
+    """The marker line status (and unmount, under a young or unreadable
+    marker) prints: `marker <path>: #N since <t> at <step>` (unreadable:
+    `marker <path>: unreadable (<c>)`), then "; in flight: <IN_FLIGHT>"
+    beside a live run, else the ahead text while its time lies ahead of
+    the clock, else "; wait until <t>" while it is young."""
+    if isinstance(m, Unreadable):
+        line = f"marker {MARKER_FILE}: unreadable ({m.content[:60]!r})"
+    else:
+        line = f"marker {MARKER_FILE}: #{'?' if m.nr is None else m.nr} since {local_time(m.since)} at {m.step}"
+    young = marker_young(m, now)
+    if in_flight is not None:
+        return f"{line}; in flight: {in_flight}"
+    if marker_time(m) > now + AHEAD_S:
+        return f"{line}; {ahead_text(m)[0]}: {ahead_text(m)[1]}"
+    if young is not None:
+        return f"{line}; wait until {local_time(young)}"
+    return line
+
+
+def ahead_text(m: Marker | Unreadable) -> tuple[str, str]:
+    """What a verb that cannot reset M's time says: its evidence and its next
+    (a <t> would rest on the other clock)."""
+    return (f"the marker's time ({local_time(marker_time(m))}) is ahead of the clock",
+            "a verb that moves (`my-nimbie close-tray`) resets it")
+
+
+def _marker_place(m: Marker | Unreadable, next: str | None = None) -> Place:
+    """M's own letter: G for a HAND marker, else M (an unreadable one too)."""
+    if isinstance(m, Unreadable):
+        return Place("M", next=next)
+    return Place("G" if m.step == "HAND" else "M", m.nr, next=next)
+
+
+def _reset_clock(m: Marker | Unreadable, now: float) -> Marker | Unreadable:
+    """M, whose time lies ahead of the clock, rewritten to NOW, the rest kept
+    (an unreadable one by os.utime, which needs write access to the file, not
+    its ownership); a rewrite that fails refuses M (103)."""
+    try:
+        if isinstance(m, Unreadable):
+            os.utime(MARKER_FILE, None)
+            new: Marker | Unreadable = Unreadable(m.content, now)
+        else:
+            new = dataclasses.replace(m, since=int(now))
+            write_marker(new)
+    except OSError as e:
+        try:
+            owner = user_name(os.lstat(MARKER_FILE).st_uid)
+        except OSError:
+            owner = "its owner"
+        dbg(f"marker rules: the clock rewrite of {MARKER_FILE} failed: {e.strerror}")
+        stop("103", "the marker", Place("M", None if isinstance(m, Unreadable) else m.nr,
+                                         next=f"`my-nimbie close-tray` as {owner} resets it"),
+             f"{ahead_text(m)[0]} and could not be reset ({e.strerror})")
+    dbg(f"marker rules: {MARKER_FILE}'s time {marker_time(m):.0f} rewritten to {now:.0f}")
+    msg(f"  the marker's time ({local_time(marker_time(m))}) was ahead of the clock; it now reads {local_time(now)}")
+    return new
+
+
+def _write_new(path: str, data: bytes) -> bool:
+    """Create PATH with DATA (O_EXCL, mode 0660, F_FULLFSYNC); False when it
+    exists already. A write that fails after the create removes PATH, so a
+    later attempt never takes a partial file for its own."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o660)
+    except FileExistsError:
+        return False
+    try:
+        try:
+            os.fchmod(fd, 0o660)
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+        finally:
+            os.close(fd)
+    except BaseException:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    return True
+
+
+def replace_unreadable(u: Unreadable, new: Marker) -> str:
+    """Replace the unreadable marker U by NEW so that the marker path is never
+    absent: NEW to a temp file (fsynced), U's content to
+    `<marker>.unreadable-<mtime>` (_write_new; there already: this file's
+    copy), then os.replace and a folder fsync. Returns the copy's path; a
+    step that fails raises its OSError with the temp file removed and U in
+    place."""
+    folder = os.path.dirname(MARKER_FILE)
+    copy = f"{MARKER_FILE}.unreadable-{int(u.mtime)}"
+    tmp = shared_temp(MARKER_FILE, new.line() + "\n")
+    try:
+        if not _write_new(copy, u.content.encode("utf-8", "replace")):
+            dbg(f"replace_unreadable: {copy} exists already: kept")
+        os.replace(tmp, MARKER_FILE)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    _fsync_dir(folder)
+    dbg(f"replace_unreadable: {MARKER_FILE}: {new.line()}; its content in {copy}")
+    return copy
+
+
+def marker_rules(verb: str) -> str | None:
+    """The marker rules for VERB, a verb of the lock sets, once the liveness
+    rule let it through: the clock rewrite, the age rule, the unreadable
+    marker's replacement, the marker refusal and --sign-and-reset's look, in
+    this order. A verb that would open USB refuses; `status` never refuses
+    and gets the reason its USB look is skipped (None: none); `unmount`, which
+    opens none, prints the marker line under a young or unreadable marker and
+    goes on. --dry writes nothing."""
+    m = read_marker()
+    if m is None:
+        return None
+    now = time.time()
+    mover = verb in LOCK_EX_VERBS
+    reports = verb in ("status", "unmount")
+    dbg(f"marker rules: {verb}: {MARKER_FILE}: "
+        f"{m.line() if isinstance(m, Marker) else 'unreadable ' + repr(m.content[:60])}; "
+        f"its age {now - marker_time(m):.0f} s")
+    if marker_time(m) > now + AHEAD_S:
+        if verb == "status":
+            return "the marker's time is ahead of the clock"
+        if verb == "unmount":
+            msg(marker_line(m, now))
+            return None
+        if not mover or dry_run:
+            evidence, nxt = ahead_text(m)
+            stop("102", "the marker", Place("M", None if isinstance(m, Unreadable) else m.nr, next=nxt), evidence)
+        m = _reset_clock(m, now)
+    young = marker_young(m, now)
+    if young is not None:
+        if verb == "status":
+            return f"the marker is young until {local_time(young)}"
+        if verb == "unmount":
+            msg(marker_line(m, now))
+            return None
+        stop("101", "the marker", Place("M", None if isinstance(m, Unreadable) else m.nr,
+                                         next=f"wait until {local_time(young)}, then the command again"),
+             "a motion may still run")
+    if isinstance(m, Unreadable):
+        c = repr(m.content[:60])
+        if reports:
+            if verb == "unmount":
+                msg(marker_line(m, now))
+            return "the marker is unreadable" if verb == "status" else None
+        if not mover:
+            stop("107", "the marker", Place("N", next="`my-nimbie close-tray` replaces it (it moves nothing then) and "
+                                                     "says what comes next; then the command again"),
+                 f"the marker file could not be read ({c})")
+        new = Marker(None, int(now), "HAND", "-", os.getpid(), why="replacement", looked=True)
+        head, _, look = look_text(new, _REPLACED_THEN).partition(": ")
+        if dry_run:
+            dbg(f"marker rules: --dry writes no replacement of {MARKER_FILE}")
+        else:
+            try:
+                copy = replace_unreadable(m, new)
+                look = f"{look}; its content ({c}) is kept as {copy}"
+            except OSError as e:
+                dbg(f"marker rules: the replacement of {MARKER_FILE} failed: {e.strerror}")
+                head = f"{head} (the marker write failed: {e.strerror})"
+        stop("104", "the marker", Place("G", next=look), head)
+    if verb in MARKER_REFUSED_VERBS:
+        stop("105", "the marker", _marker_place(m), f"{MARKER_FILE}: {m.line()}")
+    if verb == "reset --sign-and-reset" and not m.looked:
+        evidence = (f"a disc may be in the mechanism ({MARKER_FILE}: {m.line()}): the RESET may spin the cam "
+                    f"wheels")
+        if not dry_run:
+            try:
+                write_marker(dataclasses.replace(m, looked=True))
+            except OSError as e:
+                evidence = f"{evidence} (the marker write failed: {e.strerror})"
+        stop("106", "the marker", Place("G", m.nr, next=look_text(m, "run this again")), evidence)
+    return None
+
+
+def first_state(nimbie: NimbieDevice) -> NimbieState | None:
+    """The verb's first state read (get_state(fatal=False)) and the one owner
+    of RESET's end: a reply under a marker with motion=RESET (past its window:
+    the age rule refused before) rewrites it without its motion, the same
+    <since> (a write that fails stops with its letter); a failed read under
+    it stops U, the marker kept."""
+    state = nimbie.get_state(fatal=False)
+    m = read_marker()
+    if not isinstance(m, Marker) or m.motion != "RESET":
+        dbg(f"first_state: {'no reply' if state is None else state['raw']}")
+        return state
+    if state is None:
+        dbg(f"first_state: no reply under {MARKER_FILE}: {m.line()}")
+        stop("108", "the first state read", Place("U", m.nr), f"no state reply under {MARKER_FILE}: {m.line()}")
+    dbg(f"first_state: {state['raw']}: the RESET of {MARKER_FILE} has ended")
+    if not dry_run:
+        try:
+            write_marker(dataclasses.replace(m, motion=None))
+        except OSError as e:
+            stop("111", "the marker", _marker_place(m),
+                 f"{MARKER_FILE}: {m.line()}: the RESET's end not written (the marker write failed: {e.strerror})")
+    return state
 
 
 # ---------------------------------------------------------------------------
@@ -4655,7 +4896,7 @@ def _detect_disc_in_drive(nimbie: NimbieDevice):
 
 def cmd_open_tray(nimbie: NimbieDevice, _config: configparser.ConfigParser, _args: argparse.Namespace) -> None:
     """Open the optical drive tray."""
-    state = nimbie.get_state(fatal=False)
+    state = first_state(nimbie)
     if state and state.get("tray_out"):
         msg("Tray is already open.")
         return
@@ -4666,7 +4907,7 @@ def cmd_open_tray(nimbie: NimbieDevice, _config: configparser.ConfigParser, _arg
 
 def cmd_close_tray(nimbie: NimbieDevice, _config: configparser.ConfigParser, _args: argparse.Namespace) -> None:
     """Close the optical drive tray."""
-    state = nimbie.get_state(fatal=False)
+    state = first_state(nimbie)
     if state and not state.get("tray_out"):
         msg("Tray is already closed.")
         return
@@ -5184,6 +5425,16 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
             stop("084", "the bootloader check", Place("N", next=nxt),
                  f"--sign-and-reset needs {bl} enumerated and {nb} not: {bl} "
                  f"{'enumerated' if bl_dev else 'absent'}, {nb} {'enumerated' if nimbie_dev else 'absent'}")
+        # The RESET may spin the cam wheels: the marker stays through it, a HAND #? where none was
+        marker = read_marker()
+        if marker is None:
+            marker = Marker(None, int(time.time()), "HAND", "-", os.getpid())
+            try:
+                write_marker(marker)
+            except OSError as e:
+                stop("109", "the marker", Place("G", next=SIGN_AND_RESET_NEXT),
+                     f"nothing is sent (the marker write failed: {e.strerror})")
+        assert isinstance(marker, Marker), f"main's marker rules let an unreadable {MARKER_FILE} through"
         msg("Bootloader recovery: PROGRAM_COMPLETE + SIGN_FLASH x2 + 60s wait + RESET_DEVICE")
         msg("")
         msg("  No hardware power disconnect needed — the device self-resets after RESET_DEVICE")
@@ -5205,6 +5456,14 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
             for remaining in range(60, 0, -10):
                 msg(f"    {remaining}s...")
                 time.sleep(10.0)
+            # the re-enumeration and any homing spin start at 06: the marker names it, from now
+            reset = dataclasses.replace(marker, since=int(time.time()), pid=os.getpid(), looked=False,
+                                        motion="RESET", unfinished=carried(marker))
+            try:
+                write_marker(reset)
+            except OSError as e:
+                stop("110", "the marker", _marker_place(marker, SIGN_AND_RESET_NEXT),
+                     f"04 07 07 went out, 06 is not sent (the marker write failed: {e.strerror})")
             msg("  Step 4: RESET_DEVICE (0x06) — device will self-reset to normal mode...")
             _bl_exit_bootloader(dev, "sign-and-reset")
         finally:
@@ -5467,16 +5726,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
 
     m = read_marker()
     if m is not None:
-        if isinstance(m, Unreadable):
-            line = f"marker {MARKER_FILE}: unreadable ({m.content[:60]!r})"
-        else:
-            line = f"marker {MARKER_FILE}: #{'?' if m.nr is None else m.nr} since {local_time(m.since)} at {m.step}"
-        young = marker_young(m, time.time())
-        if live is not None:
-            line += f"; in flight: {live.text}"
-        elif young is not None:
-            line += f"; wait until {local_time(young)}"
-        msg(line)
+        msg(marker_line(m, time.time(), None if live is None else live.text))
 
     # Always check for bootloader mode first — overrides everything else
     bl_dev = None
@@ -9384,6 +9634,494 @@ class TestLiveness(_HeldRun):
         self.assertTrue(os.path.exists(STATUS_FILE))
 
 
+class _MarkerRun(unittest.TestCase):
+    """main in-process under one FakeClock for the whole test (a marker's age
+    is the clock's), load_disc erring 999, for TestTableA and TestMarkerRules."""
+
+    ME: Final = pwd.getpwuid(os.getuid()).pw_name
+    REACHED: Final = "ERROR 999 [1]: the test's load_disc"
+
+    def setUp(self) -> None:
+        self.clock = FakeClock()
+
+    def _main(self, argv: list[str], *devs: FakeDev) -> tuple[int, str]:
+        import contextlib, io
+        from unittest import mock
+
+        def load_case(*_a: object) -> NoReturn:   # a *_case: TestErrCodes counts _HeldRun's 999 once
+            err("999", "the test's load_disc")
+
+        out = io.StringIO()
+        rc = 0
+        with fake_usb(*devs), self.clock, mock.patch.object(NimbieDevice, "load_disc", load_case), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
+                mock.patch.object(sys, "argv", ["my-nimbie", "--config", os.path.join(scratch(), "conf"), *argv]):
+            try:
+                main()
+            except SystemExit as e:
+                rc = e.code if isinstance(e.code, int) else 1
+        return rc, out.getvalue()
+
+    @staticmethod
+    def _marker(m: Marker) -> str:
+        """M as the marker file (write_marker's content): its line."""
+        with open(MARKER_FILE, "w") as f:
+            f.write(m.line() + "\n")
+        return m.line() + "\n"
+
+    def _unreadable(self, content: str, age: float) -> float:
+        """An unreadable marker of CONTENT, AGE seconds old by the clock: its mtime."""
+        with open(MARKER_FILE, "w") as f:
+            f.write(content)
+        t = self.clock.now - age
+        os.utime(MARKER_FILE, (t, t))
+        return t
+
+    @staticmethod
+    def _content() -> str:
+        with open(MARKER_FILE) as f:
+            return f.read()
+
+    @staticmethod
+    def _tray(state: str) -> None:
+        with open(os.path.join(scratch(), "tray"), "w") as f:
+            f.write(state + "\n")
+
+    @staticmethod
+    def _copies() -> list[str]:
+        folder = os.path.dirname(MARKER_FILE)
+        return sorted(x for x in os.listdir(folder) if x.startswith("disc-in-mechanism.unreadable-"))
+
+    @staticmethod
+    def _temps() -> list[str]:
+        return [x for x in os.listdir(os.path.dirname(MARKER_FILE)) if x.startswith(".disc-in-mechanism.")]
+
+    @staticmethod
+    def _tray_moves() -> list[str]:
+        return [c for c in calls(scratch()) if " tray " in c]
+
+    @staticmethod
+    def _boot(*cmds: int) -> list[str]:
+        """The bootloader writes of CMDS, as fakedev.log holds them."""
+        return ["W " + bytes([c]).hex() + "00" * 63 for c in cmds]
+
+    @staticmethod
+    def _writes(start: int = 0) -> list[str]:
+        return [x for x in fakedev_log(scratch())[start:] if x.startswith("W ")]
+
+
+class TestTableA(_MarkerRun):
+    """The decision table's part a, before any motion: a1 (a PLACE, LIFT or
+    REJECT marker) refuses M before USB, a2 (a HAND marker) G, for load, next,
+    batch and v2.3's moving eject and reject."""
+
+    PART: Final = "a"
+    CELLS: Final = ("a1/load", "a2/load", "a1/eject", "a2/eject")   # the rows built so far: S1.7d
+    CASES: Final[tuple[tuple[str, str, list[str], Marker], ...]] = (
+        ("a1/load", "load PLACE", ["load"], Marker(7, 1_000_000 - 300, "PLACE", "-", 4242, motion="PLACE")),
+        ("a1/load", "next LIFT", ["next"], Marker(7, 1_000_000 - 300, "LIFT", "000101100", 4242, motion="LIFT")),
+        ("a1/load", "batch REJECT", ["batch"], Marker(7, 1_000_000 - 300, "REJECT", "-", 4242)),
+        ("a2/load", "load HAND", ["load"], Marker(7, 1_000_000 - 30, "HAND", "-", 4242, why="seen")),
+        ("a2/load", "next HAND", ["next"], Marker(None, 1_000_000 - 30, "HAND", "-", 4242)),
+        ("a2/load", "batch HAND", ["batch"], Marker(7, 1_000_000 - 30, "HAND", "-", 4242, why="lift-failed")),
+        ("a1/eject", "eject LIFT", ["eject"], Marker(7, 1_000_000 - 300, "LIFT", "-", 4242)),
+        ("a1/eject", "reject PLACE", ["reject"], Marker(7, 1_000_000 - 300, "PLACE", "-", 4242, motion="PLACE")),
+        ("a2/eject", "eject HAND", ["eject"], Marker(7, 1_000_000 - 30, "HAND", "-", 4242, why="from-place")),
+        ("a2/eject", "reject HAND", ["reject"], Marker(None, 1_000_000 - 30, "HAND", "-", 4242, why="first-run")),
+    )
+
+    def test_a_its_cells(self) -> None:
+        ids = {c[0] for c in self.CASES}
+        self.assertLessEqual(ids, set(TABLE_CELLS))
+        self.assertEqual({i for i in ids if not i.startswith(self.PART)}, set())
+        self.assertLessEqual(set(self.CELLS), ids)
+
+    def test_b_a_marker_refuses_before_usb(self) -> None:
+        for cell, label, argv, m in self.CASES:
+            new_scratch()
+            line = self._marker(m)
+            dev = FakeDev()
+            rc, out = self._main(argv, dev)
+            where = (f"#{'?' if m.nr is None else m.nr} must be taken out by hand" if cell.startswith("a2")
+                     else f"#{m.nr} may be in the mechanism")
+            self.assertEqual(rc, 1, f"{cell} {label}: {out}")
+            self.assertIn(f"ERROR 105 [1]: stopped at the marker: {where}", out, f"{cell} {label}")
+            self.assertIn(f"{MARKER_FILE}: {m.line()}", out, f"{cell} {label}")
+            self.assertNotIn(self.REACHED, out, f"{cell} {label}")
+            self.assertEqual(dev.writes, [], f"{cell} {label}")
+            self.assertEqual(self._content(), line, f"{cell} {label}")
+
+
+class TestMarkerRules(_MarkerRun):
+    """A verb that opens USB meets the marker first: the clock rewrite, the
+    age rule (a young marker refuses every such verb; status prints the line
+    and skips its look; unmount prints it and goes on), the unreadable
+    marker's replacement, the marker refusal, and --sign-and-reset's look
+    once under a marker it keeps; the RESET's end is the next verb's first
+    state read."""
+
+    NOW: Final = 1_000_000   # FakeClock's start
+
+    def test_a_open_tray_and_close_tray_move_under_a_hand_marker(self) -> None:
+        self._marker(Marker(7, self.NOW - 30, "HAND", "-", 4242, why="seen"))
+        self._tray("out")
+        rc, out = self._main(["close-tray"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(self._tray_moves()), 1, out)
+        self.assertIn("tray close", self._tray_moves()[0])
+        rc, out = self._main(["open-tray"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("tray eject", self._tray_moves()[-1], out)
+
+    def test_b_an_old_unreadable_marker_is_replaced_and_its_g_asks_the_look(self) -> None:
+        mtime = self._unreadable("garbage\n", 200)
+        copy = f"{MARKER_FILE}.unreadable-{int(mtime)}"
+        self._tray("out")
+        dev = FakeDev()
+        rc, out = self._main(["close-tray"], dev)
+        self.assertEqual(rc, 1, out)
+        flat = " ".join(out.split())
+        self.assertIn("ERROR 104 [1]: stopped at the marker: #? must be taken out by hand; a HAND marker is kept; "
+                      "the marker file could not be read; next: a disc may be half lifted", flat)
+        self.assertIn("look at the tray", flat)
+        self.assertIn(f"its content ('garbage\\n') is kept as {copy}", flat)
+        with open(copy) as f:
+            self.assertEqual(f.read(), "garbage\n")
+        m = read_marker()
+        assert isinstance(m, Marker), m
+        self.assertEqual((m.nr, m.step, m.why, m.looked, m.motion), (None, "HAND", "replacement", True, None))
+        self.assertEqual((self._tray_moves(), dev.writes, self._temps()), ([], [], []), out)
+        # its look asked, --sign-and-reset sends at its first call
+        start = len(fakedev_log(scratch()))
+        rc, out = self._main(["reset", "--sign-and-reset"], FakeDev(bootloader=True))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self._writes(start), self._boot(0x04, 0x07, 0x07, 0x06), out)
+        m = read_marker()
+        assert isinstance(m, Marker), m
+        self.assertEqual((m.motion, m.looked, m.why), ("RESET", False, "replacement"))
+        # past the RESET's window the next verb's first state read ends it
+        self.clock.now = m.since + 37
+        start = len(fakedev_log(scratch()))
+        rc, out = self._main(["close-tray"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self._writes(start)[:1], [TestStop.GET_STATE_W], out)
+        self.assertIn("tray close", self._tray_moves()[-1], out)
+        m = read_marker()
+        assert isinstance(m, Marker), m
+        self.assertIsNone(m.motion)
+
+    def test_c_an_unreadable_marker_in_its_window_is_young(self) -> None:
+        mtime = self._unreadable("garbage\n", 30)
+        rc, out = self._main(["close-tray"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"ERROR 101 [1]: stopped at the marker: #? may be in the mechanism; a marker, if any, is kept; "
+                      f"a motion may still run; next: wait until {local_time(mtime + PLACE_YOUNG_S)}, then the "
+                      f"command again", out)
+        self.assertEqual((self._content(), os.stat(MARKER_FILE).st_mtime, self._copies()), ("garbage\n", mtime, []))
+        rc, out = self._main(["status"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"marker {MARKER_FILE}: unreadable ('garbage\\n'); wait until", out)
+        self.assertEqual((self._content(), os.stat(MARKER_FILE).st_mtime), ("garbage\n", mtime))
+
+    def test_d_a_copy_that_fails_leaves_the_unreadable_marker_and_no_copy(self) -> None:
+        from unittest import mock
+        mtime = self._unreadable("garbage\n", 200)
+
+        def full(*_a: object) -> int:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with mock.patch.object(os, "write", full):
+            rc, out = self._main(["close-tray"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        flat = " ".join(out.split())
+        self.assertIn("ERROR 104 [1]: stopped at the marker: #? must be taken out by hand; a HAND marker is kept; "
+                      "the marker file could not be read (the marker write failed: No space left on device)", flat)
+        self.assertNotIn("kept as", flat)
+        self.assertEqual((self._content(), self._temps(), self._copies(), self._tray_moves()),
+                         ("garbage\n", [], [], []))
+        self.assertEqual(os.stat(MARKER_FILE).st_mtime, mtime)
+        rc, out = self._main(["status"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"marker {MARKER_FILE}: unreadable ('garbage\\n')\n", out)
+        self.assertIn("USB look skipped: the marker is unreadable", out)
+        self.assertEqual(self._content(), "garbage\n")
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 104 [1]", out)
+        self.assertNotIn(self.REACHED, out)
+
+    def test_e_a_lock_sh_verb_under_an_old_unreadable_marker_refuses_n(self) -> None:
+        mtime = self._unreadable("garbage\n", 200)
+        dev = FakeDev()
+        rc, out = self._main(["probe", "--raw", "000043000000"], dev)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 107 [1]: stopped at the marker: nothing moved, nothing in hand; the marker file could "
+                      "not be read ('garbage\\n'); next: `my-nimbie close-tray` replaces it (it moves nothing then) "
+                      "and says what comes next; then the command again", out)
+        self.assertNotIn("kept as", out)
+        self.assertEqual((dev.writes, self._copies(), self._temps(), self._content()), ([], [], [], "garbage\n"))
+        self.assertEqual(os.stat(MARKER_FILE).st_mtime, mtime)
+
+    def test_f_a_directory_at_the_marker_path_refuses_g_and_keeps_one_copy(self) -> None:
+        os.mkdir(MARKER_FILE)
+        t = self.NOW - 200
+        os.utime(MARKER_FILE, (t, t))
+        self._tray("out")
+        for _ in range(2):
+            rc, out = self._main(["close-tray"], FakeDev())
+            self.assertEqual(rc, 1, out)
+            self.assertNotIn("wait until", out)
+            self.assertIn("ERROR 104 [1]: stopped at the marker: #? must be taken out by hand", out)
+            self.assertIn("(the marker write failed: Is a directory)", out)
+            self.assertTrue(os.path.isdir(MARKER_FILE))
+            self.assertEqual((self._temps(), self._tray_moves()), ([], []), out)
+        self.assertEqual(self._copies(), [f"disc-in-mechanism.unreadable-{t}"])
+        with open(f"{MARKER_FILE}.unreadable-{t}") as f:
+            self.assertEqual(f.read(), "Is a directory")
+
+    def test_g_sign_and_reset_asks_the_look_once_and_its_06_names_the_reset(self) -> None:
+        before = self._marker(Marker(7, self.NOW - 300, "LIFT", "000101100", 4242))
+        rc, out = self._main(["reset", "--sign-and-reset"], FakeDev(bootloader=True))
+        self.assertEqual(rc, 1, out)
+        flat = " ".join(out.split())
+        self.assertIn(f"ERROR 106 [1]: stopped at the marker: #7 must be taken out by hand; a HAND marker is kept; "
+                      f"a disc may be in the mechanism ({MARKER_FILE}: {before.strip()}): the RESET may spin the cam "
+                      f"wheels; next: {LOOK_LIST}; then run this again", flat)
+        self.assertEqual(self._writes(), [])
+        self.assertEqual(read_marker(), dataclasses.replace(Marker(7, self.NOW - 300, "LIFT", "000101100", 4242),
+                                                            looked=True))
+        rc, out = self._main(["reset", "--sign-and-reset"], FakeDev(bootloader=True))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self._writes(), self._boot(0x04, 0x07, 0x07, 0x06), out)
+        m = read_marker()
+        assert isinstance(m, Marker), m
+        self.assertEqual((m.nr, m.step, m.motion, m.looked), (7, "LIFT", "RESET", False))
+        self.clock.now = m.since + 37
+        rc, out = self._main(["reset", "--sign-and-reset"], FakeDev(bootloader=True))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 106 [1]", out)
+        self.assertEqual(len(self._writes()), 4, out)
+        young = self._marker(Marker(7, int(self.clock.now) - 10, "LIFT", "000101100", 4242, motion="LIFT"))
+        rc, out = self._main(["reset", "--sign-and-reset"], FakeDev(bootloader=True))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 101 [1]: stopped at the marker: #7 may be in the mechanism; a marker, if any, is kept; "
+                      "a motion may still run", out)
+        self.assertEqual(self._content(), young)
+
+    def test_h_a_06_refresh_that_fails_sends_no_06(self) -> None:
+        from unittest import mock
+        before = self._marker(Marker(None, self.NOW - 300, "HAND", "-", 4242, why="replacement", looked=True))
+        real = write_marker
+
+        def failing(m: Marker) -> None:
+            if m.motion == "RESET":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real(m)
+
+        with mock.patch.object(sys.modules[__name__], "write_marker", failing):
+            rc, out = self._main(["reset", "--sign-and-reset"], FakeDev(bootloader=True))
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(self._writes(), self._boot(0x04, 0x07, 0x07), out)
+        self.assertEqual(self._content(), before)
+        flat = " ".join(out.split())
+        self.assertIn("ERROR 110 [1]: stopped at the marker: #? must be taken out by hand", flat)
+        self.assertIn("next: the Nimbie stays in bootloader mode: fix what the line names, then `my-nimbie reset "
+                      "--sign-and-reset` again", flat)
+
+    def test_i_with_no_marker_sign_and_reset_writes_hand_before_04_and_reset_at_06(self) -> None:
+        seen: dict[int, tuple[Marker | Unreadable | None, float]] = {}
+
+        def at(cmd: int) -> Callable[[], None]:
+            def hook() -> None:
+                seen[cmd] = (read_marker(), time.time())
+            return hook
+
+        dev = FakeDev(bootloader=True)
+        dev.script((0x04,), FakeRead(b"\x04", hook=at(0x04)))
+        dev.script((0x06,), FakeRead(b"\x06", hook=at(0x06)))
+        rc, out = self._main(["reset", "--sign-and-reset"], dev)
+        self.assertEqual(rc, 0, out)
+        m4, m6 = seen[0x04][0], seen[0x06][0]
+        assert isinstance(m4, Marker) and isinstance(m6, Marker), seen
+        self.assertEqual((m4.nr, m4.step, m4.motion, m4.why), (None, "HAND", None, None))
+        self.assertEqual((m6.nr, m6.step, m6.motion), (None, "HAND", "RESET"))
+        self.assertEqual(m6.since, int(seen[0x06][1] - 0.2))   # _bl_send reads 0.2 s after its write
+        reset = self._content()
+        self.assertEqual(read_marker(), m6)
+        self.clock.now = m6.since + 5
+        dev = FakeDev()
+        rc, out = self._main(["close-tray"], dev)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"ERROR 101 [1]: stopped at the marker: #? may be in the mechanism; a marker, if any, is kept; "
+                      f"a motion may still run; next: wait until {local_time(m6.since + MOTION_YOUNG_S)}", out)
+        self.assertEqual(dev.writes, [])
+        self.clock.now = m6.since + 37
+        self._tray("out")
+        start = len(fakedev_log(scratch()))
+        rc, out = self._main(["close-tray"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self._writes(start)[:1], [TestStop.GET_STATE_W], out)
+        self.assertIn("tray close", self._tray_moves()[-1], out)
+        m = read_marker()
+        assert isinstance(m, Marker), m
+        self.assertEqual((m.motion, m.since), (None, m6.since))
+        with open(MARKER_FILE, "w") as f:   # the RESET marker again, and its first read fails
+            f.write(reset)
+        self._tray("out")
+        moves = len(self._tray_moves())
+        dev = FakeDev()
+        dev.script((CMD_GET_STATE[0], 0))
+        rc, out = self._main(["close-tray"], dev)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 108 [1]: stopped at the first state read: a USB write or read failed", out)
+        self.assertEqual(self._content(), reset)
+        self.assertEqual(len(self._tray_moves()), moves, out)
+        os.unlink(MARKER_FILE)
+        rc, out = self._main(["reset", "--sign-and-reset"], FakeDev(bootloader=True), FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 084 [1]", out)
+        self.assertIsNone(read_marker())
+
+    def test_j_sign_and_reset_carries_an_unfinished_lift_into_its_reset(self) -> None:
+        self._marker(Marker(7, self.NOW - 300, "LIFT", "000101100", 4242, motion="LIFT"))
+        rc, out = self._main(["reset", "--sign-and-reset"], FakeDev(bootloader=True))
+        self.assertEqual(rc, 1, out)
+        flat = " ".join(out.split())
+        self.assertIn("ERROR 106 [1]", flat)
+        for phrase in ("the LIFT of #7", "half lifted", "the tray"):
+            self.assertIn(phrase, flat)
+        self.assertEqual(self._writes(), [])
+        self.assertEqual(read_marker(), Marker(7, self.NOW - 300, "LIFT", "000101100", 4242, looked=True,
+                                               motion="LIFT"))
+        rc, out = self._main(["reset", "--sign-and-reset"], FakeDev(bootloader=True))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self._writes(), self._boot(0x04, 0x07, 0x07, 0x06), out)
+        m = read_marker()
+        assert isinstance(m, Marker), m
+        self.assertEqual((m.motion, m.unfinished, m.looked), ("RESET", "LIFT", False))
+
+    def test_k_a_young_marker_refuses_every_verb_that_opens_usb(self) -> None:
+        s = scratch()
+        place = self._marker(Marker(8, self.NOW - 30, "PLACE", "-", 4242, motion="PLACE"))
+        until = local_time(self.NOW - 30 + PLACE_YOUNG_S)
+        self._tray("out")
+        for argv in (["close-tray"], ["close"], ["open"], ["reset", "--diagnostics"]):
+            dev = FakeDev()
+            rc, out = self._main(argv, dev)
+            self.assertEqual(rc, 1, f"{argv}: {out}")
+            self.assertIn(f"ERROR 101 [1]: stopped at the marker: #8 may be in the mechanism; a marker, if any, is "
+                          f"kept; a motion may still run; next: wait until {until}, then the command again", out)
+            self.assertEqual((dev.writes, self._tray_moves()), ([], []), f"{argv}: {out}")
+        dev = FakeDev()
+        rc, out = self._main(["status"], dev)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"marker {MARKER_FILE}: #8 since {local_time(self.NOW - 30)} at PLACE; wait until {until}\n",
+                      out)
+        self.assertIn(f"USB look skipped: the marker is young until {until}", out)
+        self.assertEqual(dev.writes, [])
+        with open(os.path.join(s, "mounted"), "w") as f:
+            f.write(os.path.join(s, "mnt"))
+        rc, out = self._main(["unmount"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"marker {MARKER_FILE}: #8 since {local_time(self.NOW - 30)} at PLACE; wait until {until}\n",
+                      out)
+        self.assertIn(f"diskutil unmount {os.path.join(s, 'mnt')}", calls(s))
+        self.assertEqual(self._content(), place)
+        self.clock.now = self.NOW + 96   # the marker 126 s old
+        rc, out = self._main(["close-tray"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("tray close", self._tray_moves()[-1], out)
+        for age, refused in ((35, True), (37, False)):
+            self._marker(Marker(7, int(self.clock.now) - age, "LIFT", "000101100", 4242, motion="LIFT"))
+            self._tray("out")
+            moves = len(self._tray_moves())
+            rc, out = self._main(["close-tray"], FakeDev())
+            self.assertEqual(rc, 1 if refused else 0, f"{age} s: {out}")
+            self.assertEqual(len(self._tray_moves()), moves + (0 if refused else 1), f"{age} s: {out}")
+        self._marker(Marker(7, int(self.clock.now), "HAND", "-", 4242))   # no motion: never young
+        self._tray("out")
+        rc, out = self._main(["close-tray"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("tray close", self._tray_moves()[-1], out)
+
+    def test_l_a_marker_ahead_of_the_clock(self) -> None:
+        from unittest import mock
+        now = self.NOW
+        ahead = Marker(7, now + 10, "LIFT", "000101100", 4242, motion="LIFT")
+        self._marker(ahead)
+        self._tray("out")
+        rc, out = self._main(["close-tray"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"the marker's time ({local_time(now + 10)}) was ahead of the clock; it now reads "
+                      f"{local_time(now)}", out)
+        self.assertRegex(out, r"wait until \d{4}-\d\d-\d\d \d\d:\d\d:\d\d, then the command again")
+        self.assertIn(f"ERROR 101 [1]: stopped at the marker: #7 may be in the mechanism; a marker, if any, is kept; "
+                      f"a motion may still run; next: wait until {local_time(now + MOTION_YOUNG_S)}", out)
+        rewritten = self._content()
+        self.assertEqual(read_marker(), dataclasses.replace(ahead, since=now))
+        rc, out = self._main(["status"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self._content(), rewritten)
+        self.clock.now = now + 37
+        rc, out = self._main(["close-tray"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("tray close", self._tray_moves()[-1], out)
+        self.clock.now = now
+        for argv in (["probe", "--raw", "000043000000"], ["--dry", "close-tray"]):
+            line = self._marker(ahead)
+            dev = FakeDev()
+            rc, out = self._main(argv, dev)
+            self.assertEqual(rc, 1, f"{argv}: {out}")
+            self.assertIn(f"ERROR 102 [1]: stopped at the marker: #7 may be in the mechanism; a marker, if any, is "
+                          f"kept; the marker's time ({local_time(now + 10)}) is ahead of the clock; next: a verb "
+                          f"that moves (`my-nimbie close-tray`) resets it", out)
+            self.assertNotIn("wait until", out)
+            self.assertEqual((dev.writes, self._content()), ([], line), f"{argv}: {out}")
+        rc, out = self._main(["status"], FakeDev())
+        self.assertIn(f"; the marker's time ({local_time(now + 10)}) is ahead of the clock: a verb that moves "
+                      f"(`my-nimbie close-tray`) resets it\n", out)
+        mtime = self._unreadable("garbage\n", -10)
+
+        def denied(*_a: object) -> None:
+            raise PermissionError(errno.EACCES, "Permission denied")
+
+        with mock.patch.object(os, "utime", denied):
+            rc, out = self._main(["close-tray"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"ERROR 103 [1]: stopped at the marker: #? may be in the mechanism; a marker, if any, is kept; "
+                      f"the marker's time ({local_time(mtime)}) is ahead of the clock and could not be reset "
+                      f"(Permission denied); next: `my-nimbie close-tray` as {self.ME} resets it", out)
+        self.assertEqual((self._content(), os.stat(MARKER_FILE).st_mtime), ("garbage\n", mtime))
+
+    def test_m_dry_under_an_old_unreadable_marker_writes_nothing(self) -> None:
+        mtime = self._unreadable("garbage\n", 300)
+        rc, out = self._main(["--dry", "close-tray"])
+        self.assertEqual(rc, 1, out)
+        flat = " ".join(out.split())
+        self.assertIn("ERROR 104 [1]: stopped at the marker: #? must be taken out by hand; a HAND marker is kept; "
+                      "the marker file could not be read; next: a disc may be half lifted", flat)
+        self.assertNotIn("kept as", flat)
+        self.assertEqual((self._content(), self._copies(), self._temps()), ("garbage\n", [], []))
+        self.assertEqual(os.stat(MARKER_FILE).st_mtime, mtime)
+
+    def test_n_status_names_the_young_marker_as_its_skips_reason(self) -> None:
+        place = self._marker(Marker(8, self.NOW - 30, "PLACE", "-", 4242, motion="PLACE"))
+        until = local_time(self.NOW - 30 + PLACE_YOUNG_S)
+        for state in ("state=stopped\nstop=999 U 3\n", "state=running\n"):
+            with open(STATUS_FILE, "w") as f:
+                f.write(f"mode=batch\n{state}pid=99999999\ndisc_nr=3\naccepted=2\nrejected=0\n")
+            rc, out = self._main(["status"], FakeDev())
+            self.assertEqual(rc, 0, out)
+            self.assertIn(f"USB look skipped: the marker is young until {until}", out)
+            self.assertNotIn("unplug", out)
+            self.assertNotIn("OFFLINE", out)
+            self.assertEqual(TestNoPowerCycle._any_case(out), [])   # pyright: ignore[reportPrivateUsage]
+        rc, out = self._main(["--dry", "close-tray"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 101 [1]", out)
+        self.assertEqual(self._content(), place)
+
+
 class TestNoVenvNeeded(unittest.TestCase):
     """Help and version answer, rc 0, where no venv can be created -- on
     every python3 a PATH may hold: a daemon asks --help whether the tool has
@@ -10871,7 +11609,7 @@ class TestDebugCalls(unittest.TestCase):
                     "stop_collector",
                     "check_write", "NimbieDevice._send_command",
                     "write_marker", "remove_marker",
-                    "lock_run", "held_content", "v23_run", "live_reader")
+                    "lock_run", "held_content", "v23_run", "live_reader", "first_state")
 
     def test_each_listed_unit_calls_dbg(self) -> None:
         import ast
@@ -12257,6 +12995,8 @@ def _main() -> None:
     try:
         if skip is None and verb in LOCK_EX_VERBS | LOCK_SH_VERBS:
             skip, live = live_check(verb)   # a refusal once the lock is held lets it go: the finally
+            if skip is None:   # the marker rules, before USB: status gets the reason it skips its look
+                skip = marker_rules(verb)
 
         # Unmount command: no USB needed
         if args.command == "unmount":
