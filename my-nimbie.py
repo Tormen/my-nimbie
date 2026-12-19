@@ -136,6 +136,14 @@ from collections.abc import Callable, Iterable, Iterator
 from types import FrameType
 from typing import Any, Final, Literal, NoReturn, Protocol, TypedDict, cast, overload
 
+def test_mode() -> str:
+    """The scratch folder of the test that runs this process, "" outside the
+    tests: MY_NIMBIE_TESTS, set by --run-tests for each test and inherited by
+    every child. In test mode nothing reaches the Nimbie, the drive, the
+    owner's completion or the live state files."""
+    return os.environ.get("MY_NIMBIE_TESTS", "")
+
+
 # ---------------------------------------------------------------------------
 # Zsh completions: install/update on every run (fast no-op if unchanged)
 # ---------------------------------------------------------------------------
@@ -309,7 +317,8 @@ def _replace_file(path: str, content: str, mode: int) -> None:
         raise
 
 try:
-    _install_zsh_completions()
+    if not test_mode():   # a test's child never rewrites the owner's completion
+        _install_zsh_completions()
 except OSError:
     pass   # best-effort: a HOME that cannot be written never fails the run
 
@@ -1231,6 +1240,12 @@ def load_config(config_path: str):
 
     config.read(config_path)
     vrb(f"Config loaded from: {config_path}")
+    in_scratch(config_path, "the config file")
+    in_scratch(config.get("nimbie", "mount_point"), "mount_point")
+    for key, value in config["target_dirs"].items():
+        in_scratch(value, f"[target_dirs] {key}")
+    for key in ("result_file", "status_json", "log_file"):
+        in_scratch(config.get("batch", key, fallback=""), key)
 
     return config
 
@@ -1426,8 +1441,10 @@ TOOLS: Final[dict[str, str]] = {
 
 
 def tool_path(name: str) -> str:
-    """The program the TOOLS name `name` runs."""
-    return TOOLS[name]
+    """The program the TOOLS name `name` runs; in test mode <scratch>/bin/<name>,
+    a missing fake failing as a missing program does."""
+    s = test_mode()
+    return os.path.join(s, "bin", name) if s else TOOLS[name]
 
 
 def run_tool(name: str, *args: str, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
@@ -1456,8 +1473,30 @@ def start_tool(name: str, *args: str) -> subprocess.Popen[bytes]:
 
 
 def mounted(path: str) -> bool:
-    """Whether a file system is mounted at `path`: the one place a mount is tested."""
+    """Whether a file system is mounted at `path`: the one place a mount is tested.
+    In test mode: while <scratch>/mounted holds PATH."""
+    s = test_mode()
+    if s:
+        try:
+            with open(os.path.join(s, "mounted")) as f:
+                return f.read().strip() == path
+        except FileNotFoundError:
+            return False
     return os.path.ismount(path)
+
+
+def in_scratch(path: str, what: str) -> None:
+    """In test mode, refuse (rc 2) PATH, the value of WHAT, when it lies outside
+    the scratch, so no test reads or writes the owner's files; an empty PATH is
+    unset. Outside test mode: nothing."""
+    s = test_mode()
+    if not s or not path:
+        return
+    real, root = os.path.realpath(path), os.path.realpath(s)
+    inside = real == root or real.startswith(root + os.sep)
+    dbg(f"in_scratch: {what} '{path}' ({real}) {'inside' if inside else 'OUTSIDE'} the scratch {root}")
+    if not inside:
+        err("071", f"test mode: {what} '{path}' is outside the test's scratch folder {s}", 2)
 
 
 # ---------------------------------------------------------------------------
@@ -1655,16 +1694,48 @@ def usb_error() -> type[OSError]:
     return usb.core.USBError
 
 
+class DeviceBlocked(Exception):
+    """A test reached for a USB device that is not a FakeDev."""
+
+
 def usb_find(vid: int, pid: int) -> UsbDevice | None:
     """The USB device with this vendor and product id, None when none is attached.
-    Raises ImportError when pyusb is missing."""
+    Raises ImportError when pyusb is missing. In test mode: None, and
+    `find <vid>:<pid>` appended to <scratch>/blocked."""
+    s = test_mode()
+    if s:
+        dbg(f"usb_find: test mode, {vid:04x}:{pid:04x} blocked")
+        with open(os.path.join(s, "blocked"), "a") as f:
+            f.write(f"find {vid:04x}:{pid:04x}\n")
+        return None
+    dbg(f"usb_find: {vid:04x}:{pid:04x}")
     import usb.core  # pyright: ignore[reportMissingTypeStubs] -- typed by the Protocols above
     return cast("UsbDevice | None", usb.core.find(idVendor=vid, idProduct=pid))  # pyright: ignore[reportUnknownMemberType] -- pyusb is unannotated; the Protocols above state its types
 
 
+def _blocked_unless_fake(dev: UsbDevice, what: str) -> bool:
+    """In test mode: True for a FakeDev (the caller fakes the call), else
+    DeviceBlocked. Outside test mode: False (the caller does the real call)."""
+    if not test_mode():
+        return False
+    if isinstance(dev, FakeDev):
+        return True
+    raise DeviceBlocked(f"test mode: {what} on a device that is not a FakeDev")
+
+
 def usb_claim(dev: UsbDevice, interface: int) -> None:
+    if _blocked_unless_fake(dev, "usb_claim"):
+        return
     import usb.util  # pyright: ignore[reportMissingTypeStubs] -- typed by the Protocols above
     usb.util.claim_interface(dev, interface)  # pyright: ignore[reportUnknownMemberType] -- pyusb is unannotated; the Protocols above state its types
+
+
+def usb_dev_reset(dev: UsbDevice) -> None:
+    """A USB bus reset of DEV (it re-enumerates); on a FakeDev in test mode, its logged reset."""
+    if _blocked_unless_fake(dev, "usb_dev_reset"):
+        dev.reset()
+        return
+    dev.reset()
 
 
 def usb_release(dev: UsbDevice, interface: int) -> None:
@@ -1821,7 +1892,7 @@ class NimbieDevice:
                 pass
 
             # Send USB reset — this re-enumerates the device on the bus
-            self.dev.reset()
+            usb_dev_reset(self.dev)
             dbg("reset_usb: USB reset sent OK")
         except usb_error() as e:
             dbg(f"reset_usb: reset failed: {e}")
@@ -4147,7 +4218,7 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         msg("Sending USB device reset (re-enumeration)...")
         msg("  Watch the cam wheels — if firmware runs power-on init they should spin now.")
         try:
-            dev.reset()
+            usb_dev_reset(dev)
         except Exception as e:
             # reset() raises after the reset is sent — that's expected
             msg(f"  (reset sent, device re-enumerating: {e})")
@@ -6613,11 +6684,10 @@ class FakeRead:
 
 
 def _usb_timeout_error() -> OSError:
-    """What libusb raises when a read times out (pyusb's USBTimeoutError, errno 60)."""
+    """What libusb raises when a read times out (pyusb's USBError, errno 60)."""
     try:
-        import usb.core  # pyright: ignore[reportMissingTypeStubs] -- typed by the Protocols above
-        return cast(OSError, usb.core.USBTimeoutError("Operation timed out", -7, 60))  # pyright: ignore[reportUnknownMemberType] -- pyusb is unannotated
-    except (ImportError, AttributeError):
+        return usb_error()("Operation timed out", -7, 60)
+    except ImportError:
         return OSError(60, "Operation timed out")
 
 
@@ -6778,6 +6848,69 @@ def start_child_case(name: str, *argv: str) -> subprocess.Popen[str]:
     return subprocess.Popen([sys.executable, "-I", "-B", "-c", _CHILD_LAUNCH, os.path.realpath(__file__), name, *argv],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                             start_new_session=True, env=test_env(scratch()))
+
+
+def _poison_case(_argv: list[str]) -> None:
+    """A child with pyusb replaced by a stub whose calls write <scratch>/found and
+    every program start recorded in <scratch>/argv0 (and refused outside
+    <scratch>/bin), running status -V, load and reset --diagnostics as typed;
+    STATUS_FILE's path lands in <scratch>/status_file."""
+    import types
+    s = scratch()
+
+    def found(*args: object, **kwargs: object) -> None:
+        with open(os.path.join(s, "found"), "a") as f:
+            f.write(f"{args} {kwargs}\n")
+
+    class USBError(OSError):
+        pass
+
+    class USBTimeoutError(USBError):
+        pass
+
+    core, util, usb = types.ModuleType("usb.core"), types.ModuleType("usb.util"), types.ModuleType("usb")
+    for name, value in (("find", found), ("USBError", USBError), ("USBTimeoutError", USBTimeoutError)):
+        setattr(core, name, value)
+    for name in ("claim_interface", "release_interface", "endpoint_type"):
+        setattr(util, name, found)
+    setattr(usb, "core", core)
+    setattr(usb, "util", util)
+    sys.modules.update({"usb": usb, "usb.core": core, "usb.util": util})
+
+    real_popen = subprocess.Popen
+    fakes = os.path.realpath(os.path.join(s, "bin")) + os.sep
+
+    def popen(args: Any, *rest: Any, **kwargs: Any) -> Any:
+        argv0 = str(args if isinstance(args, (str, bytes)) else args[0]).split(" ")[0]
+        with open(os.path.join(s, "argv0"), "a") as f:
+            f.write(argv0 + "\n")
+        if not os.path.realpath(argv0).startswith(fakes):
+            raise FileNotFoundError(2, "refused by the poison case", argv0)
+        return real_popen(args, *rest, **kwargs)
+    setattr(subprocess, "Popen", popen)
+
+    for verb in (["status", "-V"], ["load"], ["reset", "--diagnostics"]):
+        sys.argv = ["my-nimbie", "--config", os.path.join(s, "conf"), *verb]
+        try:
+            main()
+        except SystemExit:
+            pass
+        except Exception as e:
+            print(f"AT {verb[0]}: {type(e).__name__}: {e}")
+    with open(os.path.join(s, "status_file"), "w") as f:
+        f.write(STATUS_FILE)
+
+
+_CHILD_CASES["poison"] = _poison_case
+
+
+def _read_lines(path: str) -> list[str]:
+    """PATH's lines, none when it does not exist."""
+    try:
+        with open(path) as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
 
 
 class _ScriptedNimbie(NimbieDevice):
@@ -7266,9 +7399,9 @@ class TestNoVenvNeeded(unittest.TestCase):
     ARGS = (["--help"], ["-h"], ["help"], ["status", "--help"], ["--version"])
 
     def _run(self, py: str, home: str, args: list[str]) -> subprocess.CompletedProcess[str]:
-        env = {"HOME": home, "PATH": "/usr/bin:/bin"}
         return subprocess.run([py, "-B", os.path.realpath(__file__), *args],
-                              capture_output=True, text=True, env=env, timeout=60)
+                              capture_output=True, text=True, timeout=60,
+                              env=test_env(scratch(), {}, HOME=home, PATH="/usr/bin:/bin"))
 
     def test_help_and_version_need_no_venv_on_any_python(self) -> None:
         base = getattr(sys, "_base_executable", "") or sys.executable
@@ -7426,43 +7559,88 @@ class TestDryRunCommands(unittest.TestCase):
     COMMANDS = ("open-tray", "close-tray", "eject", "reject", "next", "status", "batch")
 
     def test_each_command_runs_without_an_exception(self) -> None:
-        with tempfile.TemporaryDirectory() as d:
-            out = os.path.join(d, "out")
-            os.mkdir(out)
-            conf = os.path.join(d, "my-nimbie.conf")
-            text = generate_example_config()
-            text = text.replace("    # on_load_DEFAULT = ripdvd\n", '    on_load_DEFAULT = echo "$DIR_NAME"\n')
-            text = re.sub(r"(?m)^    # default =.*$", f"    default = {out}", text)
-            with open(conf, "w") as f:
-                f.write(text)
-            # a scratch HOME (the completion install writes there), with the real venv in it
-            os.symlink(os.path.expanduser("~/.python.venv"), os.path.join(d, ".python.venv"))
-            env = dict(os.environ, HOME=d)
-            # a scratch site, so no command reaches the live state dir: the tool is
-            # loaded as a module, its SITE_CONF pointed there, then main() runs as typed
-            user = pwd.getpwuid(os.getuid()).pw_name
-            for base in ("data", "log"):
-                os.makedirs(os.path.join(d, base, user))
-            site = os.path.join(d, "site.conf")
-            with open(site, "w") as f:
-                f.write(f'DATA_BASE_DIR="{d}/data"\nLOG_BASE_DIR="{d}/log"\n')
-            launch = ("import importlib.util, sys\n"
-                      "path, site = sys.argv[1], sys.argv[2]\n"
-                      "sys.argv = [path] + sys.argv[3:]\n"
-                      "spec = importlib.util.spec_from_file_location('my_nimbie', path)\n"
-                      "assert spec is not None and spec.loader is not None\n"
-                      "m = importlib.util.module_from_spec(spec)\n"
-                      "spec.loader.exec_module(m)\n"
-                      "m.SITE_CONF = site\n"
-                      "m.main()\n")
-            for c in self.COMMANDS:
-                r = subprocess.run([sys.executable, "-B", "-c", launch, os.path.realpath(__file__), site,
-                                    "--config", conf, "--dry", c],
-                                   capture_output=True, text=True, env=env, timeout=240)
-                both = r.stdout + r.stderr
-                self.assertNotIn("Traceback", both, f"--dry {c}: {both[-800:]}")
-                self.assertEqual(r.returncode, 0, f"--dry {c}: rc {r.returncode}: {both[-800:]}")
-            self.assertTrue(os.path.isdir(os.path.join(d, "data", user, "my-nimbie")))
+        s = scratch()
+        for c in self.COMMANDS:
+            log = os.path.join(s, "tests", f"dry-{c}.log")
+            r = subprocess.run([sys.executable, "-B", os.path.realpath(__file__), "--config", os.path.join(s, "conf"),
+                                "-L", log, "--dry", c],
+                               capture_output=True, text=True, timeout=240, env=test_env(s))
+            both = r.stdout + r.stderr
+            self.assertNotIn("Traceback", both, f"--dry {c}: {both[-800:]}")
+            self.assertEqual(r.returncode, 0, f"--dry {c}: rc {r.returncode}: {both[-800:]}")
+            # only the child writes the log: it ran, in the scratch
+            with open(log) as f:
+                logged = f.read()
+            self.assertTrue(r.stdout.strip() and r.stdout.strip().splitlines()[-1] in logged, f"--dry {c}: {logged[-400:]}")
+
+
+class TestPoison(unittest.TestCase):
+    """Test mode: no test reaches the Nimbie, a system tool, the live state files
+    or a path outside its scratch folder."""
+
+    def _child(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-B", os.path.realpath(__file__), *args],
+                              capture_output=True, text=True, timeout=120, env=test_env(scratch()))
+
+    def test_a_child_reaches_no_usb_no_tool_and_no_live_state(self) -> None:
+        s = scratch()
+        child = start_child_case("poison")
+        out, errout = child.communicate(timeout=180)
+        self.assertEqual(child.returncode, 0, (out + errout)[-800:])
+        self.assertEqual(_read_lines(os.path.join(s, "found")), [], "pyusb was reached")
+        self.assertIn("find 1723:0945", _read_lines(os.path.join(s, "blocked")), "usb_find was not reached")
+        argv0s = _read_lines(os.path.join(s, "argv0"))
+        fakes = os.path.realpath(os.path.join(s, "bin")) + os.sep
+        self.assertEqual([a for a in argv0s if not os.path.realpath(a).startswith(fakes)], [], argv0s)
+        status_file = os.path.realpath(_read_lines(os.path.join(s, "status_file"))[0])
+        self.assertTrue(status_file.startswith(os.path.realpath(s) + os.sep), status_file)
+
+    def test_a_path_outside_the_scratch_is_refused(self) -> None:
+        s = scratch()
+        outside = tempfile.mkdtemp(prefix="my-nimbie-outside.")
+        try:
+            shutil.copy(os.path.join(s, "conf"), os.path.join(outside, "conf"))
+            with open(os.path.join(s, "conf")) as f:
+                text = f.read()
+            with open(os.path.join(s, "conf-volumes"), "w") as f:
+                f.write(re.sub(r"(?m)^    mount_point =.*$", "    mount_point = /Volumes/X", text))
+            conf = os.path.join(s, "conf")
+            for args in (["--config", os.path.join(outside, "conf"), "status"],
+                         ["--config", os.path.join(s, "conf-volumes"), "status"],
+                         ["--config", conf, "batch", "-t", "/tmp/x"],
+                         ["--config", conf, "-L", "/tmp/x.log", "status"]):
+                r = self._child(*args)
+                self.assertEqual(r.returncode, 2, f"{args}: {(r.stdout + r.stderr)[-600:]}")
+                self.assertIn("ERROR 071 [2]", r.stderr, args)
+        finally:
+            shutil.rmtree(outside, ignore_errors=True)
+
+    def test_an_empty_target_dir_is_unset_not_refused(self) -> None:
+        s = scratch()
+        with open(os.path.join(s, "conf")) as f:
+            text = f.read()
+        path = os.path.join(s, "conf-empty")
+        with open(path, "w") as f:
+            f.write(re.sub(r"(?m)^    default =.*$", "    default =", text))
+        self.assertEqual(load_config(path).get("target_dirs", "default"), "")
+
+
+class TestChildEnv(unittest.TestCase):
+    """Every env= a test passes is built by test_env(), so no child leaves test mode."""
+
+    def test_every_env_in_a_test_class_comes_from_test_env(self) -> None:
+        import ast
+        with open(os.path.realpath(__file__), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        hits: list[str] = []
+        for cls in tree.body:
+            if isinstance(cls, ast.ClassDef) and cls.name.startswith("Test"):
+                for node in ast.walk(cls):
+                    if isinstance(node, ast.keyword) and node.arg == "env":
+                        v = node.value
+                        if not (isinstance(v, ast.Call) and isinstance(v.func, ast.Name) and v.func.id == "test_env"):
+                            hits.append(f"line {v.lineno} in {cls.name}")
+        self.assertEqual(hits, [], "env= must be test_env(...):\n  " + "\n  ".join(hits))
 
 
 class TestRunTestsStatePaths(unittest.TestCase):
@@ -7706,13 +7884,16 @@ def _run_tests(pattern: str | None, titles: str | None = None, list_only: bool =
         run = [(title, t) for title, t in every if pattern is None or pattern in title]
         if not run:
             err("062", f"no test title holds '{pattern}' (titles are Class.method, e.g. TestFormatSize.test_kb)")
-    # a test that writes state (a BatchStatus, a pause flag) must not touch a live batch's files
-    scratch = tempfile.mkdtemp(prefix="my-nimbie-tests.")
-    os.mkdir(os.path.join(scratch, "tests"))
-    set_state_paths(state_paths(Site(data_base_dir=scratch, log_base_dir=scratch), "tests"))
+    # each test runs in a scratch folder of its own, in test mode (new_scratch),
+    # so no test touches a live batch's files, the Nimbie or the drive
+    global _test_root
+    _test_root = _TestRoot(tempfile.mkdtemp(prefix="my-nimbie-tests."), sys.stdout, sys.stderr,
+                           {sig: signal.getsignal(sig) for sig in
+                            (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGUSR1)})
     print(f"1..{len(run)}", flush=True)
     failed = 0
     for rt_k, (title, t) in enumerate(run, 1):
+        new_scratch()
         result = unittest.TestResult()
         t.run(result)
         problems = result.failures + result.errors
@@ -7727,7 +7908,9 @@ def _run_tests(pattern: str | None, titles: str | None = None, list_only: bool =
         else:
             print(f"ok {rt_k} - {title}")
         sys.stdout.flush()
-    shutil.rmtree(scratch, ignore_errors=True)
+    sys.stdout, sys.stderr = _test_root.stdout, _test_root.stderr
+    shutil.rmtree(_test_root.path, ignore_errors=True)
+    os.environ.pop("MY_NIMBIE_TESTS", None)
     if unknown:
         print(f"# --titles: {len(unknown)} title(s) name no test -- "
               f"{'; '.join(repr(x) for x in unknown[:3])}")
@@ -8700,10 +8883,13 @@ def main() -> None:
         cmd_create_config(getattr(args, "path", None))
         return
 
-    site = read_site(SITE_CONF)
-    set_state_paths(state_paths(site, pwd.getpwuid(os.getuid()).pw_name))
+    tests = test_mode()
+    site = test_site(tests) if tests else read_site(SITE_CONF)
+    set_state_paths(test_state_paths(tests) if tests else state_paths(site, pwd.getpwuid(os.getuid()).pw_name))
     config_path = find_config_file(args.config, site)
     config = load_config(config_path)
+    in_scratch(getattr(args, "target_dir", None) or "", "--target-dir")
+    in_scratch(getattr(args, "log", None) or "", "-L")
 
     # Set up log tee: -L [FILE] or auto-enabled with -D / -DD.
     # Must happen before any dispatch so all output (including debug) is captured.

@@ -17,3 +17,6 @@ _needs_usb	TestNoVenvNeeded.test_create_config_prints_to_stdout_without_a_path	-
 main	TestErrCodes.test_usage_error_prints_its_code_and_rc_2	my-nimbie --no-such-flag: ERROR [2]
 main	TestDryRunCommands.test_each_command_runs_without_an_exception	my-nimbie --dry open-tray: TypeError on get_state(fatal=)
 main	TestNoVenvNeeded.test_help_and_version_need_no_venv_on_any_python	--help/--version dispatch
+usb_find	TestPoison.test_a_child_reaches_no_usb_no_tool_and_no_live_state	status -V, load, reset --diagnostics in test mode: no pyusb find
+main	TestPoison.test_a_child_reaches_no_usb_no_tool_and_no_live_state	main in test mode: test_state_paths, no SITE_CONF
+in_scratch	TestPoison.test_a_path_outside_the_scratch_is_refused	--config, mount_point, -t, -L outside the scratch: ERROR 071 [2]
