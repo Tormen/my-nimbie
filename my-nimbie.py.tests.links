@@ -79,3 +79,13 @@ cmd_batch	TestFailedRead.test_c_the_pause_answer_stop_stops_d	batch --pause-on-e
 cmd_batch	TestFailedRead.test_d_the_owners_reject_rejects_the_disc_then_stops_r	batch readdvd --offset 6 --pause-on-err answered reject: v2.3 went on to the next disc
 _stopped_case	TestFailedRead.test_d_the_owners_reject_rejects_the_disc_then_stops_r	the child case stopped reject-clock
 run_command	TestDryRunCommands.test_each_command_runs_without_an_exception	--dry next created its target folder, which stopped a later real run (080)
+cmd_batch	TestTrayVerbs.test_a_batch_with_the_tray_out_stops_n_and_closes_nothing	scripted batch readdvd --max 1 with the tray out: v2.3 closed the tray before the start
+_scripted_case	TestTrayVerbs.test_a_batch_with_the_tray_out_stops_n_and_closes_nothing	the child case scripted
+cmd_next	TestTrayVerbs.test_b_next_use_loaded_with_a_failed_read_stops_u_and_closes_nothing	scripted fail-state next readdvd --use-loaded: v2.3 closed the tray as a precaution
+_scripted_case	TestTrayVerbs.test_b_next_use_loaded_with_a_failed_read_stops_u_and_closes_nothing	the child case scripted fail-state
+cmd_next	TestTrayVerbs.test_c_next_use_loaded_with_a_disc_on_the_open_tray_stops_t	scripted next readdvd --use-loaded, a disc on the open tray: v2.3 closed the tray
+cmd_batch	TestTrayVerbs.test_d_the_remounts_g_writes_a_hand_marker_and_load_is_refused	scripted batch readdvd --use-loaded with media, the open tray empty: G 162, a HAND marker
+_remount	TestTrayVerbs.test_d_the_remounts_g_writes_a_hand_marker_and_load_is_refused	the remount's open, bit 3 reading 0 throughout: no close
+cmd_close_tray	TestTrayVerbs.test_j_a_close_tray_killed_during_its_close_keeps_motion_close	scripted close-tray SIGKILLed during its 2 s tray close: motion=CLOSE kept
+_tray_move	TestTrayVerbs.test_j_a_close_tray_killed_during_its_close_keeps_motion_close	the refresh before drutil tray close
+_remount	TestToolSession.test_a_sigint_during_the_remount_close_leaves_drutil_running	remount: batch --use-loaded, bit 3 reads 1 once the tray is out

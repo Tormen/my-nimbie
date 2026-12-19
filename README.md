@@ -457,6 +457,23 @@ asks the look once (ERROR 106) and sends at the next call; it writes a HAND `#?`
 marker when there is none and marks the marker `motion=RESET` at its RESET_DEVICE,
 which the next verb's first state read ends.
 
+`open-tray` and `close-tray` are the marker's exits. A failed state read stops U, a
+reply out of shape M. Under a PLACE marker they move nothing: the marker becomes
+HAND `from-place` and ERROR 156 asks the look at the dropper; the next call moves.
+Under a marker whose last motion may not have completed they ask the look once
+(ERROR 157) and move at the next call; `close-tray` with a disc on the open tray
+then stops G (ERROR 158), the marker HAND `seen`. Bit 4 reading 1 with no marker
+writes HAND `#?` first. Each rewrites the marker with `motion=OPEN` or
+`motion=CLOSE` before `drutil tray` and drops it once the tray moved, which also
+clears the last run's recorded stop. With a marker and no Nimbie enumerated, a verb
+that connects to the Nimbie stops U (ERROR 152), the marker kept.
+
+`batch` does not start with the tray out (ERROR 159: look, then `my-nimbie
+close-tray`). Under `--use-loaded`, `next` with a disc on the open tray stops T
+(ERROR 160); `batch`'s remount of a disc in the drive that is not mounted runs only
+with bit 4 reading 0 and media, and closes only once bit 3 shows the disc on the
+open tray (else G, ERROR 162, a HAND marker).
+
 Ctrl-C (or `my-nimbie cancel`, which sends SIGINT to the run) during a read
 ends the reader and leaves the disc in the closed drive: the reader runs in its
 own session, so the signal reaches only the run, which sends SIGTERM to the
@@ -996,6 +1013,7 @@ A refused packet stops the command (`ERROR 081`, naming its hex); nothing is wri
 normal endpoint 0x02, 8 bytes 00 00 cc pp 00 00 00 00:
   run          43 00, 49 00, 52 01, 52 02, 52 03, 47 01
   diagnostics  43 00, 49 00
+  tray         43 00
 bootloader endpoint 0x01, 64 bytes, byte 0 shown, the other 63 are 00:
   diagnostics     00
   sign-and-reset  04, 07, 06 (sent 04 07 07 06)
@@ -1008,6 +1026,7 @@ denied first: normal byte 2 in {55, 56, 4A}; normal bytes 2-3 in
   `reset`, `probe --raw` and the bootloader research flags. A motion command is in no diagnostics set, so `probe --raw`
   cannot send one; `--bl-scan` sends QUERY (`00`) and stops at `01`; `--bl-raw`
   passes only `00`; `--bl-read-*` and `--jump-to-app` are refused.
+- `tray`: `open-tray` and `close-tray`, which move the tray by `drutil` alone.
 - `sign-and-reset`: `reset --sign-and-reset` alone, and only while the bootloader
   (`04D8:000B`) is on the bus and the normal Nimbie (`1723:0945`) is not.
 
