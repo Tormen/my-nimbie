@@ -3337,7 +3337,7 @@ def _check_existing_dir(dir_name: str, source_size: int, force: bool=False, moun
     Returns tuple (action, reason):
         ("ok",        "")       — dir doesn't exist; proceed normally
         ("skip",      reason)   — dir exists with complete byte count; skip re-read
-        ("overwrite", reason)   — dir exists but bytes are missing (or --force); delete and re-read
+        ("overwrite", reason)   — dir exists but bytes are missing (or --force); trash it and re-read
     """
     if not dir_name or not os.path.isdir(dir_name):
         return ("ok", "")
@@ -3346,7 +3346,7 @@ def _check_existing_dir(dir_name: str, source_size: int, force: bool=False, moun
 
     if force:
         return ("overwrite",
-                f"  Target dir exists ({_format_size(existing_size)}) — --force: deleting and re-reading.")
+                f"  Target dir exists ({_format_size(existing_size)}) — --force: moving it to the Trash and re-reading.")
 
     # Apples-to-apples: compare walk-based bytes on both sides.
     # source_size (statvfs) is NOT used here — it includes filesystem overhead
@@ -3364,7 +3364,7 @@ def _check_existing_dir(dir_name: str, source_size: int, force: bool=False, moun
                    f"sizes differ (partial read?)")
             return ("overwrite",
                     f"  Target dir exists ({_format_size(existing_size)}) but {why}. "
-                    f"Deleting and re-reading.")
+                    f"Moving it to the Trash and re-reading.")
 
     # Fallback: no mount_point available (e.g. dry-run or pre-check) — use source_size.
     # source_size is statvfs-based so comparison is approximate; any mismatch → overwrite.
@@ -3381,7 +3381,18 @@ def _check_existing_dir(dir_name: str, source_size: int, force: bool=False, moun
         why = f"disc≈{_format_size(source_size)}, dir={_format_size(existing_size)} — sizes differ"
     return ("overwrite",
             f"  Target dir exists ({_format_size(existing_size)}) but {why}. "
-            f"Deleting and re-reading.")
+            f"Moving it to the Trash and re-reading.")
+
+
+def trash_dir(path: str) -> None:
+    """Move the old target folder PATH to the Trash (recoverable) before the disc
+    is read into it again; when trash fails, stop D: the disc stays in the drive
+    and is not read."""
+    r = run_tool("trash", path)
+    if r.returncode != 0:
+        first = ((r.stderr or r.stdout).strip().splitlines() or [""])[0]
+        stop("078", "the old target folder", Place("D"), f"cannot trash '{path}': rc {r.returncode}, {first}")
+    dbg(f"trash_dir: {path} is in the Trash")
 
 
 def _get_mount_size(mount_point: str):
@@ -5489,9 +5500,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
         elif exist_action == "overwrite":
             warn(f"Disc #{disc_nr + (effective_offset or 0)}: {exist_reason}")
             if not dry_run and os.path.isdir(dir_name):
-                import shutil as _shutil
-                _shutil.rmtree(dir_name)
-                dbg(f"cmd_next: deleted existing dir {dir_name}")
+                trash_dir(dir_name)
 
         # Check if command is "pause" — skip command, go straight to pause loop
         if on_load.strip().lower() == "pause":
@@ -5841,9 +5850,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             elif exist_action == "overwrite":
                 warn(f"  Disc #{index_val}:{exist_reason}")
                 if not dry_run and os.path.isdir(dir_name):
-                    import shutil as _shutil
-                    _shutil.rmtree(dir_name)
-                    dbg(f"cmd_batch: deleted existing dir {dir_name}")
+                    trash_dir(dir_name)
 
             # Check if command is "pause"
             is_pause_cmd = on_load.strip().lower() == "pause"
@@ -8565,6 +8572,52 @@ class TestMountTimeout(unittest.TestCase):
     def test_b_a_video_ts_folder_at_the_mount_point_is_no_mount(self) -> None:
         os.makedirs(os.path.join(scratch(), "mnt", "VIDEO_TS"))
         self._stops_in_every_verb()
+
+
+class TestTrashTarget(unittest.TestCase):
+    """A target folder read again goes to the Trash first: v2.3 deleted it with
+    shutil.rmtree (gone for good), and nothing stopped the read when it could not
+    be removed."""
+
+    VERBS: Final = (("next", "--force"), ("batch", "--max", "1", "--force"))
+
+    @staticmethod
+    def _existing() -> str:
+        """Disc #1's target folder, created with one file in it."""
+        s = scratch()
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            cfg = load_config(os.path.join(s, "conf"))
+        d = os.path.join(s, "out", build_dir_name(cfg, 1, os.path.join(s, "mnt"), None, {}))
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "x"), "w") as f:
+            f.write("x\n")
+        return d
+
+    def test_a_an_existing_folder_goes_to_the_trash_then_the_disc_is_read(self) -> None:
+        s = scratch()
+        for verb in self.VERBS:
+            d = self._existing()
+            start = len(calls(s))
+            _rc, out = TestStop._child("normal", *verb)   # pyright: ignore[reportPrivateUsage]
+            new = calls(s)[start:]
+            self.assertIn(f"trash {d}", new, f"{verb}: {out[-800:]}")
+            self.assertTrue(os.path.isfile(os.path.join(d, "x")), f"{verb}: the folder was deleted")
+            readers = [i for i, c in enumerate(new) if c.startswith("reader ")]
+            self.assertTrue(readers and readers[0] > new.index(f"trash {d}"), f"{verb}: {new}")
+
+    def test_b_a_trash_that_fails_stops_before_the_read(self) -> None:
+        s = scratch()
+        write_fake_tool(s, "trash", _FAKE_TOOLS["trash"] + "echo 'trash: cannot move it' >&2\nexit 1\n")
+        for verb in self.VERBS:
+            d = self._existing()
+            start = len(calls(s))
+            rc, out = TestStop._child("normal", *verb)   # pyright: ignore[reportPrivateUsage]
+            new = calls(s)[start:]
+            self.assertEqual([c for c in new if c.startswith("reader ")], [], f"{verb}: {out[-800:]}")
+            self.assertEqual(rc, 1, f"{verb}: {out[-800:]}")
+            self.assertIn(f"ERROR 078 [1]: stopped at the old target folder: #1 in the closed drive, not known to be "
+                          f"read; cannot trash '{d}': rc 1, trash: cannot move it", out)
 
 
 class TestDebugCalls(unittest.TestCase):

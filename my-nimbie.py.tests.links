@@ -38,3 +38,5 @@ cmd_batch	TestMountTimeout.test_a_a_disc_that_does_not_mount_stays_in_the_drive	
 cmd_next	TestMountTimeout.test_a_a_disc_that_does_not_mount_stays_in_the_drive	next: a disc that did not mount was rejected unread
 cmd_load	TestMountTimeout.test_a_a_disc_that_does_not_mount_stays_in_the_drive	load: a disc that did not mount ended with rc 0
 wait_for_mount	TestMountTimeout.test_b_a_video_ts_folder_at_the_mount_point_is_no_mount	a VIDEO_TS folder at the mount point passed for a mounted disc
+trash_dir	TestTrashTarget.test_a_an_existing_folder_goes_to_the_trash_then_the_disc_is_read	next/batch --force: the old target folder was deleted with shutil.rmtree
+trash_dir	TestTrashTarget.test_b_a_trash_that_fails_stops_before_the_read	a target folder that could not be removed: the disc was read anyway
