@@ -6425,6 +6425,361 @@ class TestCommandHelpDescriptions(unittest.TestCase):
         self.assertIn("cam wheel", p.description or "")
 
 
+# ---------------------------------------------------------------------------
+# Test harness: a scratch folder per test, fake tools, a fake USB device, a
+# fake clock and child processes. Test mode is the environment variable
+# MY_NIMBIE_TESTS, which names the current scratch and every child inherits.
+# ---------------------------------------------------------------------------
+@dataclasses.dataclass
+class _TestRoot:
+    """The run's root folder, its scratch count, and the runner's start values
+    that each new scratch puts back."""
+    path: str
+    stdout: Any
+    stderr: Any
+    handlers: dict[int, Callable[[int, FrameType | None], Any] | int | signal.Handlers | None]
+    count: int = 0
+
+
+_test_root: _TestRoot | None = None
+
+
+def scratch() -> str:
+    """The current test's scratch folder (in a child too: the variable is inherited)."""
+    return os.environ["MY_NIMBIE_TESTS"]
+
+
+def test_site(s: str) -> Site:
+    """The site of scratch S: both bases are S, so the user folder is S/tests."""
+    return Site(data_base_dir=s, log_base_dir=s)
+
+
+def test_state_paths(s: str) -> dict[str, str]:
+    """The state paths of scratch S, for the user "tests"."""
+    return state_paths(test_site(s), "tests")
+
+
+def test_env(s: str, base: dict[str, str] | None = None, **overrides: str) -> dict[str, str]:
+    """A child's environment: BASE (default os.environ), then OVERRIDES, then
+    MY_NIMBIE_TESTS=S, so no child leaves test mode."""
+    env = dict(os.environ if base is None else base)
+    env.update(overrides)
+    env["MY_NIMBIE_TESTS"] = s
+    return env
+
+
+# The default fakes: dash scripts in <scratch>/bin that append their argv to
+# <scratch>/calls. {S} is the scratch.
+_FAKE_TOOLS: Final[dict[str, str]] = {
+    "drutil": """printf '%s\\n' "drutil $*" >> '{S}/calls'
+case " $* " in
+  *" list "*) printf '   Vendor   Product           Rev\\n1  PIONEER  BD-RW   BDR-XD05 1.10\\n' ;;
+  *" status "*) printf '   Vendor   Product           Rev\\n   PIONEER  BD-RW   BDR-XD05 1.10\\n\\n           Type: No Media Inserted\\n' ;;
+  *" tray eject "*) echo out > '{S}/tray' ;;
+  *" tray close "*) echo in > '{S}/tray' ;;
+esac
+exit 0
+""",
+    "diskutil": """printf '%s\\n' "diskutil $*" >> '{S}/calls'
+case "$1" in
+  unmount) rm -f '{S}/mounted'; exit 0 ;;
+  *) exit 1 ;;
+esac
+""",
+    "caffeinate": """printf '%s\\n' "caffeinate $*" >> '{S}/calls'
+""",
+    "trash": """printf '%s\\n' "trash $*" >> '{S}/calls'
+""",
+    "reader": """printf '%s\\n' "reader $*" >> '{S}/calls'
+""",
+    "ps": """printf '%s\\n' "ps $*" >> '{S}/calls'
+exec /bin/ps "$@"
+""",
+}
+
+
+def write_fake_tool(s: str, name: str, body: str) -> str:
+    """Write <S>/bin/NAME, a dash script running BODY ({S} replaced by S); its path."""
+    path = os.path.join(s, "bin", name)
+    with open(path, "w") as f:
+        f.write("#!/bin/dash\n" + body.replace("{S}", s))
+    os.chmod(path, 0o755)
+    return path
+
+
+def _scratch_conf(s: str) -> str:
+    """The example config, pointed at scratch S: mount point S/mnt, every target
+    S/out, every on_load_* and on_validate S/bin/reader."""
+    reader = os.path.join(s, "bin", "reader")
+    text = generate_example_config()
+    text = re.sub(r"(?m)^(    mount_point =).*$", rf"\g<1> {s}/mnt", text)
+    text = re.sub(r"(?m)^(    (?:rip_dvd|rip_audiocd|read_dvd) =).*$", rf"\g<1> {s}/out", text)
+    text = re.sub(r"(?m)^    # default =.*$", f"    default = {s}/out", text)
+    text = re.sub(r"(?m)^(    on_load_[A-Z_]+ =).*$", rf"\g<1> {reader}", text)
+    text = re.sub(r"(?m)^    # on_load_DEFAULT = ripdvd$", f"    on_load_DEFAULT = {reader}", text)
+    text = re.sub(r"(?m)^(    on_validate =).*$", rf"\g<1> {reader}", text)
+    return text
+
+
+def new_scratch() -> str:
+    """A fresh <root>/<k>/ for the next test: bin/ with the default fakes,
+    tests/ (the user folder), my-nimbie/ (the cross-user folder), mnt/, out/ and
+    conf; test mode set to it, the state paths pointed into it, and the module
+    state put back to the runner's start values. Its path."""
+    global interrupted, dry_run, debug, verbose, deepdebug, _debug_log_fh
+    root = _test_root
+    assert root is not None, "new_scratch() runs under _run_tests"
+    root.count += 1
+    s = os.path.join(root.path, str(root.count))
+    for d in ("bin", "tests", "my-nimbie", "mnt", "out"):
+        os.makedirs(os.path.join(s, d))
+    for name, body in _FAKE_TOOLS.items():
+        write_fake_tool(s, name, body)
+    with open(os.path.join(s, "conf"), "w") as f:
+        f.write(_scratch_conf(s))
+    os.environ["MY_NIMBIE_TESTS"] = s
+    set_state_paths(test_state_paths(s))
+    interrupted = dry_run = debug = verbose = deepdebug = False
+    if _debug_log_fh is not None:
+        _debug_log_fh.close()
+        _debug_log_fh = None
+    sys.stdout, sys.stderr = root.stdout, root.stderr
+    for sig, handler in root.handlers.items():
+        signal.signal(sig, handler)
+    return s
+
+
+def calls(s: str) -> list[str]:
+    """The fake tools' calls in scratch S, one "<tool> <args>" per call."""
+    try:
+        with open(os.path.join(s, "calls")) as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
+
+
+class FakeClock:
+    """Patches time.sleep, time.monotonic and time.time while entered: a sleep
+    advances the clock and yields, so the long waits take no real time."""
+
+    def __init__(self, start: float = 1_000_000.0) -> None:
+        self.now = start
+        self._lock = threading.Lock()
+        self._patches: list[Any] = []
+
+    def sleep(self, secs: float) -> None:
+        self.advance(secs)
+        _real_sleep(0)
+
+    def advance(self, secs: float) -> None:
+        with self._lock:
+            self.now += max(0.0, secs)
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def time(self) -> float:
+        return self.now
+
+    def __enter__(self) -> FakeClock:
+        from unittest import mock
+        global _fake_clock
+        self._patches = [mock.patch.object(time, "sleep", self.sleep),
+                         mock.patch.object(time, "monotonic", self.monotonic),
+                         mock.patch.object(time, "time", self.time)]
+        for p in self._patches:
+            p.start()
+        _fake_clock = self
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        global _fake_clock
+        _fake_clock = None
+        for p in reversed(self._patches):
+            p.stop()
+
+
+_real_sleep: Final = time.sleep
+_fake_clock: FakeClock | None = None
+
+
+@dataclasses.dataclass
+class FakeRead:
+    """One scripted read: DATA (b"" an empty packet), after HOOK runs, and after
+    a line arrives on the FIFO <scratch>/release when BLOCK."""
+    data: bytes = b""
+    hook: Callable[[], None] | None = None
+    block: bool = False
+
+
+def _usb_timeout_error() -> OSError:
+    """What libusb raises when a read times out (pyusb's USBTimeoutError, errno 60)."""
+    try:
+        import usb.core  # pyright: ignore[reportMissingTypeStubs] -- typed by the Protocols above
+        return cast(OSError, usb.core.USBTimeoutError("Operation timed out", -7, 60))  # pyright: ignore[reportUnknownMemberType] -- pyusb is unannotated
+    except (ImportError, AttributeError):
+        return OSError(60, "Operation timed out")
+
+
+class _FakeConfig:
+    def __iter__(self) -> Iterator[UsbInterface]:
+        return iter([])
+
+
+class FakeDev:
+    """The Nimbie's endpoint pair, scripted, under the real NimbieDevice. Each
+    write queues the reply scripted for its command (bytes 2-3 of an 8-byte
+    packet, byte 0 of a 64-byte one): the next one script() gave, else, for
+    GET_STATE, `OK`, `{bits}`, `AT+O` from STATE with bit 5 from <scratch>/tray.
+    A read with nothing queued fails as libusb's timeout, after advancing the
+    FakeClock by its timeout. Every write and read goes to <scratch>/fakedev.log
+    as `<seq> <thread> W|R <hex>`."""
+
+    manufacturer: str | None = "FakeDev"
+    product: str | None = "Nimbie"
+    bDeviceClass: int = 0
+    bNumConfigurations: int = 1
+
+    def __init__(self, state: str = "000000000") -> None:
+        self.state = state
+        self.replies: dict[tuple[int, ...], list[list[FakeRead]]] = {}
+        self.queue: list[FakeRead] = []
+        self.writes: list[bytes] = []
+        self.read_timeouts: list[int | None] = []
+        self._seq = 0
+        self._lock = threading.Lock()
+
+    def script(self, cmd: tuple[int, ...], *reads: bytes | FakeRead) -> None:
+        """Queue the reply to the next write of CMD: a packet per item."""
+        self.replies.setdefault(cmd, []).append([r if isinstance(r, FakeRead) else FakeRead(r) for r in reads])
+
+    def bits(self) -> str:
+        """STATE, its bit 5 from <scratch>/tray when that file exists."""
+        bits = list(self.state)
+        try:
+            with open(os.path.join(scratch(), "tray")) as f:
+                bits[5] = "1" if f.read().strip() == "out" else "0"
+        except FileNotFoundError:
+            pass
+        return "".join(bits)
+
+    def _log(self, line: str) -> None:
+        with self._lock:
+            self._seq += 1
+            with open(os.path.join(scratch(), "fakedev.log"), "a") as f:
+                f.write(f"{self._seq} {threading.current_thread().name} {line}\n")
+
+    def write(self, endpoint: int, data: bytes | bytearray, timeout: int | None = None) -> int:
+        pkt = bytes(data)
+        self._log(f"W {pkt.hex()}")
+        self.writes.append(pkt)
+        cmd = (pkt[2], pkt[3]) if len(pkt) == 8 else (pkt[0],)
+        scripted = self.replies.get(cmd)
+        if scripted:
+            self.queue.extend(scripted.pop(0))
+        elif cmd == (CMD_GET_STATE[0], 0):
+            self.queue.extend([FakeRead(b"OK"), FakeRead(b"{" + self.bits().encode() + b"}"), FakeRead(AT_OK.encode())])
+        return len(pkt)
+
+    def read(self, endpoint: int, size: int, timeout: int | None = None) -> array[int]:
+        self.read_timeouts.append(timeout)
+        if not self.queue:
+            self._log(f"R timeout {timeout}")
+            if _fake_clock is not None:
+                _fake_clock.advance((timeout or 0) / 1000)
+            raise _usb_timeout_error()
+        r = self.queue.pop(0)
+        if r.block:
+            with open(os.path.join(scratch(), "release")) as fifo:
+                fifo.readline()
+        if r.hook is not None:
+            r.hook()
+        self._log(f"R {r.data.hex()}")
+        return array("B", r.data)
+
+    def get_active_configuration(self) -> UsbConfiguration:
+        return _FakeConfig()
+
+    def is_kernel_driver_active(self, interface: int) -> bool:
+        return False
+
+    def detach_kernel_driver(self, interface: int) -> None:
+        pass
+
+    def attach_kernel_driver(self, interface: int) -> None:
+        pass
+
+    def set_configuration(self) -> None:
+        pass
+
+    def reset(self) -> None:
+        self._log("reset")
+
+
+def fakedev_log(s: str) -> list[str]:
+    """<S>/fakedev.log's lines, without their sequence number and thread."""
+    try:
+        with open(os.path.join(s, "fakedev.log")) as f:
+            return [ln.split(" ", 2)[2] for ln in f.read().splitlines()]
+    except FileNotFoundError:
+        return []
+
+
+def release_fifo(s: str) -> None:
+    """Make <S>/release, the FIFO a blocking FakeRead waits on."""
+    os.mkfifo(os.path.join(s, "release"))
+
+
+def write_release(s: str, timeout: float = 10) -> None:
+    """Write one line to <S>/release, retrying ENXIO (no reader yet) for at most
+    TIMEOUT seconds, so a dead child fails the test instead of hanging it."""
+    import errno
+    deadline = _real_monotonic() + timeout
+    while True:
+        try:
+            fd = os.open(os.path.join(s, "release"), os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as e:
+            if e.errno != errno.ENXIO or _real_monotonic() > deadline:
+                raise
+            _real_sleep(0.05)
+            continue
+        try:
+            os.write(fd, b"go\n")
+        finally:
+            os.close(fd)
+        return
+
+
+_real_monotonic: Final = time.monotonic
+
+# The cases run_child_case() runs in a child, by name; the rows that need one add it.
+_CHILD_CASES: dict[str, Callable[[list[str]], None]] = {}
+
+_CHILD_LAUNCH: Final = ("import importlib.util, sys\n"
+                        "spec = importlib.util.spec_from_file_location('my_nimbie', sys.argv[1])\n"
+                        "assert spec is not None and spec.loader is not None\n"
+                        "m = importlib.util.module_from_spec(spec)\n"
+                        "sys.modules['my_nimbie'] = m\n"
+                        "spec.loader.exec_module(m)\n"
+                        "m.run_child_case(sys.argv[2], sys.argv[3:])\n")
+
+
+def run_child_case(name: str, argv: list[str]) -> NoReturn:
+    """In a child: point the state paths into the inherited scratch, run the
+    case NAME with ARGV, exit 0 when it returns."""
+    set_state_paths(test_state_paths(scratch()))
+    _CHILD_CASES[name](argv)
+    sys.exit(0)
+
+
+def start_child_case(name: str, *argv: str) -> subprocess.Popen[str]:
+    """Start the case NAME in a child of its own session, in test mode on the
+    current scratch, output piped; signal it with os.killpg(child.pid, sig)."""
+    return subprocess.Popen([sys.executable, "-I", "-B", "-c", _CHILD_LAUNCH, os.path.realpath(__file__), name, *argv],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            start_new_session=True, env=test_env(scratch()))
+
+
 class _ScriptedNimbie(NimbieDevice):
     """A NimbieDevice answering each command from a script and GET_STATE from a fixed state: no USB."""
 
