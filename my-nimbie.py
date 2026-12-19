@@ -1391,6 +1391,7 @@ def _setup_log_tee(logpath: str) -> None:
             stdin=subprocess.PIPE,
             stdout=orig_stdout_fd,   # tee's stdout → original terminal
             close_fds=True,
+            start_new_session=True,  # no terminal signal ends it: the run's last line still reaches the log
         )
         os.close(orig_stdout_fd)
 
@@ -8737,6 +8738,16 @@ class TestReaderInterrupt(unittest.TestCase):
             self.assertIn("ERROR 079 [130]: stopped at the read: #1 in the closed drive, not known to be read; "
                           "INTERRUPTED: a signal ended the reader (rc 143)", out)
             self.assertTrue(_read_lines(DEFAULT_RESULT_FILE)[-1].endswith("  STOPPED 079"), out[-1500:])
+
+    def test_c_a_signal_leaves_the_log_whole(self) -> None:
+        s = scratch()
+        log = os.path.join(s, "tests", "tee.log")
+        reader = "echo $$ > {S}/started\nsleep 30 &\nwait\n"
+        rc, out = self._run(("-L", log, "batch", "--max", "1"), reader, 1)
+        lines = [x for x in _read_lines(log) if x.strip()]
+        self.assertEqual(rc, 130, out[-1500:])
+        self.assertTrue(lines and lines[-1].strip().startswith("ERROR 079 [130]: stopped at the read"), lines[-5:])
+        self.assertNotIn("Traceback", "\n".join(lines))
 
     def test_b_two_signals_leave_no_reader_behind(self) -> None:
         s = scratch()
