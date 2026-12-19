@@ -9,7 +9,9 @@ batch disc processing with configurable commands (e.g. my-handbrake).
 # outside the venv, on whatever python3 is first on the PATH.
 from __future__ import annotations
 
-from typing import Final
+import dataclasses
+import threading
+from typing import Final, Literal
 
 # SCRIPT_VERSION names the release these bytes are BASED on, SCRIPT_COMMIT the
 # commit that release builds on; `my-rollout release my-nimbie` sets both, in
@@ -21,11 +23,91 @@ __copyleft__ = "Copyleft (ↄ) 2026 Tormen <tormen@mail.ch>"
 __license__ = "All rights reversed."
 
 
-def err(code: str, text: str = "", rc: int = 1) -> NoReturn:
-    """The one error exit: `ERROR <code> [<rc>]: <text>` on stderr, then exit rc.
-    The code is unique per call, so grepping it lands on the line that failed."""
+# A stop: these stand above err, with stdlib imports only, since the venv
+# bootstrap calls err before the rest of the file loads.
+Letter = Literal["D", "T", "G", "M", "H", "U", "R", "N"]
+LETTERS: Final[tuple[Letter, ...]] = ("D", "T", "G", "M", "H", "U", "R", "N")
+
+# Where the disc is, per letter (#N the disc's index). The next: texts come
+# with the rows that build their verbs; until then a stop line names the place.
+_WHERE: Final[dict[Letter, str]] = {
+    "D": "#N in the closed drive, not known to be read",
+    "T": "#N on the open tray, nothing held",
+    "G": "#N must be taken out by hand; a HAND marker is kept",
+    "M": "#N may be in the mechanism; a marker, if any, is kept",
+    "H": "bit 4 reads 1 and nothing explains it: a disc may be in the mechanism",
+    "U": "a USB write or read failed",
+    "R": "#N went to the lower bin by the owner's REJECT; the run stopped; a REJECT marker is kept",
+    "N": "nothing moved, nothing in hand",
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class Place:
+    """Where a stop leaves the disc: its letter, the disc's index (None: `#?`),
+    the run's flavor (None: `<flavor>`) and verb (None: `batch`)."""
+    letter: Letter
+    nr: int | None
+    flavor: str | None
+    verb: str | None
+
+    def where_text(self) -> str:
+        return _WHERE[self.letter].replace("#N", "#?" if self.nr is None else f"#{self.nr}")
+
+    def next_text(self) -> str:
+        return ""
+
+
+def where(letter: Letter, nr: int | None, flavor: str | None, verb: str | None) -> Place:
+    """The place of a stop: the one owner of the place table's texts."""
+    return Place(letter, nr, flavor, verb)
+
+
+@dataclasses.dataclass(frozen=True)
+class Stop:
+    """One stop of this process: what err recorded, by which thread, and where."""
+    code: str
+    text: str
+    rc: int
+    thread: str
+    place: Place | None
+    evidence: str
+
+    def line(self) -> str:
+        """The stop line: TEXT with no place, else `stopped at <text>: <where>;
+        <evidence>; next: <next>` (evidence and next only when there are any)."""
+        if self.place is None:
+            return self.text
+        parts = [f"stopped at {self.text}: {self.place.where_text()}"]
+        if self.evidence:
+            parts.append(self.evidence)
+        nxt = self.place.next_text()
+        if nxt:
+            parts.append(f"next: {nxt}")
+        return "; ".join(parts)
+
+
+_STOP: Stop | None = None   # the stop of this process: err records it first
+_IN_RUN = False             # inside batch's and next's span: err records, end_stopped prints
+
+
+def err(code: str, text: str = "", rc: int = 1, place: Place | None = None, evidence: str = "") -> NoReturn:
+    """The one error exit: records the stop in _STOP, then `ERROR <code> [<rc>]:
+    <line>` on stderr and exit rc. The code is unique per call, so grepping it
+    lands on the line that failed. Off the main thread it records (no place,
+    and only the first stop) and ends that thread silently; inside a run
+    (_IN_RUN) it records and leaves the printing to end_stopped."""
+    global _STOP
     import sys
-    print(f"\n  ERROR {code} [{rc}]: {text}\n", file=sys.stderr)
+    thread = threading.current_thread()
+    if thread is not threading.main_thread():
+        if _STOP is None:
+            _STOP = Stop(code, text, rc, thread.name, None, evidence)  # pyright: ignore[reportConstantRedefinition]
+        raise SystemExit(rc)
+    _STOP = Stop(code, text, rc, thread.name, place, evidence)  # pyright: ignore[reportConstantRedefinition]
+    if _IN_RUN:
+        raise SystemExit(rc)
+    print(f"\n  ERROR {code} [{rc}]: {_STOP.line()}\n", file=sys.stderr)
     sys.exit(rc)
 
 
@@ -123,13 +205,11 @@ if os.path.realpath(sys.prefix) != os.path.realpath(VENV_DIR):
 
 import argparse
 import configparser
-import dataclasses
 import datetime
 import pwd
 import re
 import shutil
 import signal
-import threading
 import time
 from array import array
 from collections.abc import Callable, Iterable, Iterator
@@ -721,6 +801,20 @@ class DiscResult(TypedDict):
     timestamp: str
 
 
+TERMINAL_STATES: Final = ("finished", "interrupted", "stopped")   # a run in these has ended
+
+
+@dataclasses.dataclass(frozen=True)
+class RecordedStop:
+    """STATUS_FILE's copy of a run's stop (its `stop=` line)."""
+    code: str
+    letter: Letter | None
+    nr: int | None
+    flavor: str
+    verb: str
+    disc_target_dir: str
+
+
 class BatchStatus:
     """Tracks batch progress, writes status file, handles SIGUSR1."""
 
@@ -744,6 +838,7 @@ class BatchStatus:
         self.disc_load_start: float | None = None  # when current disc loading began (for total time)
         self.disc_results: list[DiscResult] = []  # list of dicts: {index, dir_name, size, elapsed, total_elapsed, rc, result}
         self.last_disc: DiscResult | None = None   # last completed disc result dict
+        self.stop_line = ""   # `<code> <letter> <nr>` of the run's stop, written by end_stopped
 
     def update(self, current: str, disc_nr: int | None=None, command: str | None=None, disc_target_dir: str | None=None) -> None:
         """Update state and rewrite status file."""
@@ -920,6 +1015,8 @@ class BatchStatus:
                 lines.append(f"command={self.command}")
             if self.disc_target_dir:
                 lines.append(f"disc_target_dir={self.disc_target_dir}")
+            if self.stop_line:
+                lines.append(f"stop={self.stop_line}")
             if self.last_disc:
                 d = self.last_disc
                 size_str = _format_size(d["size"]) if d["size"] else "?"
@@ -960,6 +1057,34 @@ class BatchStatus:
             pass
         except OSError as e:
             dbg(f"Failed to remove status file: {e}")
+
+    @staticmethod
+    def read_stop() -> RecordedStop | None:
+        """The recorded stop: None unless STATUS_FILE's state is "stopped" and it
+        holds a `stop=` line."""
+        sf = BatchStatus.read_file()
+        if sf.get("state") != "stopped" or "stop" not in sf:
+            return None
+        code, letter, nr = (sf["stop"].split() + ["", "", ""])[:3]
+        letters: dict[str, Letter] = {x: x for x in LETTERS}
+        return RecordedStop(code, letters.get(letter), int(nr) if nr.isdigit() else None,
+                            sf.get("flavor", ""), sf.get("mode", ""), sf.get("disc_target_dir", ""))
+
+    @staticmethod
+    def clear_stop() -> None:
+        """Rewrite STATUS_FILE without its `stop=` line and with state=finished,
+        so the recorded stop is used once."""
+        try:
+            with open(STATUS_FILE) as f:
+                old = f.read().splitlines()
+        except OSError:
+            return
+        new = ["state=finished" if ln.startswith("state=") else ln for ln in old if not ln.startswith("stop=")]
+        dbg(f"clear_stop: {STATUS_FILE} without its stop= line")
+        tmp = f"{STATUS_FILE}.tmp"
+        with open(tmp, "w") as f:
+            f.write("\n".join(new) + "\n")
+        os.replace(tmp, STATUS_FILE)
 
     @staticmethod
     def read_file() -> dict[str, str]:
@@ -1122,6 +1247,32 @@ def dbg(text: str) -> None:
         else:
             print(f"{_ts()}|  DBG: {text}", file=sys.stderr)
 
+def stop(code: str, what: str, place: Place, evidence: str, rc: int = 1) -> NoReturn:
+    """Stop at PLACE: logs the letter, code and evidence, then err with them."""
+    dbg(f"stop: {place.letter} {code} at {what}; evidence: {evidence or '-'}; "
+        f"thread {threading.current_thread().name}")
+    err(code, what, rc, place, evidence)
+
+
+def raise_recorded() -> None:
+    """The main thread's check before a motion: a stop another thread recorded
+    is raised here, at place U, with its code and text."""
+    rec = _STOP
+    if threading.current_thread() is not threading.main_thread() or rec is None:
+        return
+    if rec.thread == threading.current_thread().name:
+        return
+    dbg(f"raise_recorded: {rec.code} recorded by thread {rec.thread}: raised by the main thread")
+    err(rec.code, rec.text, rec.rc, where("U", None, None, None), f"recorded by thread {rec.thread}")
+
+
+def add_evidence(text: str) -> None:
+    """Add TEXT to the recorded stop's evidence."""
+    global _STOP
+    if _STOP is not None:
+        _STOP = dataclasses.replace(_STOP, evidence=f"{_STOP.evidence}; {text}" if _STOP.evidence else text)  # pyright: ignore[reportConstantRedefinition]
+
+
 def ddbg(text: str) -> None:
     if deepdebug:
         if _debug_log_fh:
@@ -1164,6 +1315,10 @@ def _setup_log_tee(logpath: str) -> None:
     import atexit
 
     try:
+        # What was printed before stays before: a pipe's buffered stdout would
+        # otherwise reach the log at exit, after the run's last line.
+        sys.stdout.flush()
+        sys.stderr.flush()
         # Save a dup of the original terminal stdout before we redirect it.
         orig_stdout_fd = os.dup(1)
 
@@ -1451,6 +1606,8 @@ def run_tool(name: str, *args: str, timeout: float | None = None) -> subprocess.
     """Run the TOOLS program `name` to its end, its output captured as text and its
     rc not checked. A missing program raises FileNotFoundError and a timeout
     TimeoutExpired, as subprocess.run does. -D logs argv, rc and output."""
+    if name == "drutil" and "tray" in args:
+        raise_recorded()   # drutil tray moves the device: nothing moves after a stop
     argv = [tool_path(name), *args]
     dbg(f"run_tool: {' '.join(argv)} (timeout {timeout})")
     try:
@@ -1924,14 +2081,15 @@ class NimbieDevice:
         try:
             self.connect()
             dbg("reconnect: clean reconnect succeeded")
-        except (Exception, SystemExit):
+        except Exception:
             dbg("reconnect: clean reconnect failed, trying USB reset...")
             self.reset_usb()
 
     # -- Low-level USB I/O --
 
     def _send_command(self, cmd_tuple: tuple[int, ...], description: str="") -> None:
-        """Send a command via interrupt OUT endpoint.
+        """Send a command via interrupt OUT endpoint, under the RLock; a stop another
+        thread recorded is raised first, so nothing is written after it.
 
         cmd_tuple: tuple of command bytes, placed at byte[2] onward in an 8-byte packet.
         On USB I/O error, attempts automatic recovery via USB bus reset.
@@ -1943,30 +2101,32 @@ class NimbieDevice:
         for i, b in enumerate(cmd_tuple):
             pkt[2 + i] = b
 
-        dbg(f"Sending {description}: {pkt.hex()}")
+        with self._usb_lock:
+            raise_recorded()   # a stop another thread recorded: nothing is written after it
+            dbg(f"Sending {description}: {pkt.hex()}")
 
-        try:
-            written = self.dev.write(EP_OUT, pkt, timeout=5000)
-            ddbg(f"  Write OK: {written} bytes to EP {EP_OUT:#04x}")
-        except Exception as e:
-            # Attempt USB recovery before giving up
-            warn(f"USB write failed ({description}): {e} — attempting USB recovery...")
             try:
-                self.reconnect()
-                # Retry the write after recovery
                 written = self.dev.write(EP_OUT, pkt, timeout=5000)
-                ddbg(f"  Write OK after recovery: {written} bytes to EP {EP_OUT:#04x}")
-                return
-            except (Exception, SystemExit):
-                pass
-            err("024", f"USB write failed ({description}): {e}\n\n"
-                f"  USB recovery also failed.\n\n"
-                f"  Possible reasons:\n"
-                f"    - Device disconnected or not powered on\n"
-                f"    - USB interface not properly claimed\n"
-                f"    - macOS blocking USB access — check:\n"
-                f"      System Settings → Privacy & Security → USB\n"
-                f"    - Try: unplug device, wait 5s, reconnect")
+                ddbg(f"  Write OK: {written} bytes to EP {EP_OUT:#04x}")
+            except Exception as e:
+                # Attempt USB recovery before giving up
+                warn(f"USB write failed ({description}): {e} — attempting USB recovery...")
+                try:
+                    self.reconnect()
+                    # Retry the write after recovery
+                    written = self.dev.write(EP_OUT, pkt, timeout=5000)
+                    ddbg(f"  Write OK after recovery: {written} bytes to EP {EP_OUT:#04x}")
+                    return
+                except (Exception, SystemExit):
+                    pass
+                err("024", f"USB write failed ({description}): {e}\n\n"
+                    f"  USB recovery also failed.\n\n"
+                    f"  Possible reasons:\n"
+                    f"    - Device disconnected or not powered on\n"
+                    f"    - USB interface not properly claimed\n"
+                    f"    - macOS blocking USB access — check:\n"
+                    f"      System Settings → Privacy & Security → USB\n"
+                    f"    - Try: unplug device, wait 5s, reconnect")
 
     def _read_responses(self, timeout: int=3000, max_reads: int=20, wait_for_at: bool=False) -> list[str]:
         """Read all pending responses from interrupt IN endpoint.
@@ -2078,7 +2238,7 @@ class NimbieDevice:
                     self.reconnect()
                     responses = self.send_and_read(CMD_GET_STATE, "GET_STATE", timeout=20000)
                     bits = self._find_state_string(responses)
-                except (Exception, SystemExit):
+                except Exception:
                     pass
 
         if bits is None:
@@ -2135,7 +2295,7 @@ class NimbieDevice:
                     warn(f"poll_state: {transient_fails} consecutive USB failures — attempting USB recovery...")
                     try:
                         self.reconnect()
-                    except (Exception, SystemExit):
+                    except Exception:
                         dbg("poll_state: USB recovery failed, continuing to poll...")
                 time.sleep(interval)
                 continue
@@ -4553,7 +4713,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
 
     # Detect stale status file: process died without cleaning up
     process_crashed = False
-    if sf and sf.get("state") not in ("finished", "interrupted"):
+    if sf and sf.get("state") not in TERMINAL_STATES:
         pid_str = sf.get("pid")
         process_alive = False
         if pid_str:
@@ -4697,7 +4857,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
         return
         # Don't fall through — we already queried hardware above
 
-    if not process_crashed and sf and sf.get("state") not in ("finished", "interrupted"):
+    if not process_crashed and sf and sf.get("state") not in TERMINAL_STATES:
         mode_label = "my-nimbie batch" if is_batch else "my-nimbie next"
         msg(f"{ts}  '{mode_label}' in progress:")
         cli_str = sf.get('cli')
@@ -4816,7 +4976,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
         return
 
     # Show last run result if available (even after finished)
-    if sf and sf.get("state") in ("finished", "interrupted"):
+    if sf and sf.get("state") in TERMINAL_STATES:
         mode_label = "my-nimbie batch" if is_batch else "my-nimbie next"
         msg(f"Last '{mode_label}': {sf.get('flavor', '?')} — {sf.get('state')}")
         if sf.get("cli"):
@@ -5001,8 +5161,44 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
         msg("    my-nimbie reset --diagnostics")
 
 
+def end_stopped(status: BatchStatus, collector: _CollectorThread | None, e: SystemExit) -> NoReturn:
+    """The end of a run that a SystemExit left: records a signal's stop when none
+    was recorded (M, rc 130), fills the place from STATUS, writes `stop=` and the
+    summary, the trailer `STOPPED <code>`, stops the collector, then prints the
+    stop line last and exits with the stop's rc."""
+    global _STOP, _IN_RUN
+    dbg(f"end_stopped: SystemExit({e.code}); recorded: {_STOP}")
+    if _STOP is None:
+        try:
+            stop("073", "a signal", where("M", None, None, None), "no stop was recorded: a signal ended the run", rc=130)
+        except SystemExit:
+            pass
+    rec = _STOP
+    assert rec is not None, "end_stopped: stop() records"
+    p = rec.place
+    if p is not None:
+        nr = p.nr
+        if nr is None and status.disc_nr >= 1:
+            nr = status.disc_nr + (status.idx_offset or 0)
+        p = dataclasses.replace(p, nr=nr, flavor=p.flavor or status.flavor, verb=p.verb or status.mode)
+        rec = dataclasses.replace(rec, place=p)
+        _STOP = rec  # pyright: ignore[reportConstantRedefinition]
+    status.stop_line = f"{rec.code} {p.letter if p else '-'} {p.nr if p and p.nr is not None else '?'}"
+    dbg(f"end_stopped: stop={status.stop_line}")
+    status.finish("stopped")
+    status.write_result_trailer(f"STOPPED {rec.code}")
+    if collector is not None:
+        collector.stop_event.set()
+        collector.join(timeout=1.0)
+        dbg(f"end_stopped: collector joined (alive: {collector.is_alive()})")
+    _IN_RUN = False  # pyright: ignore[reportConstantRedefinition]
+    print(f"\n  ERROR {rec.code} [{rec.rc}]: {rec.line()}\n", file=sys.stderr)
+    sys.exit(rec.rc)
+
+
 def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
     """Process exactly one disc: load → run command → accept/reject."""
+    global _IN_RUN
     dbg("cmd_next: starting")
     mount_point = config.get("nimbie", "mount_point")
     on_validate = config.get("commands", "on_validate")
@@ -5079,227 +5275,240 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
         _rotate_run_files(status_json=status_json)
     status = BatchStatus(flavor, mount_point, target_dir, idx_offset=effective_offset, mode="next", result_file=result_file,
                          dry_run=dry_run)
-    status.write_result_header()
-    status.update("starting", disc_nr=disc_nr)
-
-    _collector_thread = None
-    if not dry_run:
-        msg(f"  Status log: {status_json}  (tail -f to watch)")
-        _collector_thread = _start_status_json_collector(nimbie, status_json)
-
-    # Check if a disc is already in the drive (before printing startup info)
-    use_loaded = getattr(args, "use_loaded", False)
-    if not dry_run:
-        disc_location = _detect_disc_in_drive(nimbie)
-        if disc_location and not use_loaded:
-            err("055", f"Disc already in drive: {disc_location}\n\n"
-                f"  Cannot load a new disc — there is already one in the drive.\n\n"
-                f"  Options:\n"
-                f"    my-nimbie eject              — eject disc to accept bin, then retry\n"
-                f"    my-nimbie reject             — eject disc to reject bin, then retry\n"
-                f"    my-nimbie next --use-loaded  — process the disc already in the drive")
-
-    msg(f"Processing next disc (flavor: {flavor_label})")
-    msg(f"  Command:    {on_load}")
-    msg(f"  Mount:      {mount_point}")
-    msg(f"  Target dir: {target_dir}")
-    msg(f"  Dir name:   {dir_name}")
-
-    status.start_disc_timer()
-
-    if use_loaded:
-        msg("\n  --use-loaded: processing disc already in drive")
-        has_more = True  # hopper status unknown, assume more discs
-        if not dry_run:
-            hw = nimbie.get_state(fatal=False)
-            dbg(f"cmd_next --use-loaded: state={hw}")
-            if hw is None:
-                # USB may have been briefly busy (e.g. just released from another process).
-                # Default-safe action: close the tray. drutil tray close is harmless if
-                # the tray is already closed, and critical if it's open with a disc on it.
-                msg("  State read failed — closing tray as a precaution...")
-                nimbie.close_tray()
-            elif hw["disc_in_tray"] and hw["tray_out"]:
-                # Disc is on the open tray — close it first
-                msg("  Disc is on open tray — closing tray...")
-                nimbie.close_tray()
-            elif not mounted(mount_point):
-                # Disc is in closed drive but not mounted — try to mount it
-                status.update("mounting")
-                msg(f"  Disc not mounted — mounting...")
-                run_tool("diskutil", "mount", mount_point, timeout=30)
-    else:
-        # Load
-        status.update("loading")
-        msg("\n  Loading disc from hopper...")
-        dbg("cmd_next: calling nimbie.load_disc()")
-        has_more = nimbie.load_disc()
-        dbg(f"cmd_next: load_disc returned has_more={has_more}")
-
-        # Same load-failed guard as cmd_batch: if no disc landed, don't try to mount.
-        if not dry_run and not has_more:
-            _chk = nimbie.get_state(fatal=False)
-            if _chk and not _chk["disc_in_tray"]:
-                err("056", "Load failed: disc did not reach the tray.\n\n"
-                    "  The disc is stuck in the cam wheel clamps between the hopper and tray.\n"
-                    "\n"
-                    "  Recovery options:\n"
-                    "    my-nimbie eject   — close tray + CMD_ACCEPT → disc drops to accept bin\n"
-                    "    my-nimbie reject  — close tray + CMD_REJECT → disc drops to reject bin\n"
-                    "    my-nimbie reset   — full hardware reset + auto-recovery\n"
-                    "\n"
-                    "  After recovery, reload and retry:\n"
-                    "    my-nimbie next --use-loaded   (if disc is now seated on tray)")
-
-    if not dry_run:
-        if not mounted(mount_point):
-            status.update("waiting for mount")
-            vrb(f"  Waiting {settle_time}s for disc to settle...")
-            time.sleep(settle_time)
-
-        dbg(f"cmd_next: waiting for mount at {mount_point}")
-        if not wait_for_mount(mount_point, mount_timeout, poll_interval):
-            warn(f"Disc did not mount within {mount_timeout}s — rejecting")
-            dbg("cmd_next: mount timeout, rejecting disc")
-            nimbie.eject_reject()
-            return
-        dbg("cmd_next: disc mounted successfully")
-
-    # Clear DVD title cache for new disc
-    _dvd_title_cache.clear()
-    dbg("cmd_next: DVD title cache cleared, rebuilding dir_name with mounted disc")
-
-    # Rebuild dir_name now that disc is mounted (DVD_TITLE may be available)
-    dir_name_part = build_dir_name(config, disc_nr, mount_point, flavor, cli_naming)
-    dir_name = os.path.join(target_dir, dir_name_part) if target_dir else dir_name_part
-    msg(f"  Dir name:   {dir_name}")
-
-    # Get source size before running command (for result tracking)
-    source_size = _get_mount_size(mount_point)
-
-    # Duplicate check: if the target dir already exists with the same byte count,
-    # the disc was already read. Skip re-reading unless --force is set.
-    force_flag = getattr(args, "force", False)
-    exist_action, exist_reason = _check_existing_dir(dir_name, source_size, force_flag, mount_point=mount_point)
-    if exist_action == "skip":
-        warn(f"Disc #{disc_nr + (effective_offset or 0)}: already read — {exist_reason}")
-        if not dry_run:
-            unmount_disc(mount_point)
-            nimbie.eject_accept()
-        status.record_accept(index=disc_nr + (effective_offset or 0), dir_name=dir_name,
-                             source_size=source_size, elapsed=0.0,
-                             total_elapsed=status.get_disc_total_elapsed())
-        status.finish()
-        return
-    elif exist_action == "overwrite":
-        warn(f"Disc #{disc_nr + (effective_offset or 0)}: {exist_reason}")
-        if not dry_run and os.path.isdir(dir_name):
-            import shutil as _shutil
-            _shutil.rmtree(dir_name)
-            dbg(f"cmd_next: deleted existing dir {dir_name}")
-
-    # Check if command is "pause" — skip command, go straight to pause loop
-    if on_load.strip().lower() == "pause":
-        msg(f"\n  PAUSED — command is 'pause', disc loaded and mounted")
-        msg(f"  Disc is mounted at: {mount_point}")
-        msg(f"  Output directory: {dir_name}")
-        rc = 1  # trigger pause loop
-        elapsed = 0.0
-    else:
-        # Run command
-        dbg(f"cmd_next: running on_load command")
-        rc, elapsed = run_command(on_load, mount_point, disc_nr, target_dir, dir_name, status=status)
-        dbg(f"cmd_next: on_load returned rc={rc}, elapsed={elapsed:.1f}s")
-
-        # Validate
-        if on_validate:
-            dbg(f"cmd_next: running on_validate command")
-            rc, _ = run_command(on_validate, mount_point, disc_nr, target_dir, dir_name)
-            dbg(f"cmd_next: on_validate returned rc={rc}")
-        else:
-            dbg("cmd_next: no on_validate configured, skipping")
-
-    # Pause-on-error (or "pause" command): keep disc in drive, wait for command
-    is_pause_cmd = on_load.strip().lower() == "pause"
-    while rc != 0 and (getattr(args, "pause_on_err", False) or is_pause_cmd):
-        msg(f"\n  COMMAND FAILED (exit code {rc}) — disc kept in drive (--pause-on-err)")
-        msg(f"  Disc is still mounted at: {mount_point}")
-        msg(f"  Output directory: {dir_name}")
-        msg(f"\n  Waiting for command from another terminal:")
-        msg(f"    my-nimbie retry    — re-run the command")
-        msg(f"    my-nimbie accept   — accept the disc anyway")
-        msg(f"    my-nimbie reject   — reject the disc")
-        answer = _wait_for_pause_command(status)
-        if answer == "accept":
-            msg("  Received ACCEPT")
-            rc = 0
-        elif answer == "retry":
-            msg("  Received RETRY — re-running command...")
-            rc, elapsed = run_command(on_load, mount_point, disc_nr, target_dir, dir_name, status=status)
-            dbg(f"cmd_next: retry on_load returned rc={rc}, elapsed={elapsed:.1f}s")
-        elif answer == "reject":
-            msg("  Received REJECT")
-            break
-        else:
-            warn(f"Unknown pause command: '{answer}' (expected: accept/reject/retry)")
-            continue
-
-    # Verify read completeness (before unmount, while disc is still accessible)
-    verify_fail_reason = ""
-    if rc == 0 and not dry_run:
-        strict = (flavor == "readdvd")
-        ok, reason = _verify_disc_read(mount_point, dir_name, source_size, strict=strict)
-        if not ok:
-            warn(f"\n  *** READ VERIFICATION FAILED: {reason} ***")
-            warn(f"  Disc #{disc_nr + (effective_offset or 0)} will be REJECTED.")
-            rc = 2
-            verify_fail_reason = reason
-
-    dbg(f"cmd_next: unmounting disc before eject")
-    unmount_disc(mount_point)
-
-    index_val = disc_nr + (effective_offset or 0)
-    total_elapsed = status.get_disc_total_elapsed()
-    if rc == 0:
-        cmd_time = f"{int(elapsed // 60)}m {int(elapsed % 60):02d}s"
-        total_time = f"{int(total_elapsed // 60)}m {int(total_elapsed % 60):02d}s"
-        msg(f"  ACCEPTING disc #{index_val} (command succeeded, {_format_size(source_size)}, "
-            f"cmd={cmd_time}, total={total_time})")
-        status.update("ejecting — accepting")
-        nimbie.eject_accept()
-        status.record_accept(index=index_val, dir_name=dir_name, source_size=source_size,
-                             elapsed=elapsed, total_elapsed=total_elapsed)
-    else:
-        if verify_fail_reason:
-            msg(f"  REJECTING disc #{index_val} (read incomplete: {verify_fail_reason})")
-            fail_result = "INCOMPLETE"
-            fail_reason = verify_fail_reason
-        else:
-            msg(f"  REJECTING disc #{index_val} (command failed with exit code {rc})")
-            fail_result = "FAILED"
-            fail_reason = f"command exit code {rc}"
-        status.update("ejecting — rejecting")
-        nimbie.eject_reject()
-        status.record_reject(index=index_val, dir_name=dir_name, source_size=source_size,
-                             elapsed=elapsed, rc=rc, total_elapsed=total_elapsed,
-                             fail_reason=fail_reason, result=fail_result)
-
-    if has_more:
-        msg("  Hopper has more discs available.")
-    else:
-        msg("  Hopper is empty — that was the last disc.")
-
-    status.finish()
-    status.write_result_trailer("FINISHED")
+    _collector_thread: _CollectorThread | None = None
+    # inside the span err records and the stop line prints last (end_stopped)
+    _IN_RUN = True  # pyright: ignore[reportConstantRedefinition]
     try:
-        os.unlink(PROGRESS_FILE)
-    except OSError:
-        pass
-    dbg("cmd_next: done")
+        status.write_result_header()
+        status.update("starting", disc_nr=disc_nr)
+
+        if not dry_run:
+            msg(f"  Status log: {status_json}  (tail -f to watch)")
+            _collector_thread = _start_status_json_collector(nimbie, status_json)
+
+        # Check if a disc is already in the drive (before printing startup info)
+        use_loaded = getattr(args, "use_loaded", False)
+        if not dry_run:
+            disc_location = _detect_disc_in_drive(nimbie)
+            if disc_location and not use_loaded:
+                err("055", f"Disc already in drive: {disc_location}\n\n"
+                    f"  Cannot load a new disc — there is already one in the drive.\n\n"
+                    f"  Options:\n"
+                    f"    my-nimbie eject              — eject disc to accept bin, then retry\n"
+                    f"    my-nimbie reject             — eject disc to reject bin, then retry\n"
+                    f"    my-nimbie next --use-loaded  — process the disc already in the drive")
+
+        msg(f"Processing next disc (flavor: {flavor_label})")
+        msg(f"  Command:    {on_load}")
+        msg(f"  Mount:      {mount_point}")
+        msg(f"  Target dir: {target_dir}")
+        msg(f"  Dir name:   {dir_name}")
+
+        status.start_disc_timer()
+
+        if use_loaded:
+            msg("\n  --use-loaded: processing disc already in drive")
+            has_more = True  # hopper status unknown, assume more discs
+            if not dry_run:
+                hw = nimbie.get_state(fatal=False)
+                dbg(f"cmd_next --use-loaded: state={hw}")
+                if hw is None:
+                    # USB may have been briefly busy (e.g. just released from another process).
+                    # Default-safe action: close the tray. drutil tray close is harmless if
+                    # the tray is already closed, and critical if it's open with a disc on it.
+                    msg("  State read failed — closing tray as a precaution...")
+                    nimbie.close_tray()
+                elif hw["disc_in_tray"] and hw["tray_out"]:
+                    # Disc is on the open tray — close it first
+                    msg("  Disc is on open tray — closing tray...")
+                    nimbie.close_tray()
+                elif not mounted(mount_point):
+                    # Disc is in closed drive but not mounted — try to mount it
+                    status.update("mounting")
+                    msg(f"  Disc not mounted — mounting...")
+                    run_tool("diskutil", "mount", mount_point, timeout=30)
+        else:
+            # Load
+            status.update("loading")
+            msg("\n  Loading disc from hopper...")
+            dbg("cmd_next: calling nimbie.load_disc()")
+            has_more = nimbie.load_disc()
+            dbg(f"cmd_next: load_disc returned has_more={has_more}")
+
+            # Same load-failed guard as cmd_batch: if no disc landed, don't try to mount.
+            if not dry_run and not has_more:
+                _chk = nimbie.get_state(fatal=False)
+                if _chk and not _chk["disc_in_tray"]:
+                    err("056", "Load failed: disc did not reach the tray.\n\n"
+                        "  The disc is stuck in the cam wheel clamps between the hopper and tray.\n"
+                        "\n"
+                        "  Recovery options:\n"
+                        "    my-nimbie eject   — close tray + CMD_ACCEPT → disc drops to accept bin\n"
+                        "    my-nimbie reject  — close tray + CMD_REJECT → disc drops to reject bin\n"
+                        "    my-nimbie reset   — full hardware reset + auto-recovery\n"
+                        "\n"
+                        "  After recovery, reload and retry:\n"
+                        "    my-nimbie next --use-loaded   (if disc is now seated on tray)")
+
+        if not dry_run:
+            if not mounted(mount_point):
+                status.update("waiting for mount")
+                vrb(f"  Waiting {settle_time}s for disc to settle...")
+                time.sleep(settle_time)
+
+            dbg(f"cmd_next: waiting for mount at {mount_point}")
+            if not wait_for_mount(mount_point, mount_timeout, poll_interval):
+                warn(f"Disc did not mount within {mount_timeout}s — rejecting")
+                dbg("cmd_next: mount timeout, rejecting disc")
+                nimbie.eject_reject()
+                return
+            dbg("cmd_next: disc mounted successfully")
+
+        # Clear DVD title cache for new disc
+        _dvd_title_cache.clear()
+        dbg("cmd_next: DVD title cache cleared, rebuilding dir_name with mounted disc")
+
+        # Rebuild dir_name now that disc is mounted (DVD_TITLE may be available)
+        dir_name_part = build_dir_name(config, disc_nr, mount_point, flavor, cli_naming)
+        dir_name = os.path.join(target_dir, dir_name_part) if target_dir else dir_name_part
+        msg(f"  Dir name:   {dir_name}")
+
+        # Get source size before running command (for result tracking)
+        source_size = _get_mount_size(mount_point)
+
+        # Duplicate check: if the target dir already exists with the same byte count,
+        # the disc was already read. Skip re-reading unless --force is set.
+        force_flag = getattr(args, "force", False)
+        exist_action, exist_reason = _check_existing_dir(dir_name, source_size, force_flag, mount_point=mount_point)
+        if exist_action == "skip":
+            warn(f"Disc #{disc_nr + (effective_offset or 0)}: already read — {exist_reason}")
+            if not dry_run:
+                unmount_disc(mount_point)
+                nimbie.eject_accept()
+            status.record_accept(index=disc_nr + (effective_offset or 0), dir_name=dir_name,
+                                 source_size=source_size, elapsed=0.0,
+                                 total_elapsed=status.get_disc_total_elapsed())
+            status.finish()
+            return
+        elif exist_action == "overwrite":
+            warn(f"Disc #{disc_nr + (effective_offset or 0)}: {exist_reason}")
+            if not dry_run and os.path.isdir(dir_name):
+                import shutil as _shutil
+                _shutil.rmtree(dir_name)
+                dbg(f"cmd_next: deleted existing dir {dir_name}")
+
+        # Check if command is "pause" — skip command, go straight to pause loop
+        if on_load.strip().lower() == "pause":
+            msg(f"\n  PAUSED — command is 'pause', disc loaded and mounted")
+            msg(f"  Disc is mounted at: {mount_point}")
+            msg(f"  Output directory: {dir_name}")
+            rc = 1  # trigger pause loop
+            elapsed = 0.0
+        else:
+            # Run command
+            dbg(f"cmd_next: running on_load command")
+            rc, elapsed = run_command(on_load, mount_point, disc_nr, target_dir, dir_name, status=status)
+            dbg(f"cmd_next: on_load returned rc={rc}, elapsed={elapsed:.1f}s")
+
+            # Validate
+            if on_validate:
+                dbg(f"cmd_next: running on_validate command")
+                rc, _ = run_command(on_validate, mount_point, disc_nr, target_dir, dir_name)
+                dbg(f"cmd_next: on_validate returned rc={rc}")
+            else:
+                dbg("cmd_next: no on_validate configured, skipping")
+
+        # Pause-on-error (or "pause" command): keep disc in drive, wait for command
+        is_pause_cmd = on_load.strip().lower() == "pause"
+        while rc != 0 and (getattr(args, "pause_on_err", False) or is_pause_cmd):
+            msg(f"\n  COMMAND FAILED (exit code {rc}) — disc kept in drive (--pause-on-err)")
+            msg(f"  Disc is still mounted at: {mount_point}")
+            msg(f"  Output directory: {dir_name}")
+            msg(f"\n  Waiting for command from another terminal:")
+            msg(f"    my-nimbie retry    — re-run the command")
+            msg(f"    my-nimbie accept   — accept the disc anyway")
+            msg(f"    my-nimbie reject   — reject the disc")
+            answer = _wait_for_pause_command(status)
+            if answer == "accept":
+                msg("  Received ACCEPT")
+                rc = 0
+            elif answer == "retry":
+                msg("  Received RETRY — re-running command...")
+                rc, elapsed = run_command(on_load, mount_point, disc_nr, target_dir, dir_name, status=status)
+                dbg(f"cmd_next: retry on_load returned rc={rc}, elapsed={elapsed:.1f}s")
+            elif answer == "reject":
+                msg("  Received REJECT")
+                break
+            else:
+                warn(f"Unknown pause command: '{answer}' (expected: accept/reject/retry)")
+                continue
+
+        # Verify read completeness (before unmount, while disc is still accessible)
+        verify_fail_reason = ""
+        if rc == 0 and not dry_run:
+            strict = (flavor == "readdvd")
+            ok, reason = _verify_disc_read(mount_point, dir_name, source_size, strict=strict)
+            if not ok:
+                warn(f"\n  *** READ VERIFICATION FAILED: {reason} ***")
+                warn(f"  Disc #{disc_nr + (effective_offset or 0)} will be REJECTED.")
+                rc = 2
+                verify_fail_reason = reason
+
+        dbg(f"cmd_next: unmounting disc before eject")
+        unmount_disc(mount_point)
+
+        index_val = disc_nr + (effective_offset or 0)
+        total_elapsed = status.get_disc_total_elapsed()
+        if rc == 0:
+            cmd_time = f"{int(elapsed // 60)}m {int(elapsed % 60):02d}s"
+            total_time = f"{int(total_elapsed // 60)}m {int(total_elapsed % 60):02d}s"
+            msg(f"  ACCEPTING disc #{index_val} (command succeeded, {_format_size(source_size)}, "
+                f"cmd={cmd_time}, total={total_time})")
+            status.update("ejecting — accepting")
+            try:
+                nimbie.eject_accept()
+            except SystemExit:
+                status.record_disc(index_val, dir_name, source_size, elapsed, 0, "READ-OK",
+                                   total_elapsed=total_elapsed, fail_reason="eject stopped")
+                add_evidence(f"#{index_val} was read (READ-OK)")
+                raise
+            status.record_accept(index=index_val, dir_name=dir_name, source_size=source_size,
+                                 elapsed=elapsed, total_elapsed=total_elapsed)
+        else:
+            if verify_fail_reason:
+                msg(f"  REJECTING disc #{index_val} (read incomplete: {verify_fail_reason})")
+                fail_result = "INCOMPLETE"
+                fail_reason = verify_fail_reason
+            else:
+                msg(f"  REJECTING disc #{index_val} (command failed with exit code {rc})")
+                fail_result = "FAILED"
+                fail_reason = f"command exit code {rc}"
+            status.update("ejecting — rejecting")
+            nimbie.eject_reject()
+            status.record_reject(index=index_val, dir_name=dir_name, source_size=source_size,
+                                 elapsed=elapsed, rc=rc, total_elapsed=total_elapsed,
+                                 fail_reason=fail_reason, result=fail_result)
+
+        if has_more:
+            msg("  Hopper has more discs available.")
+        else:
+            msg("  Hopper is empty — that was the last disc.")
+
+        status.finish()
+        status.write_result_trailer("FINISHED")
+        try:
+            os.unlink(PROGRESS_FILE)
+        except OSError:
+            pass
+        dbg("cmd_next: done")
+    except SystemExit as e:
+        end_stopped(status, _collector_thread, e)
+    finally:
+        _IN_RUN = False  # pyright: ignore[reportConstantRedefinition]
 
 
 def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
-    global batch_status
+    global batch_status, _IN_RUN
 
     mount_point = config.get("nimbie", "mount_point")
     on_validate = config.get("commands", "on_validate")
@@ -5367,75 +5576,77 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
     batch_status = status
 
     _collector_thread = None
-    if not dry_run:
-        msg(f"  Status log: {status_json}  (tail -f to watch)")
-        _collector_thread = _start_status_json_collector(nimbie, status_json)
-
-    # Install SIGUSR1 handler for live status queries
-    signal.signal(signal.SIGUSR1, sigusr1_handler)
-    # SIGTERM (kill <pid>) → same graceful stop as Ctrl-C
-    signal.signal(signal.SIGTERM, signal_handler)
-
-    # Prevent macOS display sleep and idle sleep for the entire batch.
-    #
-    # Root cause: macOS uses Disk Arbitration to auto-mount removable media.
-    # When the display sleeps, macOS throttles background I/O and Disk Arbitration
-    # events to save power. The optical drive still spins and reads the disc, but
-    # the "disk arrived" notification that triggers auto-mount is suppressed —
-    # macOS never adds the disc to /Volumes/. This is specific to optical media
-    # (DVD/CD/BD): hard drives stay mounted, but optical discs require a fresh
-    # mount event on each insertion.
-    # Result: wait_for_mount() polls /Volumes/ forever, times out, disc is rejected.
-    # Fix: caffeinate -d keeps the display on → Disk Arbitration stays fully active
-    #      → DVDs auto-mount normally within a few seconds of being loaded.
-    #
-    # caffeinate -d (display) -i (idle) -w PID exits automatically when batch exits.
-    _caffeinate_proc = None
+    # inside the span err records and the stop line prints last (end_stopped)
+    _IN_RUN = True  # pyright: ignore[reportConstantRedefinition]
     try:
-        _caffeinate_proc = start_tool("caffeinate", "-d", "-i", "-w", str(os.getpid()))
-        dbg(f"caffeinate started (PID {_caffeinate_proc.pid}) — display/idle sleep prevented")
-        msg("  [caffeinate] Display and idle sleep disabled for batch duration.")
-    except Exception as e:
-        warn(f"caffeinate failed to start: {e} — display sleep may cause mount failures")
+        if not dry_run:
+            msg(f"  Status log: {status_json}  (tail -f to watch)")
+            _collector_thread = _start_status_json_collector(nimbie, status_json)
 
-    # Close tray if open before starting batch
-    if not dry_run:
-        pre_state = nimbie.get_state(fatal=False)
-        if pre_state and pre_state.get("tray_out"):
-            msg("  Tray is open — closing before batch start...")
-            nimbie.close_tray()
+        # Install SIGUSR1 handler for live status queries
+        signal.signal(signal.SIGUSR1, sigusr1_handler)
+        # SIGTERM (kill <pid>) → same graceful stop as Ctrl-C
+        signal.signal(signal.SIGTERM, signal_handler)
 
-    # Check if a disc is already in the drive (before printing startup info)
-    use_loaded = getattr(args, "use_loaded", False)
-    if not dry_run:
-        disc_location = _detect_disc_in_drive(nimbie)
-        if disc_location and not use_loaded:
-            err("060", f"Disc already in drive: {disc_location}\n\n"
-                f"  Cannot start batch — there is already a disc in the drive.\n\n"
-                f"  Options:\n"
-                f"    my-nimbie eject               — eject disc to accept bin, then retry\n"
-                f"    my-nimbie reject              — eject disc to reject bin, then retry\n"
-                f"    my-nimbie batch --use-loaded  — process the disc in the drive as first disc,\n"
-                f"                                    then continue batch from hopper")
+        # Prevent macOS display sleep and idle sleep for the entire batch.
+        #
+        # Root cause: macOS uses Disk Arbitration to auto-mount removable media.
+        # When the display sleeps, macOS throttles background I/O and Disk Arbitration
+        # events to save power. The optical drive still spins and reads the disc, but
+        # the "disk arrived" notification that triggers auto-mount is suppressed —
+        # macOS never adds the disc to /Volumes/. This is specific to optical media
+        # (DVD/CD/BD): hard drives stay mounted, but optical discs require a fresh
+        # mount event on each insertion.
+        # Result: wait_for_mount() polls /Volumes/ forever, times out, disc is rejected.
+        # Fix: caffeinate -d keeps the display on → Disk Arbitration stays fully active
+        #      → DVDs auto-mount normally within a few seconds of being loaded.
+        #
+        # caffeinate -d (display) -i (idle) -w PID exits automatically when batch exits.
+        _caffeinate_proc = None
+        try:
+            _caffeinate_proc = start_tool("caffeinate", "-d", "-i", "-w", str(os.getpid()))
+            dbg(f"caffeinate started (PID {_caffeinate_proc.pid}) — display/idle sleep prevented")
+            msg("  [caffeinate] Display and idle sleep disabled for batch duration.")
+        except Exception as e:
+            warn(f"caffeinate failed to start: {e} — display sleep may cause mount failures")
 
-    msg(f"Batch mode started (flavor: {flavor_label})")
-    msg(f"  Command:    {on_load}")
-    msg(f"  Mount:      {mount_point}")
-    if target_dir:
-        msg(f"  Target dir: {target_dir}")
-    if max_discs > 0:
-        msg(f"  Max discs:  {max_discs}")
-    msg(f"  Status:     {STATUS_FILE}")
-    msg(f"  Live query: kill -USR1 {os.getpid()}")
+        # Close tray if open before starting batch
+        if not dry_run:
+            pre_state = nimbie.get_state(fatal=False)
+            if pre_state and pre_state.get("tray_out"):
+                msg("  Tray is open — closing before batch start...")
+                nimbie.close_tray()
 
-    # Show naming preview
-    preview_dir_name = build_dir_name(config, 1, mount_point, flavor, cli_naming)
-    msg(f"  Dir naming: {preview_dir_name}  (preview for disc #1)")
+        # Check if a disc is already in the drive (before printing startup info)
+        use_loaded = getattr(args, "use_loaded", False)
+        if not dry_run:
+            disc_location = _detect_disc_in_drive(nimbie)
+            if disc_location and not use_loaded:
+                err("060", f"Disc already in drive: {disc_location}\n\n"
+                    f"  Cannot start batch — there is already a disc in the drive.\n\n"
+                    f"  Options:\n"
+                    f"    my-nimbie eject               — eject disc to accept bin, then retry\n"
+                    f"    my-nimbie reject              — eject disc to reject bin, then retry\n"
+                    f"    my-nimbie batch --use-loaded  — process the disc in the drive as first disc,\n"
+                    f"                                    then continue batch from hopper")
 
-    first_disc_use_loaded = use_loaded
-    batch_exit_reason = ""   # set on abnormal exit; used for result trailer
+        msg(f"Batch mode started (flavor: {flavor_label})")
+        msg(f"  Command:    {on_load}")
+        msg(f"  Mount:      {mount_point}")
+        if target_dir:
+            msg(f"  Target dir: {target_dir}")
+        if max_discs > 0:
+            msg(f"  Max discs:  {max_discs}")
+        msg(f"  Status:     {STATUS_FILE}")
+        msg(f"  Live query: kill -USR1 {os.getpid()}")
 
-    try:
+        # Show naming preview
+        preview_dir_name = build_dir_name(config, 1, mount_point, flavor, cli_naming)
+        msg(f"  Dir naming: {preview_dir_name}  (preview for disc #1)")
+
+        first_disc_use_loaded = use_loaded
+        batch_exit_reason = ""   # set on abnormal exit; used for result trailer
+
         while not interrupted:
             _wait_if_paused(status)
             if interrupted:
@@ -5615,7 +5826,13 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 total_time = BatchStatus.fmt_elapsed(total_elapsed)
                 msg(f"  Disc #{status.disc_nr}: ACCEPTING (command succeeded, "
                     f"{_format_size(source_size)}, cmd={cmd_time}, total={total_time})")
-                nimbie.eject_accept()
+                try:
+                    nimbie.eject_accept()
+                except SystemExit:
+                    status.record_disc(index_val, dir_name, source_size, elapsed, 0, "READ-OK",
+                                       total_elapsed=total_elapsed, fail_reason="eject stopped")
+                    add_evidence(f"#{index_val} was read (READ-OK)")
+                    raise
                 status.record_accept(index=index_val, dir_name=dir_name, source_size=source_size,
                                      elapsed=elapsed, total_elapsed=total_elapsed)
             else:
@@ -5655,8 +5872,11 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         msg(f"    Elapsed:   {status.format_elapsed()}")
         msg(f"{'=' * 60}")
 
+    except SystemExit as e:
+        end_stopped(status, _collector_thread, e)
     finally:
         batch_status = None
+        _IN_RUN = False  # pyright: ignore[reportConstantRedefinition]
 
 
 # ---------------------------------------------------------------------------
@@ -6543,7 +6763,7 @@ def new_scratch() -> str:
     tests/ (the user folder), my-nimbie/ (the cross-user folder), mnt/, out/ and
     conf; test mode set to it, the state paths pointed into it, and the module
     state put back to the runner's start values. Its path."""
-    global interrupted, dry_run, debug, verbose, deepdebug, _debug_log_fh
+    global interrupted, dry_run, debug, verbose, deepdebug, _debug_log_fh, _STOP, _IN_RUN
     root = _test_root
     assert root is not None, "new_scratch() runs under _run_tests"
     root.count += 1
@@ -6557,6 +6777,8 @@ def new_scratch() -> str:
     os.environ["MY_NIMBIE_TESTS"] = s
     set_state_paths(test_state_paths(s))
     interrupted = dry_run = debug = verbose = deepdebug = False
+    _STOP = None  # pyright: ignore[reportConstantRedefinition]
+    _IN_RUN = False  # pyright: ignore[reportConstantRedefinition]
     if _debug_log_fh is not None:
         _debug_log_fh.close()
         _debug_log_fh = None
@@ -6865,6 +7087,34 @@ def _remount_case(_argv: list[str]) -> None:
 
 
 _CHILD_CASES["remount"] = _remount_case
+
+LOADED: Final = True   # what a prefix test's load_disc returns: a disc on the tray
+
+
+def _stopped_case(argv: list[str]) -> None:
+    """main with a FakeDev and load_disc replaced, as ARGV[0] says: `err` calls
+    err("999"), `exit130` raises SystemExit(130) with no stop recorded (a
+    signal's exit), `plain` returns LOADED; ARGV[1:] follows --config."""
+    from unittest import mock
+    dev = FakeDev()
+
+    def find(vid: int, _pid: int) -> UsbDevice | None:
+        return dev if vid == NIMBIE_VID else None
+
+    def load(*_a: object) -> bool:
+        if argv[0] == "err":
+            err("999", "the test's load_disc")
+        if argv[0] == "exit130":
+            raise SystemExit(130)
+        return LOADED
+
+    sys.argv = ["my-nimbie", "--config", os.path.join(scratch(), "conf"), *argv[1:]]
+    with mock.patch.object(sys.modules[__name__], "usb_find", find), \
+            mock.patch.object(NimbieDevice, "load_disc", load):
+        main()
+
+
+_CHILD_CASES["stopped"] = _stopped_case
 
 
 def _read_lines(path: str) -> list[str]:
@@ -7783,6 +8033,178 @@ class TestToolSession(unittest.TestCase):
             child.communicate(timeout=30)
 
 
+class TestStop(unittest.TestCase):
+    """A stop prints last and once, with its code and place, and nothing moves
+    after it: in v2.3 an err in a run printed its ERROR line and exited with no
+    summary, STATUS_FILE left "loading" (so status called it a crash and probed
+    with LIFT), no trailer; and a stop in the collector thread ended only that
+    thread while the run went on writing."""
+
+    GET_STATE_W: Final = "W " + bytes([0, 0, CMD_GET_STATE[0], 0, 0, 0, 0, 0]).hex()
+    LIFT_W: Final = "W " + bytes([0, 0, *CMD_LIFT_DISC, 0, 0, 0, 0]).hex()
+
+    @staticmethod
+    def _child(*argv: str) -> tuple[int, str]:
+        child = start_child_case("stopped", *argv)
+        out, errs = child.communicate(timeout=120)
+        return child.returncode, out + errs
+
+    @staticmethod
+    def _lines(path: str) -> list[str]:
+        return [x.strip() for x in _read_lines(path) if x.strip()]
+
+    @staticmethod
+    def _second_thread_stops() -> None:
+        t = threading.Thread(target=stop, args=("999", "the second thread's stop", where("D", None, None, None),
+                                                "the test's evidence"), name="second")
+        t.start()
+        t.join(5)
+
+    def test_a_an_err_in_a_run_prints_last_after_the_summary(self) -> None:
+        s = scratch()
+        for verb in ("batch", "next"):
+            log = os.path.join(s, "tests", f"log-{verb}")
+            rc, out = self._child("err", "-D", "-L", log, verb)
+            self.assertEqual(rc, 1, out)
+            lines = self._lines(log)
+            self.assertEqual(lines[-1], "ERROR 999 [1]: the test's load_disc", out)
+            self.assertTrue(any(x.startswith("Summary:") for x in lines[:-1]), out)
+            self.assertFalse(any("Batch finished" in x for x in lines), out)
+            self.assertTrue(any("end_stopped: collector joined (alive: False)" in x for x in lines), out)
+            sf = BatchStatus.read_file()
+            self.assertEqual((sf.get("state"), sf.get("stop")), ("stopped", "999 - ?"), out)
+            self.assertTrue(_read_lines(DEFAULT_RESULT_FILE)[-1].endswith("  STOPPED 999"), out)
+
+    def test_b_a_second_threads_stop_is_raised_at_the_next_write(self) -> None:
+        import contextlib, io
+        from unittest import mock
+        s = scratch()
+        nimbie = NimbieDevice()
+        nimbie.dev = FakeDev()
+        status = BatchStatus("readdvd", os.path.join(s, "mnt"), os.path.join(s, "out"), idx_offset=10, mode="batch")
+        status.disc_nr = 3
+        self._second_thread_stops()
+        buf = io.StringIO()
+        with mock.patch.object(sys.modules[__name__], "_IN_RUN", True), \
+                contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            with self.assertRaises(SystemExit) as raised:
+                nimbie.send_and_read(CMD_GET_STATE, "GET_STATE", timeout=100)
+            self.assertEqual(fakedev_log(s), [])
+            with self.assertRaises(SystemExit) as ended:
+                end_stopped(status, None, raised.exception)
+        self.assertEqual(ended.exception.code, 1)
+        self.assertEqual([x.strip() for x in buf.getvalue().splitlines() if "ERROR" in x],
+                         ["ERROR 999 [1]: stopped at the second thread's stop: a USB write or read failed; "
+                          "recorded by thread second"])
+        self.assertEqual(BatchStatus.read_file().get("stop"), "999 U 13")
+
+    def test_b_a_second_threads_stop_is_raised_before_drutil_tray(self) -> None:
+        import contextlib, io
+        s = scratch()
+        self._second_thread_stops()
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf), self.assertRaises(SystemExit):
+            run_tool("drutil", "tray", "eject")
+        self.assertEqual(calls(s), [])
+        self.assertIn("ERROR 999 [1]: stopped at the second thread's stop: a USB write or read failed", buf.getvalue())
+
+    def test_c_a_caught_main_thread_err_leaves_nothing_to_raise(self) -> None:
+        import contextlib, io
+        s = scratch()
+        nimbie = NimbieDevice()
+        nimbie.dev = FakeDev()
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            err("999", "caught by the test")
+        nimbie.send_and_read(CMD_GET_STATE, "GET_STATE", timeout=100)
+        self.assertIn(self.GET_STATE_W, fakedev_log(s))
+
+    def test_d_a_stop_recorded_during_get_states_read_is_raised_inside_its_recovery(self) -> None:
+        import contextlib, io
+        from unittest import mock
+        s = scratch()
+        dev = FakeDev()
+        nimbie = NimbieDevice()
+        nimbie.dev = dev
+        dev.script((CMD_GET_STATE[0], 0), FakeRead(b"", hook=self._second_thread_stops))
+        buf = io.StringIO()
+        with mock.patch.object(nimbie, "reconnect", lambda: None), \
+                contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf), self.assertRaises(SystemExit):
+            nimbie.get_state(fatal=True)
+        self.assertIn("ERROR 999 [1]: stopped at the second thread's stop", buf.getvalue())
+        self.assertNotIn("ERROR 026", buf.getvalue())
+        self.assertEqual([x for x in fakedev_log(s) if x.startswith("W ")], [self.GET_STATE_W])
+
+    def test_e_status_after_a_stop_sees_no_crash_and_cancel_no_run(self) -> None:
+        s = scratch()
+        rc, out = self._child("err", "batch")
+        self.assertEqual(rc, 1, out)
+        os.unlink(os.path.join(s, "fakedev.log"))
+        # a disc in the closed drive: v2.3's idle LIFT probe (until S1.22) is not reached
+        write_fake_tool(s, "drutil", _FAKE_TOOLS["drutil"].replace("Type: No Media Inserted", "Type: DVD-ROM"))
+        rc, out = self._child("plain", "status")
+        self.assertNotIn(self.LIFT_W, fakedev_log(s), out)
+        self.assertNotIn("CRASHED", out)
+        rc, out = self._child("plain", "cancel")
+        self.assertIn("ERROR 064 [1]:", out)
+
+    def test_a_an_err_before_the_loop_prints_last_too(self) -> None:
+        s = scratch()
+        write_fake_tool(s, "drutil", _FAKE_TOOLS["drutil"].replace("Type: No Media Inserted", "Type: DVD-ROM"))
+        log = os.path.join(s, "tests", "log")
+        rc, out = self._child("plain", "-L", log, "batch")
+        self.assertEqual(rc, 1, out)
+        lines = self._lines(log)
+        at = [i for i, x in enumerate(lines) if x.startswith("ERROR ")]
+        self.assertEqual(len(at), 1, out)
+        self.assertTrue(lines[at[0]].startswith("ERROR 060 [1]: Disc already in drive"), out)
+        self.assertTrue(any(x.startswith("Summary:") for x in lines[:at[0]]), out)
+        self.assertEqual(lines[-1], "then continue batch from hopper", out)   # 060's own text runs to the end
+        self.assertEqual(BatchStatus.read_file().get("stop"), "060 - ?", out)
+
+    def test_f_read_stop_gives_the_recorded_stop_and_clear_stop_takes_it_away(self) -> None:
+        import contextlib, io
+        s = scratch()
+        disc_dir = os.path.join(s, "out", "012")
+        status = BatchStatus("readdvd", os.path.join(s, "mnt"), os.path.join(s, "out"), idx_offset=10, mode="next")
+        status.update("reading", disc_nr=2, disc_target_dir=disc_dir)
+        status.stop_line = "999 D 12"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            status.finish("stopped")
+        self.assertEqual(BatchStatus.read_stop(), RecordedStop("999", "D", 12, "readdvd", "next", disc_dir))
+        BatchStatus.clear_stop()
+        self.assertIsNone(BatchStatus.read_stop())
+        self.assertEqual(BatchStatus.read_file().get("state"), "finished")
+
+    def test_g_a_signal_exit_with_no_record_stops_with_its_own_code_at_m(self) -> None:
+        s = scratch()
+        for verb in ("batch", "next"):
+            log = os.path.join(s, "tests", f"log-{verb}")
+            rc, out = self._child("exit130", "-L", log, verb)
+            self.assertEqual(rc, 130, out)
+            self.assertEqual(self._lines(log)[-1],
+                             "ERROR 073 [130]: stopped at a signal: #1 may be in the mechanism; a marker, if any, "
+                             "is kept; no stop was recorded: a signal ended the run", out)
+            self.assertEqual(BatchStatus.read_file().get("stop"), "073 M 1", out)
+
+
+class TestDebugCalls(unittest.TestCase):
+    """-D tells what happened: each unit that decides, stops or calls a tool logs
+    through dbg or ddbg (the design's Debug list, by the row that adds to it)."""
+
+    UNITS: Final = ("run_tool", "start_tool", "usb_find", "in_scratch", "stop", "end_stopped", "raise_recorded")
+
+    def test_each_listed_unit_calls_dbg(self) -> None:
+        import ast
+        with open(os.path.realpath(__file__), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        logs: dict[str, bool] = {}
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in self.UNITS:
+                logs[node.name] = any(isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+                                      and c.func.id in ("dbg", "ddbg") for c in ast.walk(node))
+        self.assertEqual({u: logs.get(u, False) for u in self.UNITS}, {u: True for u in self.UNITS})
+
+
 class TestRunTestsStatePaths(unittest.TestCase):
     """--run-tests keeps the live state files out of reach: `--run-tests VerifyDiscRead`
     left /tmp/my-nimbie.status saying a batch was 'starting' (pid gone, target_dir /out),
@@ -7915,18 +8337,37 @@ class TestErrCodes(unittest.TestCase):
                               capture_output=True, text=True, timeout=120, check=False)
 
     def test_every_err_call_carries_its_own_three_digit_code(self) -> None:
+        """err( and stop( calls, codes unique across both; the call that forwards
+        inside stop, raise_recorded's (it raises a recorded code) and test code
+        (Test classes, the child cases) are skipped."""
         import ast
         with open(os.path.realpath(__file__), encoding="utf-8") as f:
             tree = ast.parse(f.read())
         codes: list[str] = []
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "err":
-                first = node.args[0] if node.args else None
-                ok = (isinstance(first, ast.Constant) and isinstance(first.value, str)
-                      and re.fullmatch(r"\d{3}", first.value) is not None)
-                self.assertTrue(ok, f"line {node.lineno}: err() without a 3-digit code")
-                assert isinstance(first, ast.Constant)
-                codes.append(str(first.value))
+
+        def exempt(scope: list[str]) -> bool:
+            return (any(n.startswith("Test") or n.endswith("_case") for n in scope)
+                    or (scope[-1:] in (["stop"], ["raise_recorded"])))
+
+        def walk(node: ast.AST, scope: list[str]) -> list[ast.Call]:
+            found: list[ast.Call] = []
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.ClassDef)):
+                    found += walk(child, [*scope, child.name])
+                    continue
+                if (isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
+                        and child.func.id in ("err", "stop") and not exempt(scope)):
+                    found.append(child)
+                found += walk(child, scope)
+            return found
+
+        for node in walk(tree, []):
+            first = node.args[0] if node.args else None
+            ok = (isinstance(first, ast.Constant) and isinstance(first.value, str)
+                  and re.fullmatch(r"\d{3}", first.value) is not None)
+            self.assertTrue(ok, f"line {node.lineno}: err() or stop() without a 3-digit code")
+            assert isinstance(first, ast.Constant)
+            codes.append(str(first.value))
         self.assertGreater(len(codes), 0)
         self.assertEqual(sorted(c for c in set(codes) if codes.count(c) > 1), [])
 
@@ -9055,7 +9496,7 @@ def main() -> None:
     # Cancel command: send SIGINT to running batch/next process
     if args.command == "cancel":
         sf = BatchStatus.read_file()
-        if not sf or sf.get("state") in ("finished", "interrupted"):
+        if not sf or sf.get("state") in TERMINAL_STATES:
             err("064", "No running batch/next process to cancel.\n\n"
                 "  There is no active batch or next process.")
         pid_str = sf.get("pid")
@@ -9118,7 +9559,7 @@ def main() -> None:
     # Status command: try reading status file first, only connect if no batch running
     if args.command == "status":
         sf = BatchStatus.read_file()
-        if sf and sf.get("state") not in ("finished", "interrupted"):
+        if sf and sf.get("state") not in TERMINAL_STATES:
             # Check if process is still alive
             pid_str = sf.get("pid")
             process_alive = False

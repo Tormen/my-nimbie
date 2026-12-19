@@ -335,6 +335,13 @@ cat result      # per-disc result log
 The status file contains key=value pairs: `state`, `mode`, `pid`, `flavor`,
 `disc_nr`, `accepted`, `rejected`, `started`, `last_update`, etc.
 
+A `batch` or `next` that stops on an error ends with the summary, then its stop
+line, last: `ERROR <code> [<rc>]: stopped at <what>: <where the disc is>; <evidence>`.
+The status file then says `state=stopped` and `stop=<code> <place> <disc>` (`-` for
+no place, `?` for no disc number), and the result file's last line is
+`STOPPED <code>`. A stop in another thread (the status collector) is raised by
+the run before its next USB write or `drutil tray`, so nothing moves after it.
+
 ---
 
 ## Error Recovery
