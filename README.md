@@ -416,6 +416,9 @@ cat result      # per-disc result log
 The status file contains key=value pairs: `state`, `mode`, `pid`, `flavor`,
 `disc_nr`, `accepted`, `rejected`, `started`, `last_update`, etc.
 
+A `batch` that ends normally (`--max` reached, the hopper empty) closes with
+`Processed: <n>`: the number of disc lines it wrote to the result file.
+
 A `batch` or `next` that stops on an error ends with the summary, then its stop
 line, last: `ERROR <code> [<rc>]: stopped at <what>: <where the disc is>; <evidence>;
 next: <what to do>`. The status file then says `state=stopped` and `stop=<code>
@@ -570,9 +573,10 @@ or `drutil status` shows media: `load` and check-gripper ask it once bit 5 has h
 `drutil status` stops N.
 
 `load` then opens the tray and polls bit 3 for 5 s (a disc on it: T; bit 4: H).
-With the hopper empty it closes the tray and stops N (ERROR 134; later in a batch
-the run ends, rc 0). Else it writes the PLACE marker and sends PLACE once, never
-again, reading its reply for up to 125 s: `AT+S07` with the disc on the tray
+With the hopper empty it closes the tray and stops N (ERROR 134, its line naming the
+motion in place of N's where: "stopped at load: the tray went out and back in
+empty, nothing in hand"; later in a batch the run ends, rc 0). Else it writes the
+PLACE marker and sends PLACE once, never again, reading its reply for up to 125 s: `AT+S07` with the disc on the tray
 removes the marker and closes the tray; anything else stops M, the marker kept and
 the tray out.
 

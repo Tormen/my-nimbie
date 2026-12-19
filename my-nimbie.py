@@ -43,6 +43,8 @@ _WHERE: Final[dict[Letter, str]] = {
 }
 # U's where when the look found neither the Nimbie nor its bootloader (Place.absent)
 _ABSENT_WHERE: Final = "no Nimbie is enumerated (neither 1723:0945 nor 04D8:000B)"
+# 134's where (hopper_empty): load opened the tray, found the hopper empty and closed it
+_HOPPER_EMPTY_WHERE: Final = "the tray went out and back in empty, nothing in hand"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -50,8 +52,8 @@ class Place:
     """Where a stop leaves the disc: its letter; the disc's index (an int, "?"
     for an unknown number, None for the run's current disc, which end_stopped
     fills; outside a run None prints `#?`); the run's flavor (None: `<flavor>`)
-    and verb (None: `batch`); the caller's own next, a literal that replaces
-    the place table's; and, for U, ABSENT (no Nimbie is enumerated) or
+    and verb (None: `batch`); the caller's own next and where, literals that
+    replace the place table's; and, for U, ABSENT (no Nimbie is enumerated) or
     BOOTLOADER (04D8:000B is, as err found when it recorded the stop), never
     both."""
     letter: Letter
@@ -61,6 +63,7 @@ class Place:
     next: str | None = None
     absent: bool = False
     bootloader: bool = False
+    where: str | None = None
 
     def __post_init__(self) -> None:
         if (self.absent or self.bootloader) and self.letter != "U":
@@ -87,6 +90,8 @@ class Place:
         return self.command("--use-loaded", "--offset", self._m())
 
     def where_text(self) -> str:
+        if self.where is not None:
+            return self.where
         if self.absent:
             return _ABSENT_WHERE
         return _WHERE[self.letter].replace("#N", self._n())
@@ -3653,8 +3658,9 @@ def drutil_media() -> str:
 
 def hopper_empty() -> NoReturn:
     """`load_disc`'s "empty" at a run's first disc or a hand `load`: N, rc 1
-    (later in a batch the run ends, rc 0)."""
-    stop("134", "load", Place("N"), "hopper empty: bit 1 read 0 with the tray open; the tray was closed again")
+    (later in a batch the run ends, rc 0). The tray went out and back in
+    empty, so the line says so in place of N's "nothing moved"."""
+    stop("134", "load", Place("N", where=_HOPPER_EMPTY_WHERE), "hopper empty: bit 1 read 0 with the tray open")
 
 
 class DeviceBlocked(Exception):
@@ -7544,7 +7550,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
 
         msg(f"\n{'=' * 60}")
         msg(f"  Batch {final_state} (flavor: {flavor_label})")
-        msg(f"    Processed: {status.disc_nr}")
+        msg(f"    Processed: {len(status.disc_results)}")   # the discs whose result line this run wrote
         msg(f"    Accepted:  {status.accepted}")
         msg(f"    Rejected:  {status.rejected}")
         msg(f"    Elapsed:   {status.format_elapsed()}")
@@ -9070,10 +9076,14 @@ def _stopped_case(argv: list[str]) -> None:
     returns; `reject-clock` is `mounted` under a FakeClock on an IdleDev whose
     real drops find the disc: load_disc makes drutil show media, bit 3 reads 1
     while the tray is out, LIFT and REJECT answer `OK AT+O`, bit 4 then 0;
+    `empty` returns "empty" (the hopper read empty at the first disc), and
+    `empty-after-2` returns LOADED with the disc mounted twice, its drops
+    no-ops, then "empty";
     ARGV[1:] follows --config."""
     import contextlib
     from unittest import mock
     dev = FakeDev()
+    loads: list[int] = []   # one entry per load_disc call
     if argv[0] == "reject-clock":   # every wait meets its condition at its first read, the pause wait aside
         idle = IdleDev("000000000", fn=lambda _d, b: b[:3] + ("1" if b[5] == "1" else b[3]) + b[4:])
 
@@ -9099,6 +9109,12 @@ def _stopped_case(argv: list[str]) -> None:
             raise ValueError("the test's load_disc")
         if argv[0] == "reject-clock":   # the disc is in the drive from here on: drutil shows it
             write_fake_tool(scratch(), "drutil", _LoadRun.DRUTIL_MEDIA)
+        loads.append(len(loads) + 1)
+        if argv[0] == "empty" or (argv[0] == "empty-after-2" and len(loads) > 2):
+            return "empty"
+        if argv[0] == "empty-after-2":   # each disc mounts: the last one's unmount removed the file
+            with open(os.path.join(scratch(), "mounted"), "w") as f:
+                f.write(os.path.join(scratch(), "mnt") + "\n")
         return "last" if argv[0] == "drop-args" else LOADED
 
     def moved(*_a: object) -> None:
@@ -9126,6 +9142,8 @@ def _stopped_case(argv: list[str]) -> None:
     if argv[0] == "normal":   # the disc mounts and its drop is a no-op: the run ends normally
         with open(os.path.join(s, "mounted"), "w") as f:
             f.write(os.path.join(s, "mnt") + "\n")
+        drops = (moved, moved)
+    if argv[0] == "empty-after-2":   # load_disc mounts each disc; the drops are no-ops
         drops = (moved, moved)
     if argv[0] in ("mounted", "reject-clock"):   # the disc mounts; the drops are FakeDev's
         with open(os.path.join(s, "mounted"), "w") as f:
@@ -14227,6 +14245,63 @@ class TestTrashTarget(unittest.TestCase):
             self.assertEqual(rc, 1, f"{verb}: {out[-800:]}")
             self.assertIn(f"ERROR 078 [1]: stopped at the old target folder: #1 in the closed drive, not known to be "
                           f"read; cannot trash '{d}': rc 1, trash: cannot move it", out)
+
+
+class TestBatchCount(unittest.TestCase):
+    """The batch summary's `Processed:` is the number of disc lines the run wrote
+    to the result file: `my-nimbie --dry batch readdvd --max 1` printed
+    `Processed: 2` for one disc, and a stack that ran out after two discs printed
+    3 (disc_nr counted the loop's next turn, made before the --max check and the
+    load that found the hopper empty). An empty hopper at the first disc stops
+    134, and its line says the tray went out and back in: it said "nothing
+    moved"."""
+
+    READER: Final = _FAKE_TOOLS["reader"] + """for d in '{S}'/out/*/; do echo x > "$d/x"; done\n"""
+
+    def _batch(self, mode: str, *argv: str) -> tuple[int, str, list[str]]:
+        """The stopped case MODE on a fresh scratch whose reader writes: its rc,
+        its output and the result file's disc lines."""
+        s = new_scratch()
+        write_fake_tool(s, "reader", self.READER)
+        rc, out = TestStop._child(mode, *argv)   # pyright: ignore[reportPrivateUsage]
+        return rc, out, [x for x in _read_lines(DEFAULT_RESULT_FILE) if x.strip() and not x.startswith("#")]
+
+    def test_a_max_1_processes_one_disc_and_says_1(self) -> None:
+        rc, out, discs = self._batch("normal", "batch", "--max", "1")
+        self.assertEqual(rc, 0, out[-800:])
+        self.assertIn("Reached max_discs limit (1). Stopping.", out)
+        self.assertEqual(len(discs), 1, discs)
+        self.assertIn("    Processed: 1\n", out)
+
+    def test_b_a_stack_that_ends_after_two_discs_says_2(self) -> None:
+        rc, out, discs = self._batch("empty-after-2", "batch")
+        self.assertEqual(rc, 0, out[-800:])
+        self.assertIn("Hopper empty. Stopping.", out)
+        self.assertEqual(len(discs), 2, discs)
+        self.assertIn("    Processed: 2\n", out)
+        self.assertIn("    Accepted:  2\n", out)
+
+    def test_c_an_empty_hopper_at_the_first_disc_stops_134_and_names_the_trays_motion(self) -> None:
+        for verb in ("batch", "next"):
+            rc, out, discs = self._batch("empty", verb)
+            self.assertEqual(rc, 1, f"{verb}: {out[-800:]}")
+            self.assertEqual(discs, [], verb)
+            self.assertIn(f"ERROR 134 [1]: stopped at load: the tray went out and back in empty, nothing in hand; "
+                          f"hopper empty: bit 1 read 0 with the tray open; next: fix what the line names; then "
+                          f"`my-nimbie {verb} --offset 0`, which starts at #1\n", out)
+            self.assertNotIn("nothing moved", out[out.index("ERROR 134"):], verb)
+            self.assertNotIn("Processed:", out, verb)
+
+    def test_d_the_owners_dry_batch_with_max_1_says_1(self) -> None:
+        s = scratch()
+        for argv, n in ((["--max", "1"], 1), ([], 3)):   # the dry device's hopper holds three demo discs
+            r = subprocess.run([sys.executable, "-B", os.path.realpath(__file__), "--config", os.path.join(s, "conf"),
+                                "--dry", "batch", "readdvd", *argv],
+                               capture_output=True, text=True, timeout=240, env=test_env(s))
+            both = r.stdout + r.stderr
+            self.assertEqual(r.returncode, 0, f"{argv}: {both[-800:]}")
+            self.assertEqual(both.count("[DRY-RUN] Would load next disc"), n, f"{argv}: {both[-800:]}")
+            self.assertIn(f"    Processed: {n}\n", both, argv)
 
 
 class TestExistingTarget(unittest.TestCase):
