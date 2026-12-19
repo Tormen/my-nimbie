@@ -347,7 +347,11 @@ next: <what to do>`. The status file then says `state=stopped` and `stop=<code>
 <place> <disc>` (`-` for no place, `?` for no disc number), and the result file's
 last line is `STOPPED <code>`. The stop line comes after the status collector's
 last read, up to 25 s after the summary; when that read has not ended by then,
-the line says so. After a stop nothing is sent, by any thread: a stop in the
+the line says so. A run that ends normally while that read has not ended after
+25 s prints the warning "the status collector's read had not ended after 25 s;
+the USB interface is left to the kernel", its rc unchanged: my-nimbie then closes
+nothing under the read and exits at once, and the kernel releases the interface.
+After a stop nothing is sent, by any thread: a stop in the
 status collector is raised by the run before its next USB write or `drutil tray`,
 and the collector writes nothing after a stop of the run.
 

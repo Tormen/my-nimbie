@@ -62,8 +62,12 @@ class Place:
         """The --offset that re-runs from this disc: its number - 1."""
         return "<its number - 1>" if self.nr is None or self.nr == "?" else str(self.nr - 1)
 
-    def _run(self, *rest: str) -> str:
-        return " ".join(["my-nimbie", self.verb or "batch", self.flavor or "<flavor>", *rest])
+    def command(self, *rest: str) -> str:
+        """The verb's command line with REST, as the person types it again."""
+        # "default" is BatchStatus's name for a run started without a flavor, and no
+        # flavor argparse accepts: that command is typed without one
+        flavor = [] if self.flavor == "default" else [self.flavor or "<flavor>"]
+        return " ".join(["my-nimbie", self.verb or "batch", *flavor, *rest])
 
     def where_text(self) -> str:
         return _WHERE[self.letter].replace("#N", self._n())
@@ -74,14 +78,13 @@ class Place:
         if self.next is not None:
             return self.next
         if self.letter == "D":
-            return f"`{self._run('--use-loaded', '--offset', self._m())}` reads it again"
+            return f"`{self.command('--use-loaded', '--offset', self._m())}` reads it again"
         if self.letter == "T":
-            return f"`my-nimbie close-tray`, then `{self._run('--use-loaded', '--offset', self._m())}`"
+            return f"`my-nimbie close-tray`, then `{self.command('--use-loaded', '--offset', self._m())}`"
         if self.letter == "N":
             if self.verb is None:
                 return "fix what the line names; then the command again"
-            return (f"fix what the line names; then `{self._run('--offset', self._m())}`, "
-                    f"which starts at {self._n()}, the disc the run was at")
+            return f"fix what the line names; then `{self.command('--offset', self._m())}`, which starts at {self._n()}"
         return ""
 
 
@@ -133,6 +136,7 @@ threading.excepthook = _silent_stop_excepthook
 _STOP: Stop | None = None          # the stop of this process: err records it first
 _STOP_LOCK = threading.Lock()      # taken by err only, from its record to its raise
 _IN_RUN = False                    # inside batch's and next's span: err records, end_stopped prints
+_SKIP_DISCONNECT = False           # a status collector may still read: main closes nothing and ends by os._exit
 
 
 def err(code: str, text: str = "", rc: int = 1, place: Place | None = None, evidence: str = "", *,
@@ -794,6 +798,7 @@ def _start_status_json_collector(nimbie: StateSource, status_json_path: str, int
     """
     import threading
     import json
+    global _SKIP_DISCONNECT
 
     # Create file immediately so "tail -f" works from the start.
     # Rotation is handled by the caller via _rotate_run_files().
@@ -854,6 +859,8 @@ def _start_status_json_collector(nimbie: StateSource, status_json_path: str, int
                     pass
 
     t = _CollectorThread(_collect, stop_event)
+    # from its start until stop_collector sees it end, an exit closes nothing under its read
+    _SKIP_DISCONNECT = True  # pyright: ignore[reportConstantRedefinition]
     t.start()
     return t
 
@@ -942,6 +949,9 @@ class BatchStatus:
         self.disc_results: list[DiscResult] = []  # list of dicts: {index, dir_name, size, elapsed, total_elapsed, rc, result}
         self.last_disc: DiscResult | None = None   # last completed disc result dict
         self.stop_line = ""   # `<code> <letter> <nr>` of the run's stop, written by end_stopped
+        # the run's disc, the one owner of its number: N while #N is in hand, N+1
+        # once #N's result line is written; a stop's place with no number takes it
+        self.at_nr = (idx_offset or 0) + 1
 
     def update(self, current: str, disc_nr: int | None=None, command: str | None=None, disc_target_dir: str | None=None) -> None:
         """Update state and rewrite status file."""
@@ -1410,6 +1420,9 @@ def _write_result_recovery_note(note: str) -> None:
 # ---------------------------------------------------------------------------
 # Log tee: capture all stdout + stderr (including subprocesses) to a file
 # ---------------------------------------------------------------------------
+_TEE_PROC: subprocess.Popen[bytes] | None = None   # the -L tee: main's end under a live read waits for it
+
+
 def _setup_log_tee(logpath: str) -> None:
     """Redirect stdout and stderr so all output is tee'd to logpath AND the terminal.
 
@@ -1424,6 +1437,7 @@ def _setup_log_tee(logpath: str) -> None:
     After this call 'tail -f <logpath>' from another terminal shows live output.
     """
     import atexit
+    global _TEE_PROC
 
     try:
         # What was printed before stays before: a pipe's buffered stdout would
@@ -1435,13 +1449,14 @@ def _setup_log_tee(logpath: str) -> None:
 
         # Launch tee: reads from its stdin (our pipe), writes to log + terminal.
         tee_proc = subprocess.Popen(
-            ["tee", "-a", logpath],
+            [tool_path("tee"), "-a", logpath],
             stdin=subprocess.PIPE,
             stdout=orig_stdout_fd,   # tee's stdout → original terminal
             close_fds=True,
             start_new_session=True,  # no terminal signal ends it: the run's last line still reaches the log
         )
         os.close(orig_stdout_fd)
+        _TEE_PROC = tee_proc  # pyright: ignore[reportConstantRedefinition]
 
         # Point fd 1 and fd 2 of this process at tee's stdin pipe.
         # From now on every write to stdout or stderr (Python or subprocess)
@@ -1704,6 +1719,7 @@ TOOLS: Final[dict[str, str]] = {
     "caffeinate": "/usr/bin/caffeinate",
     "trash": "/usr/bin/trash",
     "ps": "/bin/ps",
+    "tee": "/usr/bin/tee",
 }
 
 
@@ -3396,7 +3412,7 @@ def stop_existing_target(status: BatchStatus, nr: int, dir_name: str, size: str,
     STATUS_FILE, is #NR's at this same folder; else the hint that the number may
     repeat an earlier run's. STATUS_FILE gets the folder first, so the stop it
     records holds it."""
-    run = f"my-nimbie {status.mode} {status.flavor} --use-loaded --offset"
+    run = Place("D", nr, status.flavor, status.mode).command("--use-loaded", "--offset")
     if recorded is not None and recorded.nr == nr and recorded.disc_target_dir == dir_name:
         nxt = f"`{run} {nr - 1} --force`: it reads #{nr} again and trashes the folder"
     else:
@@ -4879,7 +4895,9 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
         # Verbose: show hardware diagnostics even during active job
         if verbose:
             _nimbie = nimbie
-            if _nimbie is None:
+            if _nimbie is None and _STOP is not None:   # a stop of this verb run: no second device
+                msg(f"  hardware diagnostics skipped: ERROR {_STOP.code}")
+            elif _nimbie is None:
                 # Try to connect briefly for diagnostics (another process may hold USB)
                 try:
                     _nimbie = _make_device(config, "diagnostics")
@@ -5094,56 +5112,64 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
 
 
 COLLECTOR_JOIN_S: Final = 25.0   # more than the collector's 20 s GET_STATE read
-collector_unjoined = False       # a collector's read outlived stop_collector: main skips disconnect()
+COLLECTOR_LEFT: Final = "the status collector's read had not ended after 25 s; the USB interface is left to the kernel"
 
 
 def stop_collector(collector: _CollectorThread | None) -> bool:
     """The one way a status collector ends: sets its stop_event and joins it for
-    COLLECTOR_JOIN_S; whether it ended (True at once for None). When its read is
-    still in flight, main's finally skips disconnect(): the kernel releases the
-    interface at exit, and no close runs under a read."""
-    global collector_unjoined
+    COLLECTOR_JOIN_S; whether it ended (True at once for None). _SKIP_DISCONNECT
+    says whether it is still alive: while its read is in flight main closes
+    nothing and ends by os._exit, so the kernel releases the interface and no
+    close runs under a read."""
+    global _SKIP_DISCONNECT
     if collector is None:
         return True
-    if collector.stop_event.is_set():   # stopped before: no second wait
-        return not collector.is_alive()
+    if collector.stop_event.is_set():   # stopped before: no second wait, nothing logged
+        _SKIP_DISCONNECT = collector.is_alive()  # pyright: ignore[reportConstantRedefinition]
+        return not _SKIP_DISCONNECT
     collector.stop_event.set()
     collector.join(timeout=COLLECTOR_JOIN_S)
     ended = not collector.is_alive()
     dbg(f"stop_collector: joined for up to {COLLECTOR_JOIN_S:g} s (alive: {not ended})")
+    _SKIP_DISCONNECT = not ended  # pyright: ignore[reportConstantRedefinition]
     if not ended:
-        collector_unjoined = True
         dbg("stop_collector: the status collector's read had not ended: disconnect() is skipped")
     return ended
 
 
-def end_stopped(status: BatchStatus, collector: _CollectorThread | None, e: BaseException) -> NoReturn:
-    """The end of a run that an exception left: takes its stop (a signal's exit
-    with none recorded: 073 at M, rc 130; any other exception: 074 at M, rc 1),
-    fills the place from STATUS, writes `stop=` and the summary, the trailer
-    `STOPPED <code>`, stops the collector, then prints the stop line last and
-    exits with the stop's rc."""
-    global _STOP, _IN_RUN
-    dbg(f"end_stopped: {type(e).__name__}({e}); recorded: {_STOP}")
+def as_stopped(e: BaseException) -> Stopped:
+    """The one conversion of what a span caught into its stop: a Stopped stays
+    itself; else a recorded stop (a v2.3 `except` swallowed it, or another
+    thread made it: U); else a signal's exit with none recorded is 073 at M, rc
+    130, and any other exception 074 at M, rc 1, its traceback at -D."""
+    if isinstance(e, Stopped):   # the recorded one: add_evidence may have grown _STOP since the raise
+        assert _STOP is not None and _STOP.code == e.stop.code, f"as_stopped: {e.stop} raised, {_STOP} recorded"
+        return e
     try:
-        if isinstance(e, Stopped):   # the recorded one: add_evidence may have grown it since the raise
-            rec = _STOP
-            assert rec is not None and rec.code == e.stop.code, f"end_stopped: {e.stop} raised, {rec} recorded"
-            raise Stopped(rec)
         raise_recorded()   # a recorded stop: this thread's, or another thread's at U
         if isinstance(e, SystemExit):
             stop("073", "a signal", Place("M"), "no stop was recorded: a signal ended the run", rc=130)
         if debug:
             import traceback
-            dbg("end_stopped: " + "".join(traceback.format_exception(type(e), e, e.__traceback__)))
+            dbg("as_stopped: " + "".join(traceback.format_exception(type(e), e, e.__traceback__)))
         stop("074", f"unexpected {type(e).__name__}: {e}", Place("M"), "", rc=1)
     except Stopped as st:
-        rec = st.stop
+        return st
+
+
+def end_stopped(status: BatchStatus, collector: _CollectorThread | None, e: BaseException) -> NoReturn:
+    """The end of a run that an exception left: takes its stop (as_stopped), fills
+    the place from STATUS, writes `stop=` and the summary, the trailer `STOPPED
+    <code>`, stops the collector, then prints the stop line last and exits with
+    the stop's rc."""
+    global _STOP, _IN_RUN
+    dbg(f"end_stopped: {type(e).__name__}({e}); recorded: {_STOP}")
+    st = as_stopped(e)
+    rec = _STOP   # the record, with every evidence add_evidence gave it
+    assert rec is not None and rec.code == st.stop.code, f"end_stopped: {st.stop} raised, {rec} recorded"
     p = rec.place
     if p is not None:
-        nr = p.nr
-        if nr is None:
-            nr = status.disc_nr + (status.idx_offset or 0) if status.disc_nr >= 1 else "?"
+        nr = p.nr if p.nr is not None else status.at_nr
         p = dataclasses.replace(p, nr=nr, flavor=p.flavor if p.flavor is not None else status.flavor,
                                 verb=p.verb if p.verb is not None else status.mode)
         rec = dataclasses.replace(rec, place=p)
@@ -5410,6 +5436,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
         unmount_disc(mount_point)
 
         index_val = disc_nr + (effective_offset or 0)
+        status.at_nr = index_val
         total_elapsed = status.get_disc_total_elapsed()
         if rc == 0:
             cmd_time = f"{int(elapsed // 60)}m {int(elapsed % 60):02d}s"
@@ -5419,13 +5446,15 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
             status.update("ejecting — accepting")
             try:
                 nimbie.eject_accept()
-            except BaseException:
+            except BaseException as e:
+                st = as_stopped(e)
                 status.record_disc(index_val, dir_name, source_size, elapsed, 0, "READ-OK",
                                    total_elapsed=total_elapsed, fail_reason="eject stopped")
                 add_evidence(f"#{index_val} was read (READ-OK)")
-                raise
+                raise st
             status.record_accept(index=index_val, dir_name=dir_name, source_size=source_size,
                                  elapsed=elapsed, total_elapsed=total_elapsed)
+            status.at_nr = index_val + 1   # #N's result line is written
         else:
             if verify_fail_reason:
                 msg(f"  REJECTING disc #{index_val} (read incomplete: {verify_fail_reason})")
@@ -5440,13 +5469,17 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
             status.record_reject(index=index_val, dir_name=dir_name, source_size=source_size,
                                  elapsed=elapsed, rc=rc, total_elapsed=total_elapsed,
                                  fail_reason=fail_reason, result=fail_result)
+            status.at_nr = index_val + 1
 
         if has_more:
             msg("  Hopper has more discs available.")
         else:
             msg("  Hopper is empty — that was the last disc.")
 
-        stop_collector(_collector_thread)
+        joined = stop_collector(_collector_thread)
+        raise_recorded()   # a collector's record after the last check point is the run's stop (U)
+        if not joined:
+            warn(COLLECTOR_LEFT)
         status.finish()
         status.write_result_trailer("FINISHED")
         try:
@@ -5609,6 +5642,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
 
             status.disc_nr += 1
             index_val = status.disc_nr + (effective_offset or 0)
+            status.at_nr = index_val
 
             if max_discs > 0 and status.disc_nr > max_discs:
                 msg(f"\n  Reached max_discs limit ({max_discs}). Stopping.")
@@ -5761,13 +5795,15 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                     f"{_format_size(source_size)}, cmd={cmd_time}, total={total_time})")
                 try:
                     nimbie.eject_accept()
-                except BaseException:
+                except BaseException as e:
+                    st = as_stopped(e)
                     status.record_disc(index_val, dir_name, source_size, elapsed, 0, "READ-OK",
                                        total_elapsed=total_elapsed, fail_reason="eject stopped")
                     add_evidence(f"#{index_val} was read (READ-OK)")
-                    raise
+                    raise st
                 status.record_accept(index=index_val, dir_name=dir_name, source_size=source_size,
                                      elapsed=elapsed, total_elapsed=total_elapsed)
+                status.at_nr = index_val + 1   # #N's result line is written
             else:
                 if verify_fail_reason:
                     msg(f"  Disc #{status.disc_nr}: REJECTING (read incomplete: {verify_fail_reason})")
@@ -5781,6 +5817,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 status.record_reject(index=index_val, dir_name=dir_name, source_size=source_size,
                                      elapsed=elapsed, rc=rc, total_elapsed=total_elapsed,
                                      fail_reason=batch_fail_reason, result=batch_fail_result)
+                status.at_nr = index_val + 1
 
             if not has_more:
                 msg("  Hopper empty. Stopping.")
@@ -5788,7 +5825,10 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
 
         # Stop collector before summary — prevents USB calls after batch ends
         # (collector calling get_state on a disconnected device can segfault in libusb)
-        stop_collector(_collector_thread)
+        joined = stop_collector(_collector_thread)
+        raise_recorded()   # a collector's record after the last check point is the run's stop (U)
+        if not joined:
+            warn(COLLECTOR_LEFT)
 
         # Summary
         final_state = "interrupted" if interrupted else "finished"
@@ -6664,6 +6704,8 @@ esac
     "ps": """printf '%s\\n' "ps $*" >> '{S}/calls'
 exec /bin/ps "$@"
 """,
+    "tee": """exec /usr/bin/tee "$@"
+""",
 }
 
 
@@ -6695,7 +6737,7 @@ def new_scratch() -> str:
     tests/ (the user folder), my-nimbie/ (the cross-user folder), mnt/, out/ and
     conf; test mode set to it, the state paths pointed into it, and the module
     state put back to the runner's start values. Its path."""
-    global interrupted, dry_run, debug, verbose, deepdebug, _debug_log_fh, _STOP, _IN_RUN, collector_unjoined
+    global interrupted, dry_run, debug, verbose, deepdebug, _debug_log_fh, _STOP, _IN_RUN, _SKIP_DISCONNECT, _TEE_PROC
     root = _test_root
     assert root is not None, "new_scratch() runs under _run_tests"
     root.count += 1
@@ -6711,7 +6753,8 @@ def new_scratch() -> str:
     interrupted = dry_run = debug = verbose = deepdebug = False
     _STOP = None  # pyright: ignore[reportConstantRedefinition]
     _IN_RUN = False  # pyright: ignore[reportConstantRedefinition]
-    collector_unjoined = False
+    _SKIP_DISCONNECT = False  # pyright: ignore[reportConstantRedefinition]
+    _TEE_PROC = None  # pyright: ignore[reportConstantRedefinition]
     if _debug_log_fh is not None:
         _debug_log_fh.close()
         _debug_log_fh = None
@@ -7066,7 +7109,9 @@ def _stopped_case(argv: list[str]) -> None:
     err("999"), `exit130` raises SystemExit(130) with no stop recorded (a
     signal's exit), `plain` returns LOADED, `mounted` returns LOADED with the disc
     mounted and the real drops (a REJECT or LIFT is written to the FakeDev);
-    ARGV[1:] follows --config."""
+    `accept-err`, `accept-valueerror` and `accept-thread` mount the disc and their
+    ACCEPT stops, raises ValueError, or starts a thread that records a stop and
+    returns; ARGV[1:] follows --config."""
     from unittest import mock
     dev = FakeDev()
 
@@ -7088,6 +7133,14 @@ def _stopped_case(argv: list[str]) -> None:
     def accept_err(*_a: object) -> None:
         stop("999", "the test's eject_accept", Place("M"), "")
 
+    def accept_valueerror(*_a: object) -> None:
+        raise ValueError("the test's eject_accept")
+
+    def accept_thread(*_a: object) -> None:
+        th = threading.Thread(target=stop, args=("999", "the test's thread", Place("D"), ""), name="drop-thread")
+        th.start()
+        th.join(5)
+
     s = scratch()
     drops = (NimbieDevice.eject_accept, NimbieDevice.eject_reject)
     if argv[0] == "normal":   # the disc mounts and its drop is a no-op: the run ends normally
@@ -7097,10 +7150,12 @@ def _stopped_case(argv: list[str]) -> None:
     if argv[0] == "mounted":   # the disc mounts; the drops are FakeDev's
         with open(os.path.join(s, "mounted"), "w") as f:
             f.write(os.path.join(s, "mnt") + "\n")
-    if argv[0] == "accept-err":   # the read succeeds, then the drop stops
+    accepts: dict[str, Callable[..., None]] = {"accept-err": accept_err, "accept-valueerror": accept_valueerror,
+                                               "accept-thread": accept_thread}
+    if argv[0] in accepts:   # the read succeeds, then the drop stops, raises, or a thread of it records a stop
         with open(os.path.join(s, "mounted"), "w") as f:
             f.write(os.path.join(s, "mnt") + "\n")
-        drops = (accept_err, moved)
+        drops = (accepts[argv[0]], moved)
     sys.argv = ["my-nimbie", "--config", os.path.join(s, "conf"), *argv[1:]]
     with mock.patch.object(sys.modules[__name__], "usb_find", find), \
             mock.patch.object(NimbieDevice, "load_disc", load), \
@@ -7130,12 +7185,24 @@ _CHILD_CASES["existing"] = _existing_case
 
 
 def _collector_blocked_case(argv: list[str]) -> None:
-    """batch with a FakeDev whose collector read blocks on <scratch>/release when
-    load_disc errs; ARGV[0] `expire` patches COLLECTOR_JOIN_S to 0.2 and records
-    disconnect() in <scratch>/disconnected."""
+    """ARGV[1] (batch or next) with -L <scratch>/tests/log and a FakeDev whose
+    collector read blocks on <scratch>/release once load_disc runs. ARGV[0]:
+    `expire` (COLLECTOR_JOIN_S 0.2, load_disc errs), `hold` (25 s, load_disc
+    errs) or `normal-expire` (0.2 s; load_disc returns LOADED, the disc mounted,
+    the drops no-ops: the verb ends normally). disconnect() is recorded in
+    <scratch>/disconnected, and the FakeDev's finalizer, which runs at the
+    interpreter's exit, writes <scratch>/finalized."""
+    import weakref
     from unittest import mock
     s = scratch()
     dev = FakeDev()
+    mode, verb = argv[0], argv[1]
+
+    def finalized(path: str) -> None:
+        with open(path, "a") as f:
+            f.write("finalized\n")
+
+    weakref.finalize(dev, finalized, os.path.join(s, "finalized"))
 
     def find(vid: int, _pid: int) -> UsbDevice | None:
         return dev if vid == NIMBIE_VID else None
@@ -7148,17 +7215,27 @@ def _collector_blocked_case(argv: list[str]) -> None:
         while len(dev.writes) < n + 1:   # the collector's next write took the blocking reply
             assert _real_monotonic() < deadline, "the collector wrote nothing within 10 s"
             _real_sleep(0.05)
+        if mode == "normal-expire":
+            return LOADED
         err("999", "the test's load_disc")
 
     def disconnect(*_a: object) -> None:
         with open(os.path.join(s, "disconnected"), "a") as f:
             f.write("disconnect\n")
 
-    sys.argv = ["my-nimbie", "--config", os.path.join(s, "conf"), "-L", os.path.join(s, "tests", "log"), "batch"]
+    def moved(*_a: object) -> None:
+        return None
+
+    if mode == "normal-expire":
+        with open(os.path.join(s, "mounted"), "w") as f:
+            f.write(os.path.join(s, "mnt") + "\n")
+    sys.argv = ["my-nimbie", "--config", os.path.join(s, "conf"), "-L", os.path.join(s, "tests", "log"), verb]
     with mock.patch.object(sys.modules[__name__], "usb_find", find), \
             mock.patch.object(NimbieDevice, "load_disc", load), \
             mock.patch.object(NimbieDevice, "disconnect", disconnect), \
-            mock.patch.object(sys.modules[__name__], "COLLECTOR_JOIN_S", 0.2 if argv[:1] == ["expire"] else 25.0):
+            mock.patch.object(NimbieDevice, "eject_accept", moved), \
+            mock.patch.object(NimbieDevice, "eject_reject", moved), \
+            mock.patch.object(sys.modules[__name__], "COLLECTOR_JOIN_S", 25.0 if mode == "hold" else 0.2):
         main()
 
 
@@ -8106,7 +8183,7 @@ class TestStop(unittest.TestCase):
         nimbie = NimbieDevice(ctx="run")
         nimbie.dev = FakeDev()
         status = BatchStatus("readdvd", os.path.join(s, "mnt"), os.path.join(s, "out"), idx_offset=10, mode="batch")
-        status.disc_nr = 3
+        status.at_nr = 13
         self._second_thread_stops()
         buf = io.StringIO()
         with mock.patch.object(sys.modules[__name__], "_IN_RUN", True), \
@@ -8239,7 +8316,7 @@ class TestStop(unittest.TestCase):
     def test_i_the_stop_line_waits_for_the_collectors_read(self) -> None:
         s = scratch()
         release_fifo(s)
-        child = start_child_case("collector-blocked")
+        child = start_child_case("collector-blocked", "hold", "batch")
         try:
             deadline = _real_monotonic() + 60
             while not (_read_lines(DEFAULT_RESULT_FILE) or [""])[-1].endswith("  STOPPED 999"):
@@ -8261,7 +8338,7 @@ class TestStop(unittest.TestCase):
     def test_i_a_join_that_expires_says_so_and_skips_disconnect(self) -> None:
         s = scratch()
         release_fifo(s)
-        child = start_child_case("collector-blocked", "expire")
+        child = start_child_case("collector-blocked", "expire", "batch")
         try:
             child.wait(timeout=60)
         finally:
@@ -8292,7 +8369,7 @@ class TestStop(unittest.TestCase):
         hung.join(5)
         self.assertIn("the test's evidence; the status collector's read had not ended after 25 s; next:",
                       buf.getvalue())
-        self.assertTrue(collector_unjoined)
+        self.assertTrue(_SKIP_DISCONNECT)
 
     def test_j_an_unexpected_exception_is_its_own_stop_at_m(self) -> None:
         s = scratch()
@@ -8358,12 +8435,15 @@ class TestStop(unittest.TestCase):
             self._second_thread_stops()
         self.assertEqual(buf.getvalue(), "")
 
-    def _ended(self, place: Place) -> tuple[str, str]:
+    def _ended(self, place: Place, at_nr: int | None = 13, flavor: str = "readdvd") -> tuple[str, str]:
+        """PLACE's stop ended by end_stopped in a batch of --offset 10 with FLAVOR
+        whose `at_nr` is AT_NR (None: as BatchStatus starts it); `stop=` and the line."""
         import contextlib, io
         from unittest import mock
         s = scratch()
-        status = BatchStatus("readdvd", os.path.join(s, "mnt"), os.path.join(s, "out"), idx_offset=10, mode="batch")
-        status.disc_nr = 3
+        status = BatchStatus(flavor, os.path.join(s, "mnt"), os.path.join(s, "out"), idx_offset=10, mode="batch")
+        if at_nr is not None:
+            status.at_nr = at_nr
         buf = io.StringIO()
         with mock.patch.object(sys.modules[__name__], "_IN_RUN", True), \
                 contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
@@ -8376,10 +8456,26 @@ class TestStop(unittest.TestCase):
     def test_l_the_place_is_filled_from_the_run_and_n_resumes_at_this_disc(self) -> None:
         stop_line, line = self._ended(Place("N"))
         self.assertEqual(stop_line, "999 N 13")
-        self.assertIn("next: fix what the line names; then `my-nimbie batch readdvd --offset 12`", line)
+        self.assertIn("next: fix what the line names; then `my-nimbie batch readdvd --offset 12`, which starts at #13",
+                      line)
+        self.assertNotIn("the disc the run was at", line)
+        stop_line, line = self._ended(Place("N"), None)
+        self.assertEqual(stop_line, "999 N 11")
         stop_line, line = self._ended(Place("D", "?"))
         self.assertEqual(stop_line, "999 D ?")
         self.assertIn("#? in the closed drive", line)
+
+    def test_l_a_run_without_a_flavor_names_none_in_its_next(self) -> None:
+        # `my-nimbie batch` with on_load_DEFAULT: its status.flavor is "default",
+        # and `batch default` is refused by argparse (no such flavor)
+        import contextlib, io
+        _, line = self._ended(Place("N"), flavor="")
+        self.assertIn("then `my-nimbie batch --offset 12`, which starts at #13", line)
+        _, line = self._ended(Place("D"), flavor="")
+        self.assertIn("`my-nimbie batch --use-loaded --offset 12` reads it again", line)
+        with self.assertRaises(SystemExit):
+            with contextlib.redirect_stderr(io.StringIO()):
+                build_parser().parse_args(["batch", "default"])
 
     def test_m_a_places_own_next_is_the_lines_only_next(self) -> None:
         line = Stop("999", "x", 1, "MainThread", Place("D", 3, next="x"), "").line()
@@ -8395,6 +8491,114 @@ class TestStop(unittest.TestCase):
         ended = [i for i, x in enumerate(lines) if "stop_collector: joined" in x and "(alive: False)" in x]
         summary = [i for i, x in enumerate(lines) if x.startswith("Summary:")]
         self.assertTrue(ended and summary and ended[0] < summary[0], out[-800:])
+
+    def test_i_a_signal_during_the_join_closes_nothing(self) -> None:
+        s = scratch()
+        release_fifo(s)   # never released: the collector's read stays in flight
+        child = start_child_case("collector-blocked", "hold", "next")
+        try:
+            deadline = _real_monotonic() + 60
+            while not (_read_lines(DEFAULT_RESULT_FILE) or [""])[-1].endswith("  STOPPED 999"):
+                self.assertIsNone(child.poll(), child_output(s)[-800:])
+                self.assertLess(_real_monotonic(), deadline, "no trailer within 60 s")
+                _real_sleep(0.05)
+            _real_sleep(0.5)   # end_stopped is in stop_collector's join
+            os.killpg(child.pid, signal.SIGINT)
+            child.wait(timeout=60)
+        finally:
+            if child.poll() is None:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait(timeout=30)
+        self.assertEqual(child.returncode, 130, child_output(s)[-800:])
+        self.assertEqual(_read_lines(os.path.join(s, "disconnected")), [], child_output(s)[-800:])
+
+    def test_p_an_unexpected_exception_after_a_good_read_names_the_read(self) -> None:
+        s = scratch()
+        write_fake_tool(s, "reader", _FAKE_TOOLS["reader"] + """for d in '{S}'/out/*/; do echo x > "$d/x"; done\n""")
+        rc, out = self._child("accept-valueerror", "next")
+        self.assertEqual(rc, 1, out[-800:])
+        line = [x.strip() for x in out.splitlines() if x.strip().startswith("ERROR ")][-1]
+        self.assertTrue(line.startswith("ERROR 074 [1]: stopped at unexpected ValueError: the test's eject_accept"),
+                        line)
+        self.assertIn("#1 was read (READ-OK)", line)
+
+    def test_r_status_v_after_a_stop_opens_no_second_device(self) -> None:
+        # The -V device sits in cmd_status's branch for a run in progress; main
+        # reaches it with no stop of its own (a live pid: main looks for nothing),
+        # and a crashed STATUS_FILE's branch has no -V device. So the seam is
+        # cmd_status itself, after this verb run's own lookup stopped 021.
+        import contextlib, io
+        from unittest import mock
+        s = scratch()
+        with open(STATUS_FILE, "w") as f:
+            f.write(f"mode=batch\nstate=running\npid={os.getpid()}\ndisc_nr=3\ncurrent=reading\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
+                mock.patch.object(sys.modules[__name__], "verbose", True):
+            with self.assertRaises(Stopped):
+                NimbieDevice(NIMBIE_VID, NIMBIE_PID, ctx="diagnostics").connect()
+            cmd_status(None, configparser.ConfigParser(), build_parser().parse_args(["-V", "status"]))
+        blocked = _read_lines(os.path.join(s, "blocked"))
+        self.assertEqual(blocked.count("find 1723:0945"), 1, blocked)
+        self.assertIn("hardware diagnostics skipped: ERROR 021", out.getvalue())
+
+    def test_s_a_threads_stop_after_the_last_write_stops_the_run_at_u(self) -> None:
+        s = scratch()
+        write_fake_tool(s, "reader", _FAKE_TOOLS["reader"] + """for d in '{S}'/out/*/; do echo x > "$d/x"; done\n""")
+        rc, out = self._child("accept-thread", "next")
+        self.assertEqual(rc, 1, out[-800:])
+        line = [x.strip() for x in out.splitlines() if x.strip().startswith("ERROR ")][-1]
+        self.assertTrue(line.startswith("ERROR 999 [1]: stopped at the test's thread: a USB write or read failed"),
+                        line)
+        self.assertEqual(BatchStatus.read_file().get("stop"), "999 U 2", out[-800:])
+
+    def _blocked(self, mode: str, verb: str, tee: str | None = None) -> tuple[subprocess.Popen[bytes], float]:
+        """The collector-blocked case MODE VERB, its FIFO never released, with TEE as
+        the tee fake when given; the child once it ended and how long it ran."""
+        s = scratch()
+        if tee is not None:
+            write_fake_tool(s, "tee", tee)
+        release_fifo(s)
+        t0 = _real_monotonic()
+        child = start_child_case("collector-blocked", mode, verb)
+        try:
+            child.wait(timeout=60)
+        finally:
+            if child.poll() is None:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait(timeout=30)
+        return child, _real_monotonic() - t0
+
+    def test_t_a_tee_that_reads_to_its_eof_gets_the_stop_line(self) -> None:
+        s = scratch()
+        child, _ = self._blocked("expire", "batch", 'cat > {S}/tee.in\nsleep 1\nexec /usr/bin/tee "$@" < {S}/tee.in\n')
+        log = self._lines(os.path.join(s, "tests", "log"))
+        out = [x.strip() for x in child_output(s).splitlines() if x.strip()]
+        self.assertEqual(child.returncode, 1, child_output(s)[-800:])
+        self.assertTrue(log and log[-1].startswith("ERROR 999 [1]: the test's load_disc"), log[-3:])
+        self.assertTrue(out and out[-1].startswith("ERROR 999 [1]: the test's load_disc"), out[-3:])
+        self.assertEqual(_read_lines(os.path.join(s, "finalized")), [])
+
+    def test_t_a_tee_that_outlives_its_eof_is_not_waited_for(self) -> None:
+        s = scratch()
+        try:
+            child, took = self._blocked("expire", "batch", '/usr/bin/tee "$@"\necho $$ > {S}/tee.pid\nsleep 30\n')
+        finally:
+            for pid in _read_lines(os.path.join(s, "tee.pid")):
+                try:
+                    os.kill(int(pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        self.assertEqual(child.returncode, 1, child_output(s)[-800:])
+        self.assertLess(took, 8, child_output(s)[-800:])
+        self.assertEqual(_read_lines(os.path.join(s, "finalized")), [])
+
+    def test_t_a_normal_end_under_a_live_read_warns_and_closes_nothing(self) -> None:
+        s = scratch()
+        child, _ = self._blocked("normal-expire", "next")
+        self.assertEqual(child.returncode, 0, child_output(s)[-800:])
+        self.assertIn(COLLECTOR_LEFT, " ".join(child_output(s).split()))
+        self.assertEqual(_read_lines(os.path.join(s, "finalized")), [])
 
 
 class TestMountTimeout(unittest.TestCase):
@@ -9073,7 +9277,7 @@ class TestToolCalls(unittest.TestCase):
 
     def test_no_subprocess_call_names_a_tool(self) -> None:
         hits = [f"line {line}: subprocess.{name} runs {s!r}"
-                for line, on, name, strings in self._calls_outside(("run_tool", "start_tool"))
+                for line, on, name, strings in self._calls_outside(("run_tool", "start_tool", "_setup_log_tee"))
                 if on == "subprocess"
                 for s in strings if os.path.basename(s.split(" ")[0]) in TOOLS]
         self.assertEqual(hits, [], "use run_tool() or start_tool():\n  " + "\n  ".join(hits))
@@ -9081,6 +9285,16 @@ class TestToolCalls(unittest.TestCase):
     def test_no_ismount_outside_mounted(self) -> None:
         hits = [f"line {line}" for line, _, name, _ in self._calls_outside(("mounted",)) if name == "ismount"]
         self.assertEqual(hits, [], "use mounted():\n  " + "\n  ".join(hits))
+
+    def test_every_tool_named_is_a_tools_key(self) -> None:
+        import ast
+        with open(os.path.realpath(__file__), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        hits = [f"line {n.lineno}: {n.func.id}({n.args[0].value!r})" for n in ast.walk(tree)
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                and n.func.id in ("tool_path", "run_tool", "start_tool") and n.args
+                and isinstance(n.args[0], ast.Constant) and n.args[0].value not in TOOLS]
+        self.assertEqual(hits, [], "not a TOOLS key:\n  " + "\n  ".join(hits))
 
 
 def _test_titles() -> list[tuple[str, unittest.TestCase]]:
@@ -9992,14 +10206,15 @@ per test as it ends; rc 0 only when every test passed.
     return parser
 
 
-def main() -> None:
-    global verbose, debug, deepdebug, dry_run, _STOP, _IN_RUN, collector_unjoined
+def _main() -> None:
+    """The verb run as typed: argv, the config, the dispatch."""
+    global verbose, debug, deepdebug, dry_run, _STOP, _IN_RUN, _SKIP_DISCONNECT
 
     # one stop record per verb run: a stop of an earlier main() in this process
     # (an in-process test, status's fallback) lets the next one write again
     _STOP = None  # pyright: ignore[reportConstantRedefinition]
     _IN_RUN = False  # pyright: ignore[reportConstantRedefinition]
-    collector_unjoined = False
+    _SKIP_DISCONNECT = False  # pyright: ignore[reportConstantRedefinition]
     signal.signal(signal.SIGINT, signal_handler)
 
     # All known subcommands (including command-style "commands")
@@ -10269,10 +10484,56 @@ def main() -> None:
         }
         commands[args.command](nimbie, config, args)
     finally:
-        if collector_unjoined:
-            dbg("main: disconnect() skipped: the status collector's read had not ended")
-        else:
+        if not _SKIP_DISCONNECT:   # a collector's read may be in flight: nothing is closed under it
             nimbie.disconnect()
+
+
+def _exit_under_live_read(e: BaseException | None) -> NoReturn:
+    """main's last step while a status collector may still read (E the exception
+    that ends the verb run, None for none): its rc, then the flushes; the tee
+    (-L) given its EOF and up to 5 s to copy the last line; then os._exit, so no
+    finalizer closes the USB device under the read (the kernel releases it)."""
+    if e is None:
+        rc = 0
+    elif isinstance(e, SystemExit):
+        code = e.code
+        rc = 0 if code is None else code if isinstance(code, int) else 1
+        if code is not None and not isinstance(code, int):
+            try:
+                print(code, file=sys.stderr)   # as Python's exit prints it
+            except (OSError, ValueError):
+                pass
+    else:
+        rc = 1
+    for f in (sys.stdout, sys.stderr, _debug_log_fh):
+        if f is not None:
+            try:
+                f.flush()
+            except (OSError, ValueError):
+                pass
+    if _TEE_PROC is not None:
+        # fds 1 and 2 on /dev/null: the tee reads EOF, and no open() of the collector can take them
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, 1)
+        os.dup2(null, 2)
+        try:
+            _TEE_PROC.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    os._exit(rc)
+
+
+def main() -> None:
+    """The verb run; while a status collector may still read at its end
+    (_SKIP_DISCONNECT), it ends through _exit_under_live_read."""
+    try:
+        _main()
+    except BaseException as e:
+        if _SKIP_DISCONNECT:
+            _exit_under_live_read(e)
+        raise
+    if _SKIP_DISCONNECT:
+        _exit_under_live_read(None)
 
 
 if __name__ == "__main__":
