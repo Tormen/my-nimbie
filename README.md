@@ -107,6 +107,13 @@ it. Without the folder a verb that opens USB or runs `drutil` or `diskutil` stop
 with ERROR 086 and this command, its group and path filled in; `status` prints it
 and skips its USB look.
 
+Before the first 2.4 verb that moves, check that `ps -axo pid,pgid,command` lists no
+reader a v2.3 run left (a `dvdbackup`, `cdparanoia` or your `on_load` command): 2.4
+does not see one, since its pid file is in the old user folder and its group was the
+dead run's. A live v2.3 `batch` or `next` (its status file unfinished, its pid running
+my-nimbie) refuses every 2.4 verb that opens USB with ERROR 096, naming how to stop it;
+`status` prints its status file and skips its USB look.
+
 ---
 
 ## Quick Start
@@ -298,7 +305,7 @@ the log (`-L`) is `$LOG_BASE_DIR/<user>/my-nimbie.log`. What every user shares, 
 there is one machine, lives in `$DATA_BASE_DIR/my-nimbie/` (mode 2770, the group of
 `$DATA_BASE_DIR`; see "Upgrading from 2.3"): `cmd-child.pid`, the running reader's
 pid, `run`, the lock every verb that opens USB or runs `drutil` or `diskutil`
-holds (see "Monitoring"), and `disc-in-mechanism`, which no verb uses yet. Both bases
+holds (see "Monitoring"), and `disc-in-mechanism`, the marker, which only `status` reads yet. Both bases
 come from `/LINKS/default/site.conf` (`DATA_BASE_DIR`, `LOG_BASE_DIR`); without it
 they are `/var/db` and `/var/log`. `<user>` is the user my-nimbie runs as.
 A missing `<base>/<user>` stops the run with ERROR 068 and the one root command that
@@ -388,6 +395,17 @@ skipped: a live run <pid> (<verb>)"). `--dry` takes no lock but refuses the same
 the run that holds `run`, when it is the invoking user's (ERROR 064 when nothing
 holds it); `accept`, `retry` and `stop` answer only a paused run that still holds
 it (ERROR 095 otherwise, no command written).
+
+A reader a killed run left behind (its parent gone, its process group still
+running) refuses the next verb that moves, and `unmount`, with ERROR 097: "a reader
+(group <P>, user <U>) still reads the disc; next: `kill -TERM -<P>` as <U>"; after a
+`pause` the group is stopped, and the next names `kill -TERM -<P>; kill -CONT -<P>`.
+`status` prints that line. `pause` sets the pause flag and stops the reader's group,
+`unpause` removes the flag and resumes it; with no live reader each says so ("no
+reader to suspend (<why>)"), rc 0. Both act only on the invoking user's run (ERROR
+099 otherwise). `status` prints the marker first, `marker <path>: #N since <t> at
+<step>`, followed by "; in flight: <verb> pid <P>" beside a live run, or by "; wait
+until <t>" while the motion it names may still run.
 
 Ctrl-C (or `my-nimbie cancel`, which sends SIGINT to the run) during a read
 ends the reader and leaves the disc in the closed drive: the reader runs in its

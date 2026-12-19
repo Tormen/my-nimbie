@@ -275,7 +275,7 @@ import time
 from array import array
 from collections.abc import Callable, Iterable, Iterator
 from types import FrameType
-from typing import Any, Final, Literal, NoReturn, Protocol, TypedDict, cast, overload
+from typing import Any, Final, Literal, NoReturn, Protocol, TypedDict, TypeVar, cast, overload
 
 def test_mode() -> str:
     """The scratch folder of the test that runs this process, "" outside the
@@ -1092,6 +1092,11 @@ class Holder:
     since: str    # local time, as the texts print it
 
 
+def local_time(t: float) -> str:
+    """T as the texts print a time: local, to the second."""
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
+
+
 def parse_holder(content: str) -> Holder:
     """CONTENT as lock_run writes it (the verb may hold a space:
     `reset --sign-and-reset`)."""
@@ -1100,7 +1105,7 @@ def parse_holder(content: str) -> Holder:
     user = words[1] if len(words) > 1 else "?"
     full = len(words) > 3 and words[-1].isdigit()
     verb = " ".join(words[2:-1]) if full else "?"
-    since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(words[-1]))) if full else "?"
+    since = local_time(int(words[-1])) if full else "?"
     return Holder(pid, user, verb, since)
 
 
@@ -1108,19 +1113,25 @@ def parse_holder(content: str) -> Holder:
 class RunRefusal:
     """Why `run` was not locked: KIND, the line's EVIDENCE and NEXT (None:
     N's table next), the SKIP status prints instead, and, for "held", the
-    holder's PID (refuse_run names it when it is stopped)."""
+    holder's PID (refuse_run names it when it is stopped) and VERB."""
     kind: Literal["held", "read-only", "replaced", "open"]
     evidence: str
     next: str | None
     skip: str
     pid: int | None = None
+    verb: str | None = None
 
 
 def held_refusal(content: str) -> RunRefusal:
-    """The refusal beside the LOCK_EX holder whose content is CONTENT."""
+    """The refusal beside the LOCK_EX holder whose content is CONTENT; an
+    empty one is a holder between its flock and its content write, or at its
+    release, which empties it before the close."""
+    if not content.strip():
+        return RunRefusal("held", "a my-nimbie verb that moves is starting or ending", "the command again in a second",
+                          "a run is starting or ending")
     h = parse_holder(content)
     return RunRefusal("held", f"{h.verb} by {h.user} since {h.since}", f"wait, or `my-nimbie cancel` as {h.user}",
-                      f"a live run {'?' if h.pid is None else h.pid} ({h.verb})", h.pid)
+                      f"a live run {'?' if h.pid is None else h.pid} ({h.verb})", h.pid, h.verb)
 
 
 def _run_file_is(fd: int) -> bool:
@@ -1213,41 +1224,75 @@ def release_run() -> None:
         os.close(fd)
 
 
-def run_holder() -> str | None:
+_T = TypeVar("_T")
+
+
+class Unanswered(Exception):
+    """A look that could not be answered: for a verb the N stop CODE at WHAT
+    with its EVIDENCE and NEXT (None: N's table next); `status`, which never
+    refuses, prints the evidence instead."""
+
+    def __init__(self, code: str, what: str, evidence: str, next: str | None = None) -> None:
+        super().__init__(evidence)
+        self.code, self.what, self.evidence, self.next = code, what, evidence, next
+
+    def stop(self) -> NoReturn:
+        stop(self.code, self.what, Place("N", next=self.next), self.evidence)
+
+    def line(self) -> str:
+        """The evidence and the next, as status prints them."""
+        return self.evidence if self.next is None else f"{self.evidence}: {self.next}"
+
+
+def or_stop(look: Callable[[], _T]) -> _T:
+    """LOOK's answer; one it could not give (Unanswered) stops N."""
+    try:
+        return look()
+    except Unanswered as e:
+        e.stop()
+
+
+def held_content() -> str | None:
     """`run`'s content while a LOCK_EX holder holds it; None when nothing
     does (no `run`, no holder, or LOCK_SH holders only). It tries LOCK_SH
     with LOCK_NB on a fresh fd and lets it go at once, so it keeps no lock:
     only a verb that holds none asks it (a second flock on a held fd would
-    convert that lock, flock(2)). A `run` it cannot open stops N."""
+    convert that lock, flock(2)). A `run` it cannot open: Unanswered 091."""
     try:
         fd = os.open(RUN_FILE, os.O_RDONLY)
     except FileNotFoundError:
-        dbg(f"run_holder: no {RUN_FILE}: no holder")
+        dbg(f"held_content: no {RUN_FILE}: no holder")
         return None
     except OSError as e:
-        stop("091", "the run lock", Place("N", next="the folder must be group-writable (the root command)"
-                                          if e.errno in (errno.EACCES, errno.EPERM) else None),
-             f"cannot open {RUN_FILE}: {e.strerror}")
+        dbg(f"held_content: {RUN_FILE} not opened: {e.strerror}")
+        raise Unanswered("091", "the run lock", f"cannot open {RUN_FILE}: {e.strerror}",
+                         "the folder must be group-writable (the root command)"
+                         if e.errno in (errno.EACCES, errno.EPERM) else None) from e
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             content = os.read(fd, 4096).decode("utf-8", "replace")
-            dbg(f"run_holder: {RUN_FILE} is held LOCK_EX: {content.strip()!r}")
+            dbg(f"held_content: {RUN_FILE} is held LOCK_EX: {content.strip()!r}")
             return content
         fcntl.flock(fd, fcntl.LOCK_UN)
-        dbg(f"run_holder: {RUN_FILE}: no LOCK_EX holder")
+        dbg(f"held_content: {RUN_FILE}: no LOCK_EX holder")
         return None
     finally:
         os.close(fd)
 
 
-def ps_lines(*args: str) -> list[str]:
+def run_holder() -> str | None:
+    """held_content(); a `run` it cannot open stops N 091."""
+    return or_stop(held_content)
+
+
+def ps_answer(*args: str) -> list[str]:
     """`ps ARGS`' stdout lines, the one owner of a ps call. For `-o ... -p
     <pid>`, rc 1 with an empty stdout is no such process ([]; its stderr is
     not read: /bin/ps writes "process id too large" there for a pid past
-    its range). Every other rc != 0, and no answer in 10 s, stops N: a ps
-    that failed is never read as "no process"."""
+    its range). Every other rc != 0, and no answer in 10 s, is Unanswered
+    092: a ps that failed is never read as "no process"."""
     try:
         r = run_tool("ps", *args, timeout=10)
     except subprocess.TimeoutExpired:
@@ -1259,7 +1304,12 @@ def ps_lines(*args: str) -> list[str]:
             return []
         first = ((r.stderr or r.stdout).strip().splitlines() or [""])[0]
         failed = f"rc {r.returncode}, {first}"
-    stop("092", "the process list", Place("N"), f"ps failed: {failed}")
+    raise Unanswered("092", "the process list", f"ps failed: {failed}")
+
+
+def ps_lines(*args: str) -> list[str]:
+    """ps_answer(*ARGS); a ps that failed stops N 092."""
+    return or_stop(lambda: ps_answer(*args))
 
 
 def pid_stopped(pid: int) -> bool:
@@ -1285,6 +1335,221 @@ def refuse_run(verb: str, r: RunRefusal) -> str:
     if r.kind == "replaced":
         stop("089", "the run lock", Place("N", next=r.next), r.evidence)
     stop("090", "the run lock", Place("N", next=r.next), r.evidence)
+
+
+# ---------------------------------------------------------------------------
+# Liveness: a 2.4 run holds `run` (run_holder); a v2.3 run (v23_run) and a
+# reader its parent left (live_reader) are asked of ps
+# ---------------------------------------------------------------------------
+_INTERPRETERS: Final = ("dash", "sh", "Python")
+# the text after a v2.3 run's way to stop it, as err 022 ends
+_V23_TAIL: Final = ("then look at the tray, the dropper, the gripper and the cam wheels, take out what you see, "
+                    "check that `ps -axo pid,pgid,command` lists no reader it left, and run `my-nimbie reset "
+                    "--check-gripper` (hopper empty)")
+
+
+def runs_my_nimbie(command: str) -> bool:
+    """The first-words test on a `ps -o command=` line: the first word that
+    does not start with `-` and is no argument of a `-W` or `-X` before it,
+    after the interpreter when the first word is one (`python*`, `Python`,
+    `dash`, `sh`), has the basename `my-nimbie` or `my-nimbie.py`."""
+    words = command.split()
+    if not words:
+        return False
+    first = os.path.basename(words[0])
+    if first.startswith("python") or first in _INTERPRETERS:
+        rest = iter(words[1:])
+        script = None
+        for w in rest:
+            if w in ("-W", "-X"):
+                next(rest, None)
+            elif not w.startswith("-"):
+                script = w
+                break
+        if script is None:
+            return False
+        first = os.path.basename(script)
+    return first in ("my-nimbie", "my-nimbie.py")
+
+
+@dataclasses.dataclass(frozen=True)
+class V23:
+    """A live v2.3 run: STATUS_FILE's PID runs my-nimbie, in its MODE."""
+    pid: int
+    mode: Literal["batch", "next"]
+
+    def running(self) -> tuple[str, str]:
+        """The refusal beside it: its evidence and its next (v2.3's handler:
+        only `batch` finishes its disc at the first signal)."""
+        p = self.pid
+        if self.mode == "batch":
+            how = (f"wait for it, or stop it with `kill -INT {p}` (it finishes its disc, then stops; a paused one "
+                   f"exits only at a second `kill -INT {p}`, rc 130, the disc where it is; one stopped by Ctrl-Z: "
+                   f"`kill -CONT {p}` first, or `fg`)")
+        else:
+            how = (f"wait for it, or stop it with `kill -INT {p}` (it exits at once, rc 130, wherever the disc "
+                   f"is; one stopped by Ctrl-Z: `kill -CONT {p}` first, or `fg`)")
+        return f"a v2.3 {self.mode} (pid {p}) is running", f"{how}; {_V23_TAIL}"
+
+    def paused(self) -> tuple[str, str]:
+        """The pause answer's refusal beside it: its evidence and its next."""
+        p = self.pid
+        if self.mode == "batch":
+            return (f"a v2.3 batch (pid {p}) is paused",
+                    f"stop it with `kill -INT {p}` twice (a paused v2.3 batch exits only at the second, rc 130, "
+                    f"v2.3's 672-680, the disc where it is); {_V23_TAIL}")
+        return (f"a v2.3 next (pid {p}) waits for an answer",
+                f"stop it with `kill -INT {p}` (it exits at once, rc 130, v2.3's 684-687, the disc where it is); "
+                f"{_V23_TAIL}")
+
+
+def v23_run() -> V23 | None:
+    """The v2.3 run STATUS_FILE names: the file is not terminal and its pid,
+    not this process's, passes the first-words test. ps is asked only when
+    the file is not terminal and names a pid; a ps that failed: Unanswered."""
+    sf = BatchStatus.read_file()
+    pid = sf.get("pid", "")
+    if not sf or sf.get("state") in TERMINAL_STATES or not re.fullmatch(r"[1-9][0-9]*", pid) \
+            or int(pid) == os.getpid():
+        return None
+    lines = ps_answer("-o", "command=", "-p", pid)
+    if not lines or not runs_my_nimbie(lines[0]):
+        dbg(f"v23_run: {STATUS_FILE} pid {pid} runs no my-nimbie: {lines[:1]}")
+        return None
+    dbg(f"v23_run: {STATUS_FILE} pid {pid} runs my-nimbie: {lines[0].strip()}")
+    return V23(int(pid), "batch" if sf.get("mode") == "batch" else "next")
+
+
+@dataclasses.dataclass(frozen=True)
+class Reader:
+    """A reader whose parent left it: its process GROUP (the reader's pid),
+    the group's USER, and whether a member is STOPPED (by `pause`)."""
+    group: int
+    user: str
+    stopped: bool
+
+    def refusal(self) -> tuple[str, str]:
+        """The refusal beside it: its evidence and its next."""
+        g, u = self.group, self.user
+        if self.stopped:
+            return (f"a reader (group {g}, user {u}) is stopped",
+                    f"`kill -TERM -{g}; kill -CONT -{g}` as {u} (a stopped group takes SIGTERM only once it goes "
+                    f"on), then the command again")
+        return f"a reader (group {g}, user {u}) still reads the disc", f"`kill -TERM -{g}` as {u}, then the command again"
+
+
+@dataclasses.dataclass(frozen=True)
+class ReaderLook:
+    """What live_reader found: the READER, or None and WHY there is none."""
+    reader: Reader | None
+    why: str = ""
+
+
+def etime_s(etime: str) -> int:
+    """`ps`'s etime, `[[dd-]hh:]mm:ss`, in seconds."""
+    days, _, clock = etime.rpartition("-")
+    parts = [int(x) for x in clock.split(":")]
+    secs = 0
+    for x in parts:
+        secs = secs * 60 + x
+    return secs + (int(days) * 86400 if days else 0)
+
+
+def live_reader() -> ReaderLook:
+    """The reader CMD_CHILD_PID_FILE names, P, whose group (its own session)
+    still runs: a process with pgid P is listed. When P itself is listed with
+    pgid P it must have started no later than the file's mtime + 2 s, else
+    group P is a later one, formed by a reused pid; when P is not listed the
+    group is the reader's (POSIX reuses no pid while a group of that id
+    exists). No file, or an empty one: no reader, no ps. A file that holds
+    no pid, or a ps that failed: Unanswered."""
+    path = CMD_CHILD_PID_FILE
+    try:
+        with open(path, "rb") as f:
+            text = f.read().decode("utf-8", "replace")
+            mtime = os.fstat(f.fileno()).st_mtime
+    except FileNotFoundError:
+        return ReaderLook(None, f"no {path}")
+    except OSError as e:
+        text, mtime = e.strerror or str(e), 0.0
+    if not text.strip():
+        return ReaderLook(None, f"{path} is empty")
+    if not re.fullmatch(r"[1-9][0-9]*", text.strip()) or int(text) < 2:
+        raise Unanswered("098", "the reader check", f"{path} holds no pid ({text[:60]!r})",
+                         f"once `ps -axo pid,pgid,command` shows no reader, `trash {path}`")
+    group = int(text)
+    members: list[tuple[int, str, str, int]] = []   # pid, user, stat, etime in s
+    for ln in ps_answer("-axo", "pid=,pgid=,user=,stat=,etime="):
+        f5 = ln.split()
+        if len(f5) == 5 and f5[1] == str(group):
+            members.append((int(f5[0]), f5[2], f5[3], etime_s(f5[4])))
+    if not members:
+        dbg(f"live_reader: {path} names {group}: no process in its group")
+        return ReaderLook(None, f"no process in group {group}")
+    leader = next((m for m in members if m[0] == group), None)
+    if leader is not None and time.time() - leader[3] > mtime + 2:
+        dbg(f"live_reader: {path} names {group}: its group started after the file: a reused pid")
+        return ReaderLook(None, f"group {group} started after {path} was written")
+    dbg(f"live_reader: {path} names {group}: {len(members)} process(es) in its group")
+    return ReaderLook(Reader(group, (leader or members[0])[1], any(m[2].startswith("T") for m in members)))
+
+
+@dataclasses.dataclass(frozen=True)
+class Live:
+    """main's liveness verdict for `status`: the live run's PID (None when ps
+    failed, which only STATUS_FILE's pid can give) and its in-flight TEXT."""
+    pid: int | None
+    text: str
+
+
+def live_check(verb: str) -> tuple[str | None, Live | None]:
+    """The one refusal rule for VERB, a verb of the lock sets: its lock
+    (lock_run; --dry takes none and asks run_holder), then a v2.3 run, then,
+    once its own lock is held, a reader its parent left. Beside a live run
+    a verb refuses N, beside a reader a mover and `unmount` do; `status`
+    never refuses: it gets the reason its USB look is skipped and the live
+    run (None, None: none), and prints a reader's line."""
+    status = verb == "status"
+    if dry_run:
+        try:
+            content = held_content()
+        except Unanswered as e:
+            if not status:
+                e.stop()
+            refusal: RunRefusal | None = RunRefusal("open", e.evidence, e.next, e.evidence)
+        else:
+            refusal = None if content is None else held_refusal(content)
+    else:
+        refusal = lock_run(verb)
+    skip = None if refusal is None else refuse_run(verb, refusal)   # only status gets past a refusal
+    if refusal is not None and refusal.kind == "held":
+        return skip, (None if refusal.pid is None else Live(refusal.pid, f"{refusal.verb} pid {refusal.pid}"))
+    try:   # a `run` it could not open or that was replaced says nothing of a v2.3 run: asked alone
+        v = v23_run()
+    except Unanswered as e:
+        if not status:
+            e.stop()
+        return e.evidence, Live(None, f"unknown ({e.evidence})")
+    if v is not None:
+        evidence, nxt = v.running()
+        if not status:
+            stop("096", "the live-run check", Place("N", next=nxt), evidence)
+        return f"a live run {v.pid} ({v.mode})", Live(v.pid, f"{v.mode} pid {v.pid}")
+    if refusal is not None or dry_run or not (verb in LOCK_EX_VERBS or verb in ("unmount", "status")):
+        return skip, None
+    try:
+        reader = live_reader().reader
+    except Unanswered as e:
+        if not status:
+            e.stop()
+        msg(f"  {e.line()}")
+        return None, None
+    if reader is not None:
+        evidence, nxt = reader.refusal()
+        if not status:
+            stop("097", "the reader check", Place("N", next=nxt), evidence)
+        msg(f"  {evidence}: {nxt}")
+    return None, None
 
 
 # ---------------------------------------------------------------------------
@@ -1810,53 +2075,70 @@ def _wait_if_paused(status: BatchStatus) -> None:
         status.update("resuming")
 
 
-def cmd_pause(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
-    """Pause a running batch/next: suspend the active command and stop before next disc."""
-    if os.path.exists(PAUSE_FILE):
-        msg("  Already paused.")
+def user_name(uid: int) -> str:
+    """UID's login name; the number when no name is known."""
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
+def _signal_reader(verb: str, sig: signal.Signals, flag: str) -> None:
+    """For `pause` and `unpause`, once FLAG says what became of PAUSE_FILE:
+    signal the reader's group (live_reader) with SIG; no reader, nothing
+    signalled (a reused pid is a stranger's; a paused run whose reader is
+    gone waits at _wait_if_paused until the flag goes)."""
+    look = or_stop(live_reader)
+    if look.reader is None:
+        msg(f"  no reader to {'suspend' if verb == 'pause' else 'resume'} ({look.why}); the pause flag is {flag}")
         return
-    # Set pause flag so the batch/next loop stops before loading the next disc
+    group = look.reader.group
+    try:
+        os.killpg(group, sig)
+    except OSError as e:
+        stop("100", verb, Place("N"), f"cannot signal group {group}: {e.strerror}; the pause flag is {flag}")
+    msg(f"  Running command (process group {group}) {'suspended (SIGSTOP)' if verb == 'pause' else 'resumed (SIGCONT)'}.")
+
+
+def _own_run_only(verb: str) -> None:
+    """`pause` and `unpause` act only on this user's run: the run's user is
+    `run`'s holder's, else the reader pid file's owner; another user's run
+    refuses N (PAUSE_FILE is per user: that run never reads this user's flag)."""
+    content = run_holder()
+    user = None if content is None else parse_holder(content).user
+    if user is None or user == "?":
+        try:
+            user = user_name(os.stat(CMD_CHILD_PID_FILE).st_uid)
+        except FileNotFoundError:
+            user = None
+    me = user_name(os.getuid())
+    if user is not None and user != me:
+        stop("099", verb, Place("N", next=f"`my-nimbie {verb}` as {user}"), f"the run is {user}'s")
+
+
+def cmd_pause(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
+    """Pause a running batch/next: set the pause flag (it stops before the next
+    disc) and suspend the reader's group."""
+    _own_run_only("pause")
     try:
         with open(PAUSE_FILE, "w") as f:
             f.write(str(os.getpid()) + "\n")
     except OSError as e:
         err("014", f"Could not create pause file: {e}")
-        return
     msg("  Pause flag set.")
-    # Try to SIGSTOP the running on_load child process immediately
-    try:
-        with open(CMD_CHILD_PID_FILE) as f:
-            child_pid = int(f.read().strip())
-        os.killpg(child_pid, signal.SIGSTOP)   # the reader runs in its own session: its whole group
-        msg(f"  Running command (process group {child_pid}) suspended (SIGSTOP).")
-    except FileNotFoundError:
-        msg("  No active command process found — batch will pause before next disc.")
-    except (ValueError, ProcessLookupError, OSError) as e:
-        msg(f"  Could not suspend command process: {e}")
+    _signal_reader("pause", signal.SIGSTOP, "set")
     msg("  Use 'my-nimbie unpause' to resume.")
 
 
 def cmd_unpause(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
-    """Resume a paused batch/next."""
-    if not os.path.exists(PAUSE_FILE):
-        msg("  Not currently paused.")
-        return
-    # Resume the suspended on_load child process first
-    try:
-        with open(CMD_CHILD_PID_FILE) as f:
-            child_pid = int(f.read().strip())
-        os.killpg(child_pid, signal.SIGCONT)
-        msg(f"  Running command (process group {child_pid}) resumed (SIGCONT).")
-    except FileNotFoundError:
-        pass  # No active child — that's fine
-    except (ValueError, ProcessLookupError, OSError) as e:
-        msg(f"  Could not resume command process: {e}")
-    # Remove pause flag — the batch/next loop will wake up from _wait_if_paused()
+    """Resume a paused batch/next: remove the pause flag and resume the reader's group."""
+    _own_run_only("unpause")
     try:
         os.unlink(PAUSE_FILE)
-    except OSError:
+    except FileNotFoundError:
         pass
-    msg("  Batch/next resumed.")
+    msg("  Pause flag removed.")
+    _signal_reader("unpause", signal.SIGCONT, "removed")
 
 
 # ---------------------------------------------------------------------------
@@ -5174,12 +5456,27 @@ def _no_nimbie(ts: str) -> None:
 
 
 def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _args: argparse.Namespace,
-               skip: str | None = None) -> None:
-    """status. SKIP, why main's USB look failed (not for no Nimbie at all): the
-    STATUS_FILE lines, then "USB look skipped: <SKIP>", and no USB use."""
+               skip: str | None = None, live: Live | None = None) -> None:
+    """status. SKIP, why main skipped its USB look (not for no Nimbie at
+    all): the marker and STATUS_FILE lines, then "USB look skipped: <SKIP>",
+    and no USB use. LIVE, main's liveness verdict (status asks no ps): the
+    file's run is in progress only while LIVE names its pid."""
     # Timestamp for when this status snapshot was taken
     now = datetime.datetime.now()
     ts = now.strftime('%Y-%m-%d_%H%M.%S.') + f"{now.microsecond // 1000:03d}"
+
+    m = read_marker()
+    if m is not None:
+        if isinstance(m, Unreadable):
+            line = f"marker {MARKER_FILE}: unreadable ({m.content[:60]!r})"
+        else:
+            line = f"marker {MARKER_FILE}: #{'?' if m.nr is None else m.nr} since {local_time(m.since)} at {m.step}"
+        young = marker_young(m, time.time())
+        if live is not None:
+            line += f"; in flight: {live.text}"
+        elif young is not None:
+            line += f"; wait until {local_time(young)}"
+        msg(line)
 
     # Always check for bootloader mode first — overrides everything else
     bl_dev = None
@@ -5236,19 +5533,11 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
     sf = BatchStatus.read_file()
     is_batch = sf.get("mode") == "batch" if sf else False
 
-    # Detect stale status file: process died without cleaning up
-    process_crashed = False
-    if sf and sf.get("state") not in TERMINAL_STATES:
-        pid_str = sf.get("pid")
-        process_alive = False
-        if pid_str:
-            try:
-                os.kill(int(pid_str), 0)  # signal 0 = check if alive
-                process_alive = True
-            except (OSError, ValueError):
-                pass
-        if not process_alive:
-            process_crashed = True
+    # A run in progress: main's verdict names the file's pid (or is a ps that
+    # failed, which only that pid can give); any other unfinished file crashed
+    running = bool(sf) and sf.get("state") not in TERMINAL_STATES
+    in_progress = running and live is not None and (live.pid is None or str(live.pid) == sf.get("pid"))
+    process_crashed = running and not in_progress
 
     if process_crashed:
         # Process died — show crash info, query hardware, and clean up if safe
@@ -5299,7 +5588,6 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
 
             disc_on_tray = state["disc_in_tray"] or state["disc_lifted"]
             disc_in_closed_drive = has_media and not state["tray_out"] and not disc_on_tray
-            disc_stuck = disc_on_tray or disc_in_closed_drive
 
             if disc_on_tray:
                 msg(f"  Disc in drive! (in_tray={state['disc_in_tray']}, lifted={state['disc_lifted']})")
@@ -5339,23 +5627,13 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
                     msg("  my-nimbie cannot confirm it directly. Power cycling the device")
                     msg("  (step 4+5 above) will reset both the cam ring and the ERROR LED.")
 
-            if not disc_stuck and not dry_run:  # --dry changes no real state
-                # Safe to clean up stale status file
-                try:
-                    os.unlink(STATUS_FILE)
-                except OSError:
-                    pass
-                try:
-                    os.unlink(PROGRESS_FILE)
-                except OSError:
-                    pass
         else:
             _no_nimbie(ts)
             msg(f"    my-nimbie status   — check device state and disc position")
         return
         # Don't fall through — we already queried hardware above
 
-    if not process_crashed and sf and sf.get("state") not in TERMINAL_STATES:
+    if in_progress:
         mode_label = "my-nimbie batch" if is_batch else "my-nimbie next"
         msg(f"{ts}  '{mode_label}' in progress:")
         cli_str = sf.get('cli')
@@ -5417,55 +5695,9 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
         if is_batch and sf.get("last_disc"):
             msg(f"  Last disc:   {sf['last_disc']}")
 
-        # Verbose: show hardware diagnostics even during active job
-        if verbose:
-            _nimbie = nimbie
-            if _nimbie is None and _STOP is not None:   # a stop of this verb run: no second device
-                msg(f"  hardware diagnostics skipped: ERROR {_STOP.code}")
-            elif _nimbie is None:
-                # Try to connect briefly for diagnostics (another process may hold USB)
-                try:
-                    _nimbie = _make_device(config, "diagnostics")
-                    # Suppress err() output during probe — redirect stderr
-                    _old_stderr = sys.stderr
-                    sys.stderr = open(os.devnull, "w")
-                    try:
-                        _nimbie.connect()
-                    finally:
-                        sys.stderr.close()
-                        sys.stderr = _old_stderr
-                except (Exception, SystemExit):
-                    _nimbie = None
-            if _nimbie is not None:
-                try:
-                    msg("")
-                    msg("  Hardware diagnostics (CMD 0x49):")
-                    diag_resps = _nimbie.send_and_read((0x49,), "DIAGNOSTICS", timeout=3000)
-                    if diag_resps:
-                        pairs = [r for r in diag_resps if r not in ("OK", "AT+O")]
-                        for i in range(0, len(pairs) - 1, 2):
-                            name = pairs[i]
-                            value = pairs[i + 1] if i + 1 < len(pairs) else "?"
-                            try:
-                                msg(f"    {name:12s} = {int(value):,d}")
-                            except ValueError:
-                                msg(f"    {name:12s} = {value}")
-
-                    msg("")
-                    state = _nimbie.get_state()
-                    msg(f"  Disc available: {state['disc_available']}")
-                    msg(f"  Disc in tray:   {state['disc_in_tray']}")
-                    msg(f"  Disc lifted:    {state['disc_lifted']}")
-                    msg(f"  Tray out:       {state['tray_out']}")
-                finally:
-                    if _nimbie is not nimbie:
-                        try:
-                            _nimbie.disconnect()
-                        except Exception:
-                            pass
-            else:
-                msg("")
-                msg("  Hardware diagnostics: unavailable (USB held by running process)")
+        if skip is not None:
+            msg("")
+            msg(f"  USB look skipped: {skip}")
 
         if verbose:
             msg("")
@@ -8484,12 +8716,9 @@ cat '{pid_file}' > '{s}/pid-content'
         self.assertEqual(len(set(TABLE_CELLS)), 51)
 
 
-class TestRunLock(unittest.TestCase):
-    """`run`, the one lock of every verb that opens USB or runs drutil or
-    diskutil: LOCK_EX for a verb that moves, LOCK_SH for one that does not.
-    Beside a live run a verb refuses N, naming its holder, and status skips
-    its USB look; cancel and the pause answers reach only a run that holds
-    it; a pid in `run` without its lock is no run."""
+class _HeldRun(unittest.TestCase):
+    """The `held` child case (a verb that holds `run`) and main in-process,
+    for TestRunLock and TestLiveness."""
 
     ME: Final = pwd.getpwuid(os.getuid()).pw_name
     SINCE: Final = r"since \d{4}-\d\d-\d\d \d\d:\d\d:\d\d"
@@ -8552,6 +8781,14 @@ class TestRunLock(unittest.TestCase):
         self.assertIn("ERROR 999 [1]: the test's load_disc", out)
         self.assertNotIn("stopped at the run lock", out)
         self.assertEqual(rc, 1, out)
+
+
+class TestRunLock(_HeldRun):
+    """`run`, the one lock of every verb that opens USB or runs drutil or
+    diskutil: LOCK_EX for a verb that moves, LOCK_SH for one that does not.
+    Beside a live run a verb refuses N, naming its holder, and status skips
+    its USB look; cancel and the pause answers reach only a run that holds
+    it; a pid in `run` without its lock is no run."""
 
     def test_a_beside_a_held_load_every_verb_that_opens_usb_refuses_and_status_skips(self) -> None:
         s = scratch()
@@ -8786,6 +9023,365 @@ class TestRunLock(unittest.TestCase):
         finally:
             os.killpg(reader.pid, signal.SIGKILL)
             reader.wait(10)
+
+
+class TestLiveness(_HeldRun):
+    """Beside a live run a verb that opens USB refuses and status skips its
+    USB look: a 2.4 run by its lock, a v2.3 run by STATUS_FILE's pid and the
+    first-words test, a reader its parent left by its group; status takes
+    main's verdict (it asks no ps), and pause and unpause act only on this
+    user's run and signal only a live reader's group."""
+
+    @staticmethod
+    def _real(argv: list[str], dev: FakeDev | None = None) -> tuple[int, str]:
+        """main in-process on ARGV without FakeClock (live_reader compares a
+        real mtime with a real etime), load_disc erring 999."""
+        import contextlib, io
+        from unittest import mock
+
+        def load(*_a: object) -> NoReturn:
+            err("999", "the test's load_disc")
+
+        out = io.StringIO()
+        rc = 0
+        with fake_usb(*([] if dev is None else [dev])), mock.patch.object(NimbieDevice, "load_disc", load), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
+                mock.patch.object(sys, "argv", ["my-nimbie", "--config", os.path.join(scratch(), "conf"), *argv]):
+            try:
+                main()
+            except SystemExit as e:
+                rc = e.code if isinstance(e.code, int) else 1
+        return rc, out.getvalue()
+
+    def _spawn(self, *argv: str) -> subprocess.Popen[bytes]:
+        """ARGV in its own session, its group SIGKILLed at the test's end."""
+        child = subprocess.Popen(list(argv), start_new_session=True)
+
+        def end() -> None:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait(10)
+
+        self.addCleanup(end)
+        return child
+
+    def _v23(self, mode: str = "batch", state: str = "running", *dash_flags: str) -> int:
+        """A v2.3 run's stand-in, `/bin/dash [FLAGS] <scratch>/bin/my-nimbie`
+        (a fake that sleeps 30 s), named by STATUS_FILE with MODE and STATE: its pid."""
+        fake = write_fake_tool(scratch(), "my-nimbie", "sleep 30\n")
+        child = self._spawn("/bin/dash", *dash_flags, fake)
+        self._status_file(child.pid, mode, state)
+        return child.pid
+
+    @staticmethod
+    def _status_file(pid: int, mode: str = "batch", state: str = "running") -> None:
+        with open(STATUS_FILE, "w") as f:
+            f.write(f"mode={mode}\nstate={state}\npid={pid}\ndisc_nr=3\ncurrent=reading\n")
+
+    @staticmethod
+    def _stat(pid: int) -> str:
+        return ps_lines("-o", "stat=", "-p", str(pid))[0].strip()
+
+    def test_a_an_empty_content_is_a_run_starting_or_ending(self) -> None:
+        fd = os.open(RUN_FILE, os.O_RDWR)   # another open file: its LOCK_EX conflicts with this process's own
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            dev = FakeDev()
+            rc, out = self._main(["load"], dev)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("ERROR 087 [1]: stopped at the run lock: nothing moved, nothing in hand; a my-nimbie verb "
+                          "that moves is starting or ending; next: the command again in a second", out)
+            self.assertNotIn("? by ?", out)
+            self.assertEqual(dev.writes, [])
+            rc, out = self._main(["status"], FakeDev())
+            self.assertEqual(rc, 0, out)
+            self.assertIn("USB look skipped: a run is starting or ending", out)
+        finally:
+            os.close(fd)
+
+    def test_b_status_dry_with_a_run_it_cannot_open_skips_its_look(self) -> None:
+        os.chmod(RUN_FILE, 0)
+        if os.access(RUN_FILE, os.R_OK):
+            self.skipTest("running as root: mode 000 is still readable")
+        for argv in (["--dry", "status"], ["status"]):
+            dev = FakeDev()
+            rc, out = self._main(argv, dev)
+            self.assertEqual(rc, 0, f"{argv}: {out}")
+            self.assertIn(f"USB look skipped: cannot open {RUN_FILE}: Permission denied", out)
+            self.assertNotIn("ERROR 09", out)
+            self.assertEqual(dev.writes, [])
+        pid = self._v23("batch")   # a `run` it cannot open says nothing of a v2.3 run: it is asked alone
+        for argv in (["--dry", "status"], ["status"]):
+            rc, out = self._main(argv, FakeDev())
+            self.assertEqual(rc, 0, f"{argv}: {out}")
+            self.assertIn(f"USB look skipped: a live run {pid} (batch)", out)
+            self.assertIn("'my-nimbie batch' in progress:", out)
+
+    def test_c_a_running_v23_batch_refuses_every_verb_but_status(self) -> None:
+        s = scratch()
+        pid = self._v23("batch")
+        dev = FakeDev()
+        rc, out = self._main(["load"], dev)
+        self.assertEqual(rc, 1, out)
+        flat = " ".join(out.split())
+        self.assertIn(f"ERROR 096 [1]: stopped at the live-run check: nothing moved, nothing in hand; a v2.3 batch "
+                      f"(pid {pid}) is running; next: wait for it, or stop it with `kill -INT {pid}` (it finishes "
+                      f"its disc, then stops;", flat)
+        self.assertIn("check that `ps -axo pid,pgid,command` lists no reader it left, and run `my-nimbie reset "
+                      "--check-gripper` (hopper empty)", flat)
+        self.assertEqual(dev.writes, [])
+        dev = FakeDev()
+        rc, out = self._main(["-V", "status"], dev)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("'my-nimbie batch' in progress:", out)
+        self.assertIn(f"USB look skipped: a live run {pid} (batch)", out)
+        self.assertEqual(dev.writes, [])
+        self.assertEqual(_read_lines(os.path.join(s, "blocked")), [])
+        for argv in (["probe", "--raw", "000043000000"], ["reset", "--diagnostics"], ["unmount"]):
+            dev = FakeDev()
+            before = len(calls(s))
+            rc, out = self._main(argv, dev)
+            self.assertEqual(rc, 1, f"{argv}: {out}")
+            self.assertIn(f"ERROR 096 [1]: stopped at the live-run check: nothing moved, nothing in hand; a v2.3 "
+                          f"batch (pid {pid}) is running", out)
+            self.assertEqual(dev.writes, [], argv)
+            self.assertEqual([c for c in calls(s)[before:] if c.startswith(("drutil", "diskutil"))], [], argv)
+        rc, out = self._main(["status"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"USB look skipped: a live run {pid} (batch)", out)
+        rc, out = self._main(["cancel"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"ERROR 064 [1]: no running 2.4 run (nothing holds the lock); a v2.3 batch (pid {pid}) is "
+                      f"running: wait for it, or stop it with `kill -INT {pid}`", " ".join(out.split()))
+        pid = self._v23("batch", "running", "-e")
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"a v2.3 batch (pid {pid}) is running", out)
+
+    def test_d_a_v23_runs_text_follows_its_mode(self) -> None:
+        pid = self._v23("batch", "PAUSED — command failed, waiting for: accept / reject / retry")
+        rc, out = self._main(["stop"])
+        self.assertEqual(rc, 1, out)
+        flat = " ".join(out.split())
+        self.assertIn(f"ERROR 095 [1]: stopped at the pause answer: nothing moved, nothing in hand; the paused run "
+                      f"{pid} is not a running 2.4 run (it holds no lock); a v2.3 batch (pid {pid}) is paused; next: "
+                      f"stop it with `kill -INT {pid}` twice", flat)
+        self.assertIn("`my-nimbie reset --check-gripper` (hopper empty)", flat)
+        self.assertFalse(os.path.exists(COMMAND_FILE))
+        self._status_file(pid, "next", "PAUSED — command failed, waiting for: accept / reject / retry")
+        rc, out = self._main(["stop"])
+        self.assertEqual(rc, 1, out)
+        flat = " ".join(out.split())
+        self.assertIn(f"a v2.3 next (pid {pid}) waits for an answer; next: stop it with `kill -INT {pid}` (it exits "
+                      f"at once", flat)
+        self.assertNotIn("twice", flat)
+        self.assertFalse(os.path.exists(COMMAND_FILE))
+        self._status_file(pid, "next")
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        flat = " ".join(out.split())
+        self.assertIn(f"a v2.3 next (pid {pid}) is running; next: wait for it, or stop it with `kill -INT {pid}` (it "
+                      f"exits at once", flat)
+        self.assertNotIn("finishes its disc", flat)
+
+    def test_e_a_pid_that_runs_no_my_nimbie_is_no_live_run(self) -> None:
+        s = scratch()
+        log = os.path.join(s, "my-nimbie", "x.json")
+        with open(log, "w"):
+            pass
+        tail = self._spawn("/usr/bin/tail", "-f", log)
+        self._status_file(tail.pid)
+        rc, out = self._main(["load"], FakeDev())
+        self.assertNotIn("v2.3", out)
+        self.assertIn("ERROR 999 [1]: the test's load_disc", out)
+        self.assertEqual(rc, 1, out)
+        sleeper = self._spawn("/bin/sleep", "30")
+        self._status_file(sleeper.pid)
+        rc, out = self._main(["status"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("CRASHED", out)
+        self.assertNotIn("in progress", out)
+
+    def test_f_a_ps_that_fails_refuses_a_verb_and_status_skips_its_look(self) -> None:
+        s = scratch()
+        self._status_file(4242)
+        write_fake_tool(s, "ps", 'echo "ps: error"; exit 1\n')
+        dev = FakeDev()
+        rc, out = self._main(["load"], dev)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 092 [1]: stopped at the process list: nothing moved, nothing in hand; ps failed: rc 1, "
+                      "ps: error", out)
+        self.assertEqual(dev.writes, [])
+        dev = FakeDev()
+        rc, out = self._main(["status"], dev)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("'my-nimbie batch' in progress:", out)
+        self.assertNotIn("CRASHED", out)
+        self.assertIn("USB look skipped: ps failed: rc 1, ps: error", out)
+        self.assertNotIn("ERROR 09", out)
+        self.assertEqual(dev.writes, [])
+
+    def test_g_status_beside_a_held_load_names_the_file_by_its_own_pid(self) -> None:
+        child = self._hold("load")
+        skipped = f"USB look skipped: a live run {child.pid} (load)"
+        rc, out = self._main(["status"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("in progress", out)
+        self.assertIn(skipped, out)
+        with open(STATUS_FILE, "w") as f:
+            f.write("mode=batch\nstate=finished\npid=99999999\naccepted=2\nrejected=0\n")
+        rc, out = self._main(["status"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Last 'my-nimbie batch'", out)
+        self.assertNotIn("in progress", out)
+        self.assertIn(skipped, out)
+        self._status_file(99999999)
+        write_marker(Marker(7, int(time.time()), "PLACE", "-", 4242, motion="PLACE"))
+        rc, out = self._main(["status"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("CRASHED", out)
+        self.assertNotIn("in progress", out)
+        self.assertIn(skipped, out)
+        self.assertRegex(out, rf"marker {re.escape(MARKER_FILE)}: #7 since [-0-9: ]+ at PLACE; in flight: "
+                              rf"load pid {child.pid}\n")
+
+    def test_h_status_prints_the_marker_line_first(self) -> None:
+        now = 1_000_000   # FakeClock's start: _main runs under it
+
+        def marker(m: Marker) -> None:   # the file as write_marker leaves it (status may record a stop)
+            with open(MARKER_FILE, "w") as f:
+                f.write(m.line() + "\n")
+
+        path = re.escape(MARKER_FILE)
+        marker(Marker(7, now - 300, "LIFT", "000101100", 4242, motion="LIFT"))
+        rc, out = self._main(["status"])
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out.splitlines()[0], rf"^marker {path}: #7 since \d{{4}}-\d\d-\d\d \d\d:\d\d:\d\d at LIFT$")
+        self.assertIn("no Nimbie is enumerated", out)
+        self.assertIn("switch it on", out)
+        marker(Marker(8, now - 30, "PLACE", "-", 4242, motion="PLACE"))
+        rc, out = self._main(["status"])
+        self.assertRegex(out, rf"marker {path}: #8 since [-0-9: ]+ at PLACE; wait until "
+                              rf"{re.escape(local_time(now - 30 + PLACE_YOUNG_S))}\n")
+        with open(MARKER_FILE, "w") as f:
+            f.write("x")
+        os.utime(MARKER_FILE, (now - 300, now - 300))
+        rc, out = self._main(["status"])
+        self.assertIn(f"marker {MARKER_FILE}: unreadable ('x')\n", out)
+        self.assertNotIn("wait until", out)
+        os.utime(MARKER_FILE, (now - 30, now - 30))
+        rc, out = self._main(["status"])
+        self.assertIn(f"marker {MARKER_FILE}: unreadable ('x'); wait until {local_time(now - 30 + PLACE_YOUNG_S)}\n",
+                      out)
+
+    def test_i_a_reader_its_parent_left_refuses_a_mover(self) -> None:
+        s = scratch()
+        self.assertEqual(CMD_CHILD_PID_FILE, os.path.join(s, "my-nimbie", "cmd-child.pid"))
+        started = time.time()
+        reader = self._spawn("/bin/sleep", "30")
+        with open(CMD_CHILD_PID_FILE, "w") as f:
+            f.write(str(reader.pid))
+        refused = f"ERROR 097 [1]: stopped at the reader check: nothing moved, nothing in hand; a reader (group " \
+                  f"{reader.pid}, user {self.ME}) still reads the disc; next: `kill -TERM -{reader.pid}` as {self.ME}, " \
+                  f"then the command again"
+        for argv in (["open-tray"], ["unmount"]):
+            rc, out = self._real(argv, FakeDev())
+            self.assertEqual(rc, 1, f"{argv}: {out}")
+            self.assertIn(refused, out)
+            self.assertEqual([c for c in calls(s) if c.startswith(("drutil", "diskutil"))], [], argv)
+        rc, out = self._real(["status"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"a reader (group {reader.pid}, user {self.ME}) still reads the disc: `kill -TERM "
+                      f"-{reader.pid}` as {self.ME}", out)
+        os.utime(CMD_CHILD_PID_FILE, (started - 10, started - 10))   # a reused pid: its group is a later one
+        rc, out = self._real(["unmount"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Not mounted", out)
+        with open(CMD_CHILD_PID_FILE, "w") as f:
+            f.write("x")
+        rc, out = self._real(["open-tray"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"ERROR 098 [1]: stopped at the reader check: nothing moved, nothing in hand; "
+                      f"{CMD_CHILD_PID_FILE} holds no pid ('x')", out)
+
+    def test_j_the_readers_group_counts_without_its_leader_and_a_stopped_one_names_kill_cont(self) -> None:
+        s = scratch()
+        leader = self._spawn("/bin/dash", "-c", "/bin/sleep 3; /bin/sleep 30 &")
+        with open(CMD_CHILD_PID_FILE, "w") as f:
+            f.write(str(leader.pid))
+        self.assertEqual(leader.wait(10), 0)   # the leader gone; its one member started 3 s after the file
+        rc, out = self._real(["open-tray"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"a reader (group {leader.pid}, user {self.ME}) still reads the disc", out)
+        self.assertEqual([c for c in calls(s) if c.startswith("drutil")], [])
+        reader = self._spawn("/bin/sleep", "30")
+        with open(CMD_CHILD_PID_FILE, "w") as f:
+            f.write(str(reader.pid))
+        os.killpg(reader.pid, signal.SIGSTOP)
+        rc, out = self._real(["open-tray"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"a reader (group {reader.pid}, user {self.ME}) is stopped; next: `kill -TERM -{reader.pid}; "
+                      f"kill -CONT -{reader.pid}` as {self.ME}", out)
+
+    def test_k_pause_and_unpause_signal_only_a_live_readers_group_of_this_user(self) -> None:
+        from unittest import mock
+        started = time.time()
+        reader = self._spawn("/bin/sleep", "30")
+        with open(CMD_CHILD_PID_FILE, "w") as f:
+            f.write(str(reader.pid))
+        os.utime(CMD_CHILD_PID_FILE, (started - 10, started - 10))   # it started 10 s after the file
+        rc, out = self._real(["pause"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"no reader to suspend (group {reader.pid} started after", out)
+        self.assertTrue(os.path.exists(PAUSE_FILE))
+        self.assertFalse(self._stat(reader.pid).startswith("T"), out)
+        with open(CMD_CHILD_PID_FILE, "w") as f:
+            f.write("99999999")
+        rc, out = self._real(["unpause"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("no reader to resume (no process in group 99999999); the pause flag is removed", out)
+        self.assertFalse(os.path.exists(PAUSE_FILE))
+        with open(PAUSE_FILE, "w"):
+            pass
+        with open(CMD_CHILD_PID_FILE, "w") as f:
+            f.write(str(reader.pid))
+        rc, out = self._real(["pause"])
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("Already paused", out)
+        self.assertTrue(self._stat(reader.pid).startswith("T"), out)
+        os.unlink(PAUSE_FILE)
+        rc, out = self._real(["unpause"])
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("Not currently paused", out)
+        self.assertFalse(self._stat(reader.pid).startswith("T"), out)
+        if os.getuid() == 0:
+            self.skipTest("running as root: no other uid to patch in")
+        with mock.patch.object(os, "getuid", lambda: 0):
+            rc, out = self._real(["pause"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"ERROR 099 [1]: stopped at pause: nothing moved, nothing in hand; the run is {self.ME}'s; "
+                      f"next: `my-nimbie pause` as {self.ME}", out)
+        self.assertFalse(os.path.exists(PAUSE_FILE))
+        self.assertFalse(self._stat(reader.pid).startswith("T"), out)
+
+        def denied(*_a: object) -> None:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+
+        with mock.patch.object(os, "killpg", denied):
+            rc, out = self._real(["pause"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"ERROR 100 [1]: stopped at pause: nothing moved, nothing in hand; cannot signal group "
+                      f"{reader.pid}: Operation not permitted", out)
+
+    def test_l_status_after_a_crash_keeps_the_status_file(self) -> None:
+        self._status_file(99999999)
+        rc, out = self._main(["status"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("CRASHED", out)
+        self.assertIn("No disc in drive.", out)
+        self.assertTrue(os.path.exists(STATUS_FILE))
 
 
 class TestNoVenvNeeded(unittest.TestCase):
@@ -9508,7 +10104,7 @@ class TestStop(unittest.TestCase):
         rc, out = self._child("err", "batch")
         self.assertEqual(rc, 1, out)
         os.unlink(os.path.join(s, "fakedev.log"))
-        # a disc in the closed drive: v2.3's idle LIFT probe (until S1.22) is not reached
+        # a disc in the closed drive: v2.3's idle LIFT probe (gone since 7ea8d71) is not reached
         write_fake_tool(s, "drutil", _FAKE_TOOLS["drutil"].replace("Type: No Media Inserted", "Type: DVD-ROM"))
         rc, out = self._child("plain", "status")
         self.assertNotIn(self.LIFT_W, fakedev_log(s), out)
@@ -9764,26 +10360,6 @@ class TestStop(unittest.TestCase):
         self.assertTrue(line.startswith("ERROR 074 [1]: stopped at unexpected ValueError: the test's eject_accept"),
                         line)
         self.assertIn("#1 was read (READ-OK)", line)
-
-    def test_r_status_v_after_a_stop_opens_no_second_device(self) -> None:
-        # The -V device sits in cmd_status's branch for a run in progress; main
-        # reaches it with no stop of its own (a live pid: main looks for nothing),
-        # and a crashed STATUS_FILE's branch has no -V device. So the seam is
-        # cmd_status itself, after this verb run's own lookup stopped 021.
-        import contextlib, io
-        from unittest import mock
-        s = scratch()
-        with open(STATUS_FILE, "w") as f:
-            f.write(f"mode=batch\nstate=running\npid={os.getpid()}\ndisc_nr=3\ncurrent=reading\n")
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
-                mock.patch.object(sys.modules[__name__], "verbose", True):
-            with self.assertRaises(Stopped):
-                NimbieDevice(NIMBIE_VID, NIMBIE_PID, ctx="diagnostics").connect()
-            cmd_status(None, configparser.ConfigParser(), build_parser().parse_args(["-V", "status"]))
-        blocked = _read_lines(os.path.join(s, "blocked"))
-        self.assertEqual(blocked.count("find 1723:0945"), 1, blocked)
-        self.assertIn("hardware diagnostics skipped: ERROR 021", out.getvalue())
 
     def test_s_a_threads_stop_after_the_last_write_stops_the_run_at_u(self) -> None:
         s = scratch()
@@ -10295,7 +10871,7 @@ class TestDebugCalls(unittest.TestCase):
                     "stop_collector",
                     "check_write", "NimbieDevice._send_command",
                     "write_marker", "remove_marker",
-                    "lock_run", "run_holder")
+                    "lock_run", "held_content", "v23_run", "live_reader")
 
     def test_each_listed_unit_calls_dbg(self) -> None:
         import ast
@@ -10447,8 +11023,9 @@ class TestErrCodes(unittest.TestCase):
                               capture_output=True, text=True, timeout=120, check=False)
 
     def test_every_err_call_carries_its_own_three_digit_code(self) -> None:
-        """err( and stop( calls, codes unique across both; the call that forwards
-        inside stop, raise_recorded's (it raises a recorded code) and test code
+        """err(, stop( and Unanswered( calls (a look's N, raised for its caller to
+        stop), codes unique across them; the call that forwards inside stop,
+        raise_recorded's (it raises a recorded code) and test code
         (Test classes, the child cases) are skipped."""
         import ast
         with open(os.path.realpath(__file__), encoding="utf-8") as f:
@@ -10466,7 +11043,7 @@ class TestErrCodes(unittest.TestCase):
                     found += walk(child, [*scope, child.name])
                     continue
                 if (isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
-                        and child.func.id in ("err", "stop") and not exempt(scope)):
+                        and child.func.id in ("err", "stop", "Unanswered") and not exempt(scope)):
                     found.append(child)
                 found += walk(child, scope)
             return found
@@ -11600,7 +12177,9 @@ def _main() -> None:
     if args.command == "cancel":
         content = run_holder()
         if content is None:
-            err("064", "no running 2.4 run (nothing holds the lock)")
+            v = or_stop(v23_run)
+            err("064", "no running 2.4 run (nothing holds the lock)"
+                + ("" if v is None else "; " + ": ".join(v.running())))
         h = parse_holder(content)
         me = pwd.getpwuid(os.getuid()).pw_name
         if h.user != me:
@@ -11636,8 +12215,13 @@ def _main() -> None:
             content = run_holder()
             paused = sf.get("pid", "?")
             if content is None or str(parse_holder(content).pid) != paused:
-                stop("095", "the pause answer", Place("N", next="`my-nimbie status` shows where the disc is"),
-                     f"the paused run {paused} is not a running 2.4 run (it holds no lock)")
+                evidence = f"the paused run {paused} is not a running 2.4 run (it holds no lock)"
+                nxt = "`my-nimbie status` shows where the disc is"
+                v = or_stop(v23_run)
+                if v is not None:   # a v2.3 run: how to stop it, by its mode
+                    v_evidence, nxt = v.paused()
+                    evidence = f"{evidence}; {v_evidence}"
+                stop("095", "the pause answer", Place("N", next=nxt), evidence)
             _send_pause_command(args.command)
         else:
             err("067", f"No paused batch/next process found.\n\n"
@@ -11664,20 +12248,16 @@ def _main() -> None:
                     f"machine shares.  As root, once:\n\n    {root_command}")
             folder_skip = f"{folder} is missing: as root, {root_command}"
 
-    # The run lock (lock_run), held from here to the end of the dispatch; beside
-    # a live run a verb refuses and status skips its USB look (refuse_run)
+    # The run lock (lock_run), held from here to the end of the dispatch, and
+    # the one refusal rule: beside a live run (2.4 or v2.3) a verb refuses and
+    # status skips its USB look; beside a reader a mover and unmount refuse
     skip = folder_skip
+    live: Live | None = None
     verb = lock_verb(args)
-    if skip is None and verb in LOCK_EX_VERBS | LOCK_SH_VERBS:
-        if dry_run:   # --dry takes no lock and creates nothing: it asks run_holder
-            content = run_holder()
-            refusal = None if content is None else held_refusal(content)
-        else:
-            refusal = lock_run(verb)
-        if refusal is not None:
-            skip = refuse_run(verb, refusal)
-
     try:
+        if skip is None and verb in LOCK_EX_VERBS | LOCK_SH_VERBS:
+            skip, live = live_check(verb)   # a refusal once the lock is held lets it go: the finally
+
         # Unmount command: no USB needed
         if args.command == "unmount":
             cmd_unmount(None, config, args)
@@ -11692,26 +12272,12 @@ def _main() -> None:
             except Exception:
                 pass
 
-        # Status command: try reading status file first, only connect if no batch running
+        # Status command: beside a live run, or with a reason to skip it, no USB look
         if args.command == "status":
-            sf = BatchStatus.read_file()
-            if sf and sf.get("state") not in TERMINAL_STATES:
-                # Check if process is still alive
-                pid_str = sf.get("pid")
-                process_alive = False
-                if pid_str:
-                    try:
-                        os.kill(int(pid_str), 0)
-                        process_alive = True
-                    except (OSError, ValueError):
-                        pass
-                if process_alive:
-                    # Batch/next is running — show status from file, don't grab USB
-                    cmd_status(None, config, args)
-                    return
             if skip is not None:
-                cmd_status(None, config, args, skip=skip)
+                cmd_status(None, config, args, skip=skip, live=live)
                 return
+            sf = BatchStatus.read_file()
             crashed = bool(sf) and sf.get("state") not in TERMINAL_STATES
             # Idle or crashed: a failed look is no exit 021; after a crash, a failed
             # query too shows the status without hardware
