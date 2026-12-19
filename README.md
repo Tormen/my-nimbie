@@ -11,6 +11,7 @@ disc backup).
 ## Table of Contents
 
 - [Installation](#installation)
+- [Upgrading from 2.3](#upgrading-from-23)
 - [Quick Start](#quick-start)
 - [Commands](#commands)
 - [Batch Flavors](#batch-flavors)
@@ -89,6 +90,22 @@ NOT require the venv and can be run immediately.
 macOS may block new USB accessories. If my-nimbie cannot find the device, check:
 
 **System Settings > Privacy & Security > Accessories** -- set to "Automatically When Unlocked"
+
+---
+
+## Upgrading from 2.3
+
+Once per machine, before the first 2.4 command, as root, make the folder every
+user of my-nimbie on this machine shares (see "State and log files"):
+
+```bash
+install -d -m 2770 -o root -g <group> $DATA_BASE_DIR/my-nimbie
+```
+
+`<group>` is the group of `$DATA_BASE_DIR`; each user who runs my-nimbie must be in
+it. Without the folder a verb that opens USB or runs `drutil` or `diskutil` stops
+with ERROR 086 and this command, its group and path filled in; `status` prints it
+and skips its USB look.
 
 ---
 
@@ -275,9 +292,12 @@ Available variables in commands (`$VAR` or `${VAR}` syntax):
 
 ## State and log files
 
-Every state file lives in `$DATA_BASE_DIR/<user>/my-nimbie/` (mode 700): `status`,
-`progress`, `command`, `cmd-child.pid`, `monitor.pid`, `pause`, `result`,
-`status-log.json`; the log (`-L`) is `$LOG_BASE_DIR/<user>/my-nimbie.log`. Both bases
+Every state file of a user lives in `$DATA_BASE_DIR/<user>/my-nimbie/` (mode 700):
+`status`, `progress`, `command`, `monitor.pid`, `pause`, `result`, `status-log.json`;
+the log (`-L`) is `$LOG_BASE_DIR/<user>/my-nimbie.log`. What every user shares, since
+there is one machine, lives in `$DATA_BASE_DIR/my-nimbie/` (mode 2770, the group of
+`$DATA_BASE_DIR`; see "Upgrading from 2.3"): `cmd-child.pid`, the running reader's
+pid, and `disc-in-mechanism` and `run`, which no verb uses yet. Both bases
 come from `/LINKS/default/site.conf` (`DATA_BASE_DIR`, `LOG_BASE_DIR`); without it
 they are `/var/db` and `/var/log`. `<user>` is the user my-nimbie runs as.
 A missing `<base>/<user>` stops the run with ERROR 068 and the one root command that

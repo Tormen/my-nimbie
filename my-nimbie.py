@@ -262,10 +262,13 @@ if os.path.realpath(sys.prefix) != os.path.realpath(VENV_DIR):
 import argparse
 import configparser
 import datetime
+import fcntl
+import grp
 import pwd
 import re
 import shutil
 import signal
+import tempfile
 import textwrap
 import time
 from array import array
@@ -713,6 +716,7 @@ CONFIG_SEARCH_ORDER_HELP = f"""\
 
 # The state files, by global name: their file name in the state dir,
 # <DATA_BASE_DIR>/<user>/my-nimbie/ -- kept across a reboot, which empties /tmp.
+# CMD_CHILD_PID_FILE lives in the cross-user folder (state_paths).
 STATE_FILES: Final = {
     "STATUS_FILE": "status", "PROGRESS_FILE": "progress", "COMMAND_FILE": "command",
     "CMD_CHILD_PID_FILE": "cmd-child.pid",   # PID of active on_load subprocess
@@ -726,10 +730,17 @@ LOG_FILE_HELP = "$LOG_BASE_DIR/<user>/my-nimbie.log"
 def state_paths(site: Site, user: str) -> dict[str, str]:
     """Each state global's path for USER: the state files in
     <DATA_BASE_DIR>/<user>/my-nimbie/, the log (DEFAULT_LOGFILE, for -L)
-    <LOG_BASE_DIR>/<user>/my-nimbie.log."""
+    <LOG_BASE_DIR>/<user>/my-nimbie.log; in the cross-user folder
+    <DATA_BASE_DIR>/my-nimbie/, the files of the one machine every user
+    shares: the disc-in-mechanism marker (MARKER_FILE), the run lock
+    (RUN_FILE) and the reader's pid file (one run at a time: one file)."""
     state_dir = os.path.join(site.data_base_dir, user, "my-nimbie")
     paths = {name: os.path.join(state_dir, base) for name, base in STATE_FILES.items()}
     paths["DEFAULT_LOGFILE"] = os.path.join(site.log_base_dir, user, "my-nimbie.log")
+    shared = os.path.join(site.data_base_dir, "my-nimbie")
+    paths["CMD_CHILD_PID_FILE"] = os.path.join(shared, STATE_FILES["CMD_CHILD_PID_FILE"])
+    paths["MARKER_FILE"] = os.path.join(shared, "disc-in-mechanism")
+    paths["RUN_FILE"] = os.path.join(shared, "run")
     return paths
 
 
@@ -765,6 +776,236 @@ PAUSE_FILE = _NEUTRAL_STATE["PAUSE_FILE"]
 DEFAULT_LOGFILE = _NEUTRAL_STATE["DEFAULT_LOGFILE"]
 DEFAULT_RESULT_FILE = _NEUTRAL_STATE["DEFAULT_RESULT_FILE"]
 DEFAULT_STATUS_JSON = _NEUTRAL_STATE["DEFAULT_STATUS_JSON"]
+MARKER_FILE = _NEUTRAL_STATE["MARKER_FILE"]
+RUN_FILE = _NEUTRAL_STATE["RUN_FILE"]
+
+
+def missing_shared_folder() -> tuple[str, str] | None:
+    """The cross-user folder (MARKER_FILE's) and the one root command that
+    makes it, when it is missing; None when it is there. Its group is
+    DATA_BASE_DIR's, so every user of that group shares it."""
+    folder = os.path.dirname(MARKER_FILE)
+    if os.path.isdir(folder):
+        return None
+    gid = os.stat(os.path.dirname(folder)).st_gid
+    try:
+        group = grp.getgrgid(gid).gr_name
+    except KeyError:
+        group = str(gid)
+    return folder, f"install -d -m 2770 -o root -g {group} {folder}"
+
+
+# Who needs the cross-user folder, by the verb as lock_verb names it: main
+# checks it before USB for both sets. The verbs that move:
+LOCK_EX_VERBS: Final = frozenset({"load", "next", "batch", "eject", "reject", "open-tray", "close-tray",
+                                  "reset --sign-and-reset"})
+# The verbs that open USB or run drutil or diskutil and move nothing:
+LOCK_SH_VERBS: Final = frozenset({"status", "reset", "probe", "unmount"})
+
+
+def lock_verb(args: argparse.Namespace) -> str:
+    """ARGS' verb as LOCK_EX_VERBS and LOCK_SH_VERBS name it: an alias by its
+    verb, `reset --sign-and-reset` apart from every other `reset`."""
+    command: str = args.command
+    verb = {"open": "open-tray", "close": "close-tray"}.get(command, command)
+    if verb == "reset" and args.sign_and_reset:
+        return "reset --sign-and-reset"
+    return verb
+
+
+# ---------------------------------------------------------------------------
+# The marker: a disc that may be in the mechanism, in the cross-user folder
+# ---------------------------------------------------------------------------
+Step = Literal["PLACE", "LIFT", "REJECT", "HAND"]
+Why = Literal["lift-failed", "from-place", "seen", "first-run", "replacement"]
+Motion = Literal["OPEN", "CLOSE", "PLACE", "LIFT", "ACCEPT", "REJECT", "RESET"]
+Unfinished = Literal["LIFT", "ACCEPT", "REJECT"]
+_STEPS: Final[tuple[Step, ...]] = ("PLACE", "LIFT", "REJECT", "HAND")
+_WHYS: Final[tuple[Why, ...]] = ("lift-failed", "from-place", "seen", "first-run", "replacement")
+_MOTIONS: Final[tuple[Motion, ...]] = ("OPEN", "CLOSE", "PLACE", "LIFT", "ACCEPT", "REJECT", "RESET")
+_UNFINISHED: Final[tuple[Unfinished, ...]] = ("LIFT", "ACCEPT", "REJECT")
+PLACE_YOUNG_S: Final = 125    # PLACE's deadline: a PLACE marker's motion may run that long
+MOTION_YOUNG_S: Final = 36    # any other motion: a 20 s deadline plus the 16 s lift settle
+
+
+@dataclasses.dataclass(frozen=True)
+class Marker:
+    """The marker's fields, as its one line holds them: `#N <since> <step>
+    <state> pid=<P> [reply=<r>] [<why>] [looked] [motion=<m>] [unfinished=<u>]`
+    (nr None prints `#?`; state is the read state's bits or `-`)."""
+    nr: int | None
+    since: int
+    step: Step
+    state: str
+    pid: int
+    reply: str | None = None
+    why: Why | None = None
+    looked: bool = False
+    motion: Motion | None = None
+    unfinished: Unfinished | None = None
+
+    def __post_init__(self) -> None:
+        for name, value in (("state", self.state), ("reply", self.reply)):
+            if value is not None and (not value or len(value.split()) != 1 or value != value.strip()):
+                raise ValueError(f"Marker.{name} must be one word: {value!r}")
+
+    def line(self) -> str:
+        """The marker file's content, without its newline."""
+        words = [f"#{'?' if self.nr is None else self.nr}", str(self.since), self.step, self.state,
+                 f"pid={self.pid}"]
+        if self.reply is not None:
+            words.append(f"reply={self.reply}")
+        if self.why is not None:
+            words.append(self.why)
+        if self.looked:
+            words.append("looked")
+        if self.motion is not None:
+            words.append(f"motion={self.motion}")
+        if self.unfinished is not None:
+            words.append(f"unfinished={self.unfinished}")
+        return " ".join(words)
+
+
+@dataclasses.dataclass(frozen=True)
+class Unreadable:
+    """A marker file read_marker cannot parse (CONTENT, its MTIME), or cannot
+    read (its strerror, the time of the read)."""
+    content: str
+    mtime: float
+
+
+def parse_marker(text: str) -> Marker | None:
+    """TEXT as Marker.line() writes it; None for anything else."""
+    words = text.split()
+    if len(words) < 5 or not re.fullmatch(r"#(\?|[1-9][0-9]*)", words[0]) or not words[1].isdigit() \
+            or not re.fullmatch(r"pid=[1-9][0-9]*", words[4]):
+        return None
+    step: Step | None = next((x for x in _STEPS if x == words[2]), None)
+    if step is None:
+        return None
+    reply: str | None = None
+    why: Why | None = None
+    looked = False
+    motion: Motion | None = None
+    unfinished: Unfinished | None = None
+    rest = words[5:]
+    if rest and rest[0].startswith("reply=") and len(rest[0]) > len("reply="):
+        reply = rest.pop(0)[len("reply="):]
+    why = next((x for x in _WHYS if rest and x == rest[0]), None)
+    if why is not None:
+        rest.pop(0)
+    if rest and rest[0] == "looked":
+        rest.pop(0)
+        looked = True
+    if rest and rest[0].startswith("motion="):
+        motion = next((x for x in _MOTIONS if f"motion={x}" == rest[0]), None)
+        if motion is None:
+            return None
+        rest.pop(0)
+    if rest and rest[0].startswith("unfinished="):
+        unfinished = next((x for x in _UNFINISHED if f"unfinished={x}" == rest[0]), None)
+        if unfinished is None:
+            return None
+        rest.pop(0)
+    if rest:
+        return None
+    nr = None if words[0] == "#?" else int(words[0][1:])
+    return Marker(nr, int(words[1]), step, words[3], int(words[4][len("pid="):]), reply, why, looked, motion,
+                  unfinished)
+
+
+def carried(m: Marker) -> Unfinished | None:
+    """What a rewrite of M carries in `unfinished=` (every rewrite but a
+    motion's own completion, which keeps M's): the motion M names when it
+    is LIFT, ACCEPT or REJECT (its process ended or stopped before it
+    completed), else M's own `unfinished=`."""
+    if m.motion == "LIFT" or m.motion == "ACCEPT" or m.motion == "REJECT":
+        return m.motion
+    return m.unfinished
+
+
+def read_marker() -> Marker | Unreadable | None:
+    """The marker in MARKER_FILE; None when there is no file; Unreadable for
+    content it cannot parse, and for any other failure to read it (its
+    strerror, now): it never raises."""
+    try:
+        with open(MARKER_FILE, "rb") as f:
+            data = f.read()
+            mtime = os.fstat(f.fileno()).st_mtime
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return Unreadable(e.strerror or str(e), time.time())
+    content = data.decode("utf-8", "replace")
+    m = parse_marker(content)
+    return Unreadable(content, mtime) if m is None else m
+
+
+def _fsync_dir(folder: str) -> None:
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_shared(path: str, text: str) -> None:
+    """Replace PATH, a file of the cross-user folder, by TEXT: a temp file
+    beside it (mode 0660, so each user of the folder's group can replace
+    it), F_FULLFSYNC, os.replace, then a folder fsync. A failure raises its
+    OSError with the temp file removed and PATH as it was."""
+    folder = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=f".{os.path.basename(path)}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o660)
+            f.write(text)
+            f.flush()
+            fcntl.fcntl(f.fileno(), fcntl.F_FULLFSYNC)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    _fsync_dir(folder)
+
+
+def write_marker(m: Marker) -> None:
+    """Write M as the marker (write_shared). One that names a motion is
+    written only while no stop is recorded (raise_recorded). A failure
+    raises its OSError, the old marker kept: the caller stops before its
+    motion."""
+    if m.motion is not None:
+        raise_recorded()
+    dbg(f"write_marker: {MARKER_FILE}: {m.line()}")
+    write_shared(MARKER_FILE, m.line() + "\n")
+
+
+def remove_marker() -> None:
+    """Remove the marker (gone already: done), then fsync the folder."""
+    dbg(f"remove_marker: {MARKER_FILE}")
+    try:
+        os.unlink(MARKER_FILE)
+    except FileNotFoundError:
+        pass
+    _fsync_dir(os.path.dirname(MARKER_FILE))
+
+
+def marker_young(m: Marker | Unreadable, now: float) -> float | None:
+    """Until when M is young -- the motion it names may still run in a
+    process that died -- or None once it is not: a PLACE marker
+    PLACE_YOUNG_S from its <since>, any other motion MOTION_YOUNG_S, an
+    unreadable marker PLACE_YOUNG_S from its mtime (it may be a PLACE
+    marker); one with no motion never is."""
+    if isinstance(m, Unreadable):
+        until = m.mtime + PLACE_YOUNG_S
+    elif m.motion is None:
+        return None
+    else:
+        until = m.since + (PLACE_YOUNG_S if m.motion == "PLACE" else MOTION_YOUNG_S)
+    return until if now < until else None
 
 # ---------------------------------------------------------------------------
 # Globals
@@ -1741,10 +1982,12 @@ def tool_path(name: str) -> str:
     return os.path.join(s, "bin", name) if s else TOOLS[name]
 
 
-def run_tool(name: str, *args: str, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+def run_tool(name: str, *args: str, timeout: float | None = None,
+             log_output: bool = True) -> subprocess.CompletedProcess[str]:
     """Run the TOOLS program `name` to its end, its output captured as text and its
     rc not checked. A missing program raises FileNotFoundError and a timeout
-    TimeoutExpired, as subprocess.run does. -D logs argv, rc and output."""
+    TimeoutExpired, as subprocess.run does. -D logs argv, rc and output (with
+    log_output False: the output's line counts instead)."""
     if name == "drutil" and "tray" in args:
         raise_recorded()   # drutil tray moves the device: nothing moves after a stop
     argv = [tool_path(name), *args]
@@ -1755,7 +1998,11 @@ def run_tool(name: str, *args: str, timeout: float | None = None) -> subprocess.
     except (OSError, subprocess.SubprocessError) as e:
         dbg(f"run_tool: {name} raised {type(e).__name__}: {e}")
         raise
-    dbg(f"run_tool: {name} rc={r.returncode} stdout={r.stdout.strip()!r} stderr={r.stderr.strip()!r}")
+    if log_output:
+        dbg(f"run_tool: {name} rc={r.returncode} stdout={r.stdout.strip()!r} stderr={r.stderr.strip()!r}")
+    else:
+        dbg(f"run_tool: {name} rc={r.returncode} stdout {len(r.stdout.splitlines())} lines, "
+            f"stderr {len(r.stderr.splitlines())} lines")
     return r
 
 
@@ -3654,10 +3901,9 @@ def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: s
         global _active_cmd_proc
         _active_cmd_proc = proc
         try:
-            with open(CMD_CHILD_PID_FILE, "w") as f:
-                f.write(str(proc.pid))
-        except Exception:
-            pass
+            write_shared(CMD_CHILD_PID_FILE, str(proc.pid))
+        except OSError as e:
+            dbg(f"run_command: {CMD_CHILD_PID_FILE} not written: {e}")
         for line in proc.stdout:
             line = line.rstrip("\n")
             # Clear progress line, print command output, then let monitor redraw
@@ -5917,7 +6163,6 @@ class _HelpfulParser(argparse.ArgumentParser):
 # Tests (my-nimbie --run-tests [<filter>])
 # ---------------------------------------------------------------------------
 import unittest
-import tempfile
 
 
 class TestExpandNamingVars(unittest.TestCase):
@@ -7096,6 +7341,16 @@ _CHILD_CASES["remount"] = _remount_case
 
 LOADED: Final = True   # what a prefix test's load_disc returns: a disc on the tray
 
+# Every cell id of the decision table: each TestTable* checks its case ids against it
+TABLE_CELLS: Final = tuple("""
+a1/load a1/eject a2/load a2/eject a0/load a0/eject a3/load a3/eject
+a4/load a4/eject a5/load a5/eject a6/load a6/eject a7/load a7/eject
+b0 b1 b2 b3 b4 b5 b6 b7 b8 b9
+c1/close c1/open c0/close c0/open c2/close c2/open c3/close c3/open
+d0 d1 d2 d3 d4 d5 d6 d7
+e0 e8 e1 e2 e5 e3 e4 e6 e7
+""".split())
+
 
 def _stopped_case(argv: list[str]) -> None:
     """main with a FakeDev and load_disc replaced, as ARGV[0] says: `err` calls
@@ -7617,15 +7872,18 @@ class TestStatePaths(unittest.TestCase):
     """The state files lived in /tmp/my-nimbie.*, which macOS empties at a
     reboot: the cumulative disc results (/tmp/my-nimbie.result) go with
     every restart.  They follow the site file now -- <DATA_BASE_DIR>/
-    <user>/my-nimbie/, the log <LOG_BASE_DIR>/<user>/my-nimbie.log -- the
-    neutral /var/db and /var/log without it; a user dir missing under a base
-    stops with the root command that makes it, never a fallback."""
+    <user>/my-nimbie/, the log <LOG_BASE_DIR>/<user>/my-nimbie.log, the
+    files every user shares <DATA_BASE_DIR>/my-nimbie/ -- the neutral
+    /var/db and /var/log without it; a user dir missing under a base stops
+    with the root command that makes it, never a fallback."""
+
+    KEYS: Final = [*STATE_FILES, "DEFAULT_LOGFILE", "MARKER_FILE", "RUN_FILE"]
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.dir = self._tmp.name
         self.site_conf = os.path.join(self.dir, "site.conf")
-        self._saved = {name: globals()[name] for name in [*STATE_FILES, "DEFAULT_LOGFILE"]}
+        self._saved = {name: globals()[name] for name in self.KEYS}
 
     def tearDown(self) -> None:
         globals().update(self._saved)
@@ -7646,9 +7904,12 @@ class TestStatePaths(unittest.TestCase):
         paths = state_paths(read_site(self.site_conf), "me")
         self.assertEqual(paths["DEFAULT_RESULT_FILE"], f"{data}/me/my-nimbie/result")
         self.assertEqual(paths["DEFAULT_LOGFILE"], f"{log}/me/my-nimbie.log")
+        self.assertEqual(paths["MARKER_FILE"], f"{data}/my-nimbie/disc-in-mechanism")
+        self.assertEqual(paths["RUN_FILE"], f"{data}/my-nimbie/run")
+        self.assertEqual(paths["CMD_CHILD_PID_FILE"], f"{data}/my-nimbie/cmd-child.pid")
         for name, path in paths.items():
             self.assertFalse(path.startswith("/tmp/"), f"{name}: {path}")
-        self.assertEqual(sorted(paths), sorted([*STATE_FILES, "DEFAULT_LOGFILE"]))
+        self.assertEqual(sorted(paths), sorted(self.KEYS))
 
     def test_no_site_file_neutral_bases(self) -> None:
         paths = state_paths(read_site(self.site_conf), "me")
@@ -7689,6 +7950,142 @@ class TestStatePaths(unittest.TestCase):
             os.chmod(os.path.join(self.dir, "data", "me"), 0o700)
         self.assertIn("ERROR 069", out)
         self.assertIn(f"cannot create '{self.dir}/data/me/my-nimbie'", out)
+
+
+class TestMarkerFile(unittest.TestCase):
+    """The cross-user folder and the marker's data layer: its format, the
+    carry, the age windows, a failed write, an unreadable file; a verb that
+    needs the folder stops before USB when it is missing."""
+
+    @staticmethod
+    def _m(**kw: Any) -> Marker:
+        fields: dict[str, Any] = {"nr": 7, "since": 1000, "step": "LIFT", "state": "000101100", "pid": 4242}
+        fields.update(kw)
+        return Marker(**fields)
+
+    def test_carried(self) -> None:
+        self.assertEqual(carried(self._m(motion="LIFT")), "LIFT")
+        self.assertIsNone(carried(self._m(motion="CLOSE")))
+        self.assertEqual(carried(self._m(unfinished="LIFT")), "LIFT")
+        self.assertEqual(carried(self._m(motion="CLOSE", unfinished="LIFT")), "LIFT")
+
+    def test_a_written_marker_reads_back_equal(self) -> None:
+        for m in (self._m(nr=None, step="HAND", state="-", looked=True, why="first-run", unfinished="LIFT"),
+                  self._m(motion="LIFT", reply="AT+S03")):
+            write_marker(m)
+            self.assertEqual(read_marker(), m)
+            self.assertEqual(os.stat(MARKER_FILE).st_mode & 0o777, 0o660)
+        with open(MARKER_FILE) as f:
+            self.assertEqual(f.read(), "#7 1000 LIFT 000101100 pid=4242 reply=AT+S03 motion=LIFT\n")
+        remove_marker()
+        self.assertIsNone(read_marker())
+        remove_marker()   # gone already: done
+
+    def test_a_failed_write_keeps_the_old_marker_and_no_temp_file(self) -> None:
+        from unittest import mock
+        old = self._m(step="HAND", state="-")
+        write_marker(old)
+
+        def fails(*_a: object) -> NoReturn:
+            raise OSError(28, "No space left on device")
+
+        with mock.patch.object(os, "replace", fails), self.assertRaises(OSError):
+            write_marker(self._m(motion="LIFT"))
+        self.assertEqual(read_marker(), old)
+        self.assertEqual(os.listdir(os.path.dirname(MARKER_FILE)), ["disc-in-mechanism"])
+
+    def test_marker_young(self) -> None:
+        now = 10_000.0
+        self.assertEqual(marker_young(self._m(motion="PLACE", since=int(now) - 124), now), now - 124 + 125)
+        self.assertIsNone(marker_young(self._m(motion="PLACE", since=int(now) - 126), now))
+        self.assertEqual(marker_young(self._m(motion="LIFT", since=int(now) - 35), now), now - 35 + 36)
+        self.assertIsNone(marker_young(self._m(motion="LIFT", since=int(now) - 37), now))
+        self.assertIsNone(marker_young(self._m(since=int(now)), now))
+        self.assertEqual(marker_young(Unreadable("x", now - 30), now), now + 95)
+
+    def test_a_marker_it_cannot_read_is_unreadable(self) -> None:
+        import errno
+        os.mkdir(MARKER_FILE)
+        got = read_marker()
+        self.assertIsInstance(got, Unreadable)
+        self.assertEqual(cast(Unreadable, got).content, os.strerror(errno.EISDIR))
+        os.rmdir(MARKER_FILE)
+        write_marker(self._m())
+        os.chmod(MARKER_FILE, 0)
+        if os.access(MARKER_FILE, os.R_OK):
+            self.skipTest("running as root: mode 000 is still readable")
+        got = read_marker()
+        self.assertIsInstance(got, Unreadable)
+        self.assertEqual(cast(Unreadable, got).content, os.strerror(errno.EACCES))
+        with open(os.path.join(os.path.dirname(MARKER_FILE), "x"), "w") as f:
+            f.write("#7 1000 LIFT 000101100 pid=4242 motion=FLY\n")
+        os.replace(f.name, MARKER_FILE)
+        got = read_marker()
+        self.assertIsInstance(got, Unreadable)
+        self.assertEqual(cast(Unreadable, got).content, "#7 1000 LIFT 000101100 pid=4242 motion=FLY\n")
+
+    def test_a_missing_folder_stops_load_with_the_root_command(self) -> None:
+        s = scratch()
+        os.rmdir(os.path.join(s, "my-nimbie"))
+        rc, out = TestNoPowerCycle._main(["load"], FakeDev())   # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"ERROR 086 [1]: '{s}/my-nimbie' is missing", out)
+        self.assertIn(f"install -d -m 2770 -o root -g {grp.getgrgid(os.stat(s).st_gid).gr_name} {s}/my-nimbie", out)
+        self.assertEqual(fakedev_log(s), [])
+        self.assertEqual(calls(s), [])
+
+    def test_a_missing_folder_skips_status_usb_look(self) -> None:
+        s = scratch()
+        os.rmdir(os.path.join(s, "my-nimbie"))
+        with open(STATUS_FILE, "w") as f:
+            f.write("mode=batch\nstate=finished\npid=99999999\n")
+        rc, out = TestNoPowerCycle._main(["status"], FakeDev())   # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"USB look skipped: {s}/my-nimbie is missing: as root, install -d -m 2770 -o root", out)
+        self.assertEqual(fakedev_log(s), [])
+
+    def test_run_tool_without_its_output_logs_the_line_count(self) -> None:
+        import contextlib, io
+        global debug
+        s = scratch()
+        write_fake_tool(s, "ps", "echo first-line; echo second-line\n")
+        out = io.StringIO()
+        debug = True
+        try:
+            with contextlib.redirect_stderr(out):
+                r = run_tool("ps", "-o", "command=", log_output=False)
+        finally:
+            debug = False
+        self.assertEqual(r.stdout, "first-line\nsecond-line\n")
+        log = out.getvalue()
+        self.assertIn(f"{s}/bin/ps -o command=", log)
+        self.assertIn("rc=0", log)
+        self.assertIn("stdout 2 lines", log)
+        self.assertNotIn("first-line", log)
+        self.assertNotIn("second-line", log)
+
+    def test_the_readers_pid_file_is_in_the_cross_user_folder(self) -> None:
+        import contextlib, io
+        s = scratch()
+        pid_file = os.path.join(s, "my-nimbie", "cmd-child.pid")
+        self.assertEqual(CMD_CHILD_PID_FILE, pid_file)
+        reader = write_fake_tool(s, "pid-reader", f"""i=0
+while [ ! -s '{pid_file}' ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+stat -f '%Lp' '{pid_file}' > '{s}/pid-mode'
+cat '{pid_file}' > '{s}/pid-content'
+""")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc, _ = run_command(reader, os.path.join(s, "mnt"), 1, os.path.join(s, "out"), "")
+        self.assertEqual(rc, 0)
+        with open(os.path.join(s, "pid-mode")) as f:
+            self.assertEqual(f.read().strip(), "660")
+        with open(os.path.join(s, "pid-content")) as f:
+            self.assertRegex(f.read(), r"^[1-9][0-9]*$")
+        self.assertFalse(os.path.exists(pid_file))
+
+    def test_table_cells(self) -> None:
+        self.assertEqual(len(TABLE_CELLS), 51)
+        self.assertEqual(len(set(TABLE_CELLS)), 51)
 
 
 class TestNoVenvNeeded(unittest.TestCase):
@@ -9187,7 +9584,8 @@ class TestDebugCalls(unittest.TestCase):
     UNITS: Final = ("run_tool", "start_tool", "usb_find", "in_scratch", "stop", "end_stopped", "raise_recorded",
                     "run_command",
                     "stop_collector",
-                    "check_write", "NimbieDevice._send_command")
+                    "check_write", "NimbieDevice._send_command",
+                    "write_marker", "remove_marker")
 
     def test_each_listed_unit_calls_dbg(self) -> None:
         import ast
@@ -10486,11 +10884,6 @@ def _main() -> None:
         cmd_config(None, config, args)
         return
 
-    # Unmount command: no USB needed
-    if args.command == "unmount":
-        cmd_unmount(None, config, args)
-        return
-
     # Cancel command: send SIGINT to running batch/next process
     if args.command == "cancel":
         sf = BatchStatus.read_file()
@@ -10537,8 +10930,25 @@ def _main() -> None:
             _send_pause_command("reject")
             return
 
+    # The cross-user folder, before USB, drutil or diskutil: missing, a verb
+    # stops with the root command that makes it, and status skips its USB look
+    folder_skip: str | None = None
+    if lock_verb(args) in LOCK_EX_VERBS | LOCK_SH_VERBS:
+        missing = missing_shared_folder()
+        if missing is not None:
+            folder, root_command = missing
+            if args.command != "status":
+                err("086", f"'{folder}' is missing -- the folder every user of my-nimbie on this "
+                    f"machine shares.  As root, once:\n\n    {root_command}")
+            folder_skip = f"{folder} is missing: as root, {root_command}"
+
+    # Unmount command: no USB needed
+    if args.command == "unmount":
+        cmd_unmount(None, config, args)
+        return
+
     # Status command: check for bootloader mode first — show that instead of failing to connect
-    if args.command == "status":
+    if args.command == "status" and folder_skip is None:
         try:
             if usb_find(BL_VID, BL_PID) is not None:
                 cmd_status(None, config, args)
@@ -10563,6 +10973,9 @@ def _main() -> None:
                 # Batch/next is running — show status from file, don't grab USB
                 cmd_status(None, config, args)
                 return
+        if folder_skip is not None:
+            cmd_status(None, config, args, skip=folder_skip)
+            return
         crashed = bool(sf) and sf.get("state") not in TERMINAL_STATES
         # Idle or crashed: a failed look is no exit 021; after a crash, a failed
         # query too shows the status without hardware
