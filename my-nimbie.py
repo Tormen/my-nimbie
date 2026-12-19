@@ -956,12 +956,21 @@ def incomplete(m: Marker) -> bool:
             or (m.why is not None and m.why in _LOOK_WHY_HEAD))
 
 
+def reader_check(m: Marker | None) -> str:
+    """What a look at M adds after LOOK_LIST: for a `why` of first-run or
+    crashed (a v2.3 run may have left its reader running, complete or not)
+    "; then " and V23_READER_CHECK, else nothing. Its one owner: look_text
+    puts it in every look, so no text appends it of its own."""
+    return f"; then {V23_READER_CHECK}" if m is not None and m.why in ("first-run", "crashed") else ""
+
+
 def look_text(m: Marker | None, then: str) -> str:
     """The look, asked once for M: for an incomplete M "<head>: <clause>:
-    <LOOK_LIST>; then <THEN>", its head and clause from the first of its
-    `motion` (LIFT, ACCEPT, REJECT), `unfinished=`, `reply=` and `why`;
-    for any other M, and None, "<LOOK_LIST>; then <THEN>"."""
-    tail = f"{LOOK_LIST}; then {then}"
+    <LOOK_LIST><reader_check>; then <THEN>", its head and clause from the
+    first of its `motion` (LIFT, ACCEPT, REJECT), `unfinished=`, `reply=`
+    and `why`; for any other M, and None, "<LOOK_LIST><reader_check>; then
+    <THEN>"."""
+    tail = f"{LOOK_LIST}{reader_check(m)}; then {then}"
     if m is None or not incomplete(m):
         return tail
     n = f"#{'?' if m.nr is None else m.nr}"
@@ -979,6 +988,17 @@ def look_text(m: Marker | None, then: str) -> str:
         head = _LOOK_WHY_HEAD[m.why]
         clause = "a disc may be half lifted, caught at the tray's edge, or in the dropper, the gripper or the cam wheels"
     return f"{head}: {clause}: {tail}"
+
+
+def look_split(m: Marker, then: str) -> tuple[str | None, str]:
+    """look_text(M, THEN) split for a stop line, the one owner of the split:
+    for an incomplete M its head (the evidence's end) and the rest (the
+    next), at the first ": "; for any other M None and the whole text."""
+    text = look_text(m, then)
+    if not incomplete(m):
+        return None, text
+    head, _, rest = text.partition(": ")
+    return head, rest
 
 
 def read_marker() -> Marker | Unreadable | None:
@@ -1163,54 +1183,67 @@ def _run_file_is(fd: int) -> bool:
     return (st.st_dev, st.st_ino) == (held.st_dev, held.st_ino)
 
 
-def lock_run(verb: str) -> RunRefusal | None:
+def group_writable(e: OSError) -> str | None:
+    """The next for a file of the cross-user folder that E kept from being
+    opened or created: for EACCES and EPERM the root command's folder mode;
+    None (N's table next) for any other."""
+    return "the folder must be group-writable (the root command)" if e.errno in (errno.EACCES, errno.EPERM) else None
+
+
+def lock_run(verb: str, fd: int | None = None) -> RunRefusal | None:
     """Hold `run` (RUN_FILE) for this process's lifetime: flock LOCK_EX for a
     verb that moves (LOCK_EX_VERBS; its content becomes `<pid> <user> <verb>
     <since>`), LOCK_SH for one that opens USB or runs drutil or diskutil and
-    moves nothing (LOCK_SH_VERBS; it writes nothing), both LOCK_NB. None once
-    held; else why not, for refuse_run: another holder (run_holder names a
-    LOCK_EX one), a `run` replaced between its open and its flock, or one it
-    cannot open. The kernel drops the lock when the process dies, so no
-    stale lock exists, and `run` is never removed."""
+    moves nothing (LOCK_SH_VERBS; it writes nothing), both LOCK_NB. FD: the
+    `run` create_run made and holds already (_RUN_FD): then only the inode
+    check and the content. None once held; else why not, for refuse_run:
+    another holder (run_holder names a LOCK_EX one), a `run` removed or
+    replaced between main's look and its flock, or one it cannot open. It
+    never creates `run` (create_run, at the first run, does). The kernel
+    drops the lock when the process dies, so no stale lock exists, and `run`
+    is never removed."""
     global _RUN_FD, _RUN_EX
     ex = verb in LOCK_EX_VERBS
     kind = "LOCK_EX" if ex else "LOCK_SH"
-    try:
+    if fd is not None:
+        if not _run_file_is(fd):   # the fd stays _RUN_FD: main's finally closes it
+            dbg(f"lock_run: {RUN_FILE} replaced since create_run linked it")
+            evidence = f"{RUN_FILE} was replaced while this verb opened it"
+            return RunRefusal("replaced", evidence, "the command again", evidence)
+    else:
         try:
-            fd = os.open(RUN_FILE, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o660)
-            os.fchmod(fd, 0o660)   # the umask may have cut the group's bits
-            dbg(f"lock_run: {RUN_FILE} created")
-        except FileExistsError:
             fd = os.open(RUN_FILE, os.O_RDWR)
-    except OSError as e:
-        dbg(f"lock_run: {RUN_FILE} not opened: {e.strerror}")
-        hint = ("the folder must be group-writable (the root command)"
-                if e.errno in (errno.EACCES, errno.EPERM) else None)
-        evidence = f"cannot open {RUN_FILE}: {e.strerror}"
-        return RunRefusal("open", evidence, hint, evidence)
-    try:
-        fcntl.flock(fd, (fcntl.LOCK_EX if ex else fcntl.LOCK_SH) | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(fd)
-        content = run_holder()
-        dbg(f"lock_run: {RUN_FILE} {kind} refused; LOCK_EX holder: {content!r}")
-        if content is not None:
-            return held_refusal(content)
-        return RunRefusal("read-only", "a read-only my-nimbie verb uses the device",
-                          "wait for it or end it (`pgrep -lf my-nimbie` lists the my-nimbie ones); one stopped by "
-                          "Ctrl-Z: `kill -CONT` on the pid `pgrep -lf my-nimbie` lists first, or `fg`; then the "
-                          "command again", "a read-only my-nimbie verb uses the device")
-    except OSError as e:
-        os.close(fd)
-        dbg(f"lock_run: {RUN_FILE} {kind} failed: {e.strerror}")
-        evidence = f"cannot lock {RUN_FILE}: {e.strerror}"
-        return RunRefusal("open", evidence, None, evidence)
-    if not _run_file_is(fd):
-        os.close(fd)
-        dbg(f"lock_run: {RUN_FILE} replaced between its open and its flock")
-        evidence = f"{RUN_FILE} was replaced while this verb opened it"
-        return RunRefusal("replaced", evidence, "the command again", evidence)
-    _RUN_FD, _RUN_EX = fd, ex   # pyright: ignore[reportConstantRedefinition]
+        except FileNotFoundError:
+            dbg(f"lock_run: {RUN_FILE} removed since main's look")
+            evidence = f"{RUN_FILE} was removed while this verb opened it"
+            return RunRefusal("replaced", evidence, "the command again", evidence)
+        except OSError as e:
+            dbg(f"lock_run: {RUN_FILE} not opened: {e.strerror}")
+            evidence = f"cannot open {RUN_FILE}: {e.strerror}"
+            return RunRefusal("open", evidence, group_writable(e), evidence)
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if ex else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            content = run_holder()
+            dbg(f"lock_run: {RUN_FILE} {kind} refused; LOCK_EX holder: {content!r}")
+            if content is not None:
+                return held_refusal(content)
+            return RunRefusal("read-only", "a read-only my-nimbie verb uses the device",
+                              "wait for it or end it (`pgrep -lf my-nimbie` lists the my-nimbie ones); one stopped by "
+                              "Ctrl-Z: `kill -CONT` on the pid `pgrep -lf my-nimbie` lists first, or `fg`; then the "
+                              "command again", "a read-only my-nimbie verb uses the device")
+        except OSError as e:
+            os.close(fd)
+            dbg(f"lock_run: {RUN_FILE} {kind} failed: {e.strerror}")
+            evidence = f"cannot lock {RUN_FILE}: {e.strerror}"
+            return RunRefusal("open", evidence, None, evidence)
+        if not _run_file_is(fd):
+            os.close(fd)
+            dbg(f"lock_run: {RUN_FILE} replaced between its open and its flock")
+            evidence = f"{RUN_FILE} was replaced while this verb opened it"
+            return RunRefusal("replaced", evidence, "the command again", evidence)
+        _RUN_FD, _RUN_EX = fd, ex   # pyright: ignore[reportConstantRedefinition]
     if not ex:
         dbg(f"lock_run: {RUN_FILE} locked LOCK_SH")
         return None
@@ -1223,6 +1256,69 @@ def lock_run(verb: str) -> RunRefusal | None:
         return None
     dbg(f"lock_run: {RUN_FILE} locked LOCK_EX: {content}")
     return None
+
+
+def _unlink_quiet(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def create_run(verb: str) -> int | None:
+    """Create `run` at the first run, already locked with VERB's kind
+    (LOCK_EX or LOCK_SH, LOCK_NB): a temp file in the folder, mode 0660
+    (mkstemp makes it 0600, which every other user's O_RDWR would fail on),
+    flocked while no other process knows its name, then linked to RUN_FILE
+    and its temp name removed, so `run` appears with its mode and its lock
+    (a flock belongs to the inode, which the link keeps). The fd is
+    _RUN_FD at once (main's finally lets it go on any later stop) and is
+    returned; None when another first command linked `run` first (EEXIST):
+    lock_run then opens that one. A failure stops N, `run` not created:
+    114 (the create), 090 (the flock), 115 (the link)."""
+    global _RUN_FD, _RUN_EX
+    ex = verb in LOCK_EX_VERBS
+    folder = os.path.dirname(RUN_FILE)
+    tmp = ""
+    try:
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix=".run.")
+        try:
+            os.fchmod(fd, 0o660)
+        except OSError:
+            os.close(fd)
+            raise
+    except OSError as e:
+        if tmp:
+            _unlink_quiet(tmp)
+        dbg(f"create_run: no file created in {folder}: {e.strerror}")
+        stop("114", "the run lock", Place("N", next=group_writable(e)),
+             f"cannot create a file in {folder}: {e.strerror}")
+    try:
+        fcntl.flock(fd, (fcntl.LOCK_EX if ex else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+    except OSError as e:
+        os.close(fd)
+        _unlink_quiet(tmp)
+        dbg(f"create_run: {tmp} not locked: {e.strerror}")
+        evidence = f"cannot lock {tmp}: {e.strerror}"
+        refuse_run(verb, RunRefusal("open", evidence, None, evidence))   # stops: create_run serves no `status`
+        raise AssertionError("refuse_run returned for a verb that creates run") from e
+    try:
+        os.link(tmp, RUN_FILE)
+    except FileExistsError:
+        os.close(fd)
+        _unlink_quiet(tmp)
+        dbg(f"create_run: {RUN_FILE} was created by another first command: lock_run opens it")
+        return None
+    except OSError as e:
+        os.close(fd)
+        _unlink_quiet(tmp)
+        dbg(f"create_run: {tmp} not linked to {RUN_FILE}: {e.strerror}")
+        stop("115", "the run lock", Place("N", next="the folder must be on APFS or HFS+"),
+             f"cannot link {tmp} to {RUN_FILE}: {e.strerror}")
+    _RUN_FD, _RUN_EX = fd, ex   # pyright: ignore[reportConstantRedefinition]
+    _unlink_quiet(tmp)   # a name left by a failure here is an empty `.run.*` file nothing reads
+    dbg(f"create_run: {RUN_FILE} created, {'LOCK_EX' if ex else 'LOCK_SH'}")
+    return fd
 
 
 def release_run() -> None:
@@ -1284,9 +1380,7 @@ def held_content() -> str | None:
         return None
     except OSError as e:
         dbg(f"held_content: {RUN_FILE} not opened: {e.strerror}")
-        raise Unanswered("091", "the run lock", f"cannot open {RUN_FILE}: {e.strerror}",
-                         "the folder must be group-writable (the root command)"
-                         if e.errno in (errno.EACCES, errno.EPERM) else None) from e
+        raise Unanswered("091", "the run lock", f"cannot open {RUN_FILE}: {e.strerror}", group_writable(e)) from e
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -1306,14 +1400,16 @@ def run_holder() -> str | None:
     return or_stop(held_content)
 
 
-def ps_answer(*args: str) -> list[str]:
+def ps_answer(*args: str, log_output: bool = True) -> list[str]:
     """`ps ARGS`' stdout lines, the one owner of a ps call. For `-o ... -p
     <pid>`, rc 1 with an empty stdout is no such process ([]; its stderr is
     not read: /bin/ps writes "process id too large" there for a pid past
     its range). Every other rc != 0, and no answer in 10 s, is Unanswered
-    092: a ps that failed is never read as "no process"."""
+    092: a ps that failed is never read as "no process". LOG_OUTPUT as
+    run_tool's (False: -D logs the line counts, for a list of every user's
+    processes)."""
     try:
-        r = run_tool("ps", *args, timeout=10)
+        r = run_tool("ps", *args, timeout=10, log_output=log_output)
     except subprocess.TimeoutExpired:
         failed = "no answer in 10 s"
     else:
@@ -1440,14 +1536,36 @@ class V23:
         return evidence, f"end it: {V23_STOP_TEXT}; {_V23_TAIL}"
 
 
-def v23_run() -> V23 | None:
-    """The v2.3 run STATUS_FILE names: the file is not terminal and its pid,
-    not this process's, passes the first-words test. ps is asked only when
-    the file is not terminal and names a pid; a ps that failed: Unanswered."""
+def unfinished_v23_file() -> dict[str, str]:
+    """STATUS_FILE as read while it says its run did not end and holds no
+    `markers=yes` (a run that kept the marker rules writes that line; v2.3's
+    file never holds it); else {}: the one owner of that rule."""
     sf = BatchStatus.read_file()
+    if not sf or sf.get("state") in TERMINAL_STATES or sf.get("markers") == "yes":
+        return {}
+    return sf
+
+
+def status_command() -> str:
+    """The clause the first-run and crashed G end their evidence with when
+    STATUS_FILE is an unfinished v2.3 file that names `command=` (v2.3
+    writes it at `running command`): " (its status file names the reader's
+    command: <c>)", <c> its first 200 characters as Python's repr; else ""."""
+    command = unfinished_v23_file().get("command", "")
+    if not command:
+        return ""
+    dbg(f"status_command: {STATUS_FILE} names the reader's command {command[:200]!r}")
+    return f" (its status file names the reader's command: {command[:200]!r})"
+
+
+def v23_run() -> V23 | None:
+    """The v2.3 run STATUS_FILE names: an unfinished v2.3 file
+    (unfinished_v23_file) whose pid, not this process's, passes the
+    first-words test. ps is asked only for such a file naming a pid; a ps
+    that failed: Unanswered."""
+    sf = unfinished_v23_file()
     pid = sf.get("pid", "")
-    if not sf or sf.get("state") in TERMINAL_STATES or not re.fullmatch(r"[1-9][0-9]*", pid) \
-            or int(pid) == os.getpid():
+    if not re.fullmatch(r"[1-9][0-9]*", pid) or int(pid) == os.getpid():
         return None
     lines = ps_answer("-o", "command=", "-p", pid)
     if not lines or not runs_my_nimbie(lines[0]):
@@ -1539,13 +1657,32 @@ class Live:
     text: str
 
 
-def live_check(verb: str) -> tuple[str | None, Live | None]:
+def reader_rule(verb: str) -> None:
+    """A reader its parent left (live_reader) refuses a mover and `unmount`
+    N (097, 098, 092 when ps failed); `status` prints its line instead."""
+    status = verb == "status"
+    try:
+        reader = live_reader().reader
+    except Unanswered as e:
+        if not status:
+            e.stop()
+        msg(f"  {e.line()}")
+        return
+    if reader is not None:
+        evidence, nxt = reader.refusal()
+        if not status:
+            stop("097", "the reader check", Place("N", next=nxt), evidence)
+        msg(f"  {evidence}: {nxt}")
+
+
+def live_check(verb: str, fd: int | None = None) -> tuple[str | None, Live | None]:
     """The one refusal rule for VERB, a verb of the lock sets: its lock
-    (lock_run; --dry takes none and asks run_holder), then a v2.3 run, then,
-    once its own lock is held, a reader its parent left. Beside a live run
-    a verb refuses N, beside a reader a mover and `unmount` do; `status`
-    never refuses: it gets the reason its USB look is skipped and the live
-    run (None, None: none), and prints a reader's line."""
+    (lock_run, given FD when create_run made `run`; --dry takes none and
+    asks run_holder), then a v2.3 run, then, once its own lock is held, a
+    reader its parent left (reader_rule). Beside a live run a verb refuses
+    N, beside a reader a mover and `unmount` do; `status` never refuses: it
+    gets the reason its USB look is skipped and the live run (None, None:
+    none), and prints a reader's line."""
     status = verb == "status"
     if dry_run:
         try:
@@ -1557,7 +1694,7 @@ def live_check(verb: str) -> tuple[str | None, Live | None]:
         else:
             refusal = None if content is None else held_refusal(content)
     else:
-        refusal = lock_run(verb)
+        refusal = lock_run(verb, fd)
     skip = None if refusal is None else refuse_run(verb, refusal)   # only status gets past a refusal
     if refusal is not None and refusal.kind == "held":
         return skip, (None if refusal.pid is None else Live(refusal.pid, f"{refusal.verb} pid {refusal.pid}"))
@@ -1574,18 +1711,7 @@ def live_check(verb: str) -> tuple[str | None, Live | None]:
         return f"a live run {v.pid} ({v.mode})", Live(v.pid, f"{v.mode} pid {v.pid}")
     if refusal is not None or dry_run or not (verb in LOCK_EX_VERBS or verb in ("unmount", "status")):
         return skip, None
-    try:
-        reader = live_reader().reader
-    except Unanswered as e:
-        if not status:
-            e.stop()
-        msg(f"  {e.line()}")
-        return None, None
-    if reader is not None:
-        evidence, nxt = reader.refusal()
-        if not status:
-            stop("097", "the reader check", Place("N", next=nxt), evidence)
-        msg(f"  {evidence}: {nxt}")
+    reader_rule(verb)
     return None, None
 
 
@@ -1718,29 +1844,40 @@ def replace_unreadable(u: Unreadable, new: Marker) -> str:
     return copy
 
 
-def marker_rules(verb: str) -> str | None:
-    """The marker rules for VERB, a verb of the lock sets, once the liveness
-    rule let it through: the clock rewrite, the age rule, the unreadable
-    marker's replacement, the marker refusal and --sign-and-reset's look, in
-    this order. A verb that would open USB refuses; `status` never refuses
-    and gets the reason its USB look is skipped (None: none); `unmount`, which
-    opens none, prints the marker line under a young or unreadable marker and
-    goes on. --dry writes nothing."""
-    m = read_marker()
+@dataclasses.dataclass(frozen=True)
+class MarkerAge:
+    """What marker_age found: the MARKER after the clock rewrite (else as
+    read; an Unreadable or None as read), `status`'s SKIP reason (else
+    None), and DONE when the marker rules end there (`status` got its skip,
+    or `unmount` printed the marker line)."""
+    marker: Marker | Unreadable | None
+    skip: str | None = None
+    done: bool = False
+
+    def __post_init__(self) -> None:
+        if self.skip is not None and not self.done:
+            raise ValueError("MarkerAge: a skip ends the marker rules")
+
+
+def marker_age(verb: str, m: Marker | Unreadable | None, now: float) -> MarkerAge:
+    """The marker's time for VERB, a verb of the lock sets, M read at NOW:
+    the clock rewrite (a time more than AHEAD_S after now: a verb that moves
+    rewrites it, 103 when that fails; any other and --dry refuse 102), then
+    the age rule (a young marker refuses 101). `status` never refuses: it
+    gets the reason its USB look is skipped; `unmount`, which opens no USB,
+    prints the marker line and goes on."""
     if m is None:
-        return None
-    now = time.time()
+        return MarkerAge(None)
     mover = verb in LOCK_EX_VERBS
-    reports = verb in ("status", "unmount")
-    dbg(f"marker rules: {verb}: {MARKER_FILE}: "
+    dbg(f"marker_age: {verb}: {MARKER_FILE}: "
         f"{m.line() if isinstance(m, Marker) else 'unreadable ' + repr(m.content[:60])}; "
         f"its age {now - marker_time(m):.0f} s")
     if marker_time(m) > now + AHEAD_S:
         if verb == "status":
-            return "the marker's time is ahead of the clock"
+            return MarkerAge(m, "the marker's time is ahead of the clock", True)
         if verb == "unmount":
             msg(marker_line(m, now))
-            return None
+            return MarkerAge(m, None, True)
         if not mover or dry_run:
             evidence, nxt = ahead_text(m)
             stop("102", "the marker", Place("M", None if isinstance(m, Unreadable) else m.nr, next=nxt), evidence)
@@ -1748,16 +1885,66 @@ def marker_rules(verb: str) -> str | None:
     young = marker_young(m, now)
     if young is not None:
         if verb == "status":
-            return f"the marker is young until {local_time(young)}"
+            return MarkerAge(m, f"the marker is young until {local_time(young)}", True)
         if verb == "unmount":
             msg(marker_line(m, now))
-            return None
+            return MarkerAge(m, None, True)
         stop("101", "the marker", Place("M", None if isinstance(m, Unreadable) else m.nr,
                                          next=f"wait until {local_time(young)}, then the command again"),
              "a motion may still run")
+    return MarkerAge(m)
+
+
+def _looked(m: Marker, evidence: str) -> str:
+    """Write `looked` into M right before the stop that asks the look (--dry
+    writes nothing): EVIDENCE, with "(the marker write failed: ...)" added
+    when the write failed."""
+    if dry_run:
+        return evidence
+    try:
+        write_marker(dataclasses.replace(m, looked=True))
+    except OSError as e:
+        dbg(f"marker rules: `looked` not written to {MARKER_FILE}: {e.strerror}")
+        return f"{evidence} (the marker write failed: {e.strerror})"
+    return evidence
+
+
+def marker_rules(verb: str) -> str | None:
+    """The marker rules for VERB, a verb of the lock sets, once the liveness
+    rule let it through: the marker's time (marker_age), the unreadable
+    marker's replacement, the crashed run, the marker refusal and
+    --sign-and-reset's look, in this order. A verb that would open USB
+    refuses; `status` never refuses and gets the reason its USB look is
+    skipped (None: none); `unmount`, which opens none, prints the marker
+    line under a young or unreadable marker and goes on. --dry writes
+    nothing."""
+    now = time.time()
+    age = marker_age(verb, read_marker(), now)
+    if age.done:
+        return age.skip
+    m = age.marker
+    mover = verb in LOCK_EX_VERBS
+    if m is None:
+        # The crashed run: an unfinished v2.3 file whose pid runs no live run
+        # (live_check asked v23_run before; a 2.4 run is seen by its lock) may
+        # have stopped mid-motion, and no marker says so.
+        if not mover or not unfinished_v23_file():
+            return None
+        new = Marker(None, int(now), "HAND", "-", os.getpid(), why="crashed")
+        head, look = look_split(new, _REPLACED_THEN)
+        assert head is not None, new
+        evidence = f"{head}{status_command()}"
+        if not dry_run:
+            try:
+                write_marker(new)
+            except OSError as e:
+                dbg(f"marker rules: the crashed marker {MARKER_FILE} not written: {e.strerror}")
+                stop("118", "the marker", _marker_place(new, look),
+                     f"{evidence} (the marker write failed: {e.strerror})")
+        stop("117", "the marker", _marker_place(new, look), _looked(new, evidence))
     if isinstance(m, Unreadable):
         c = repr(m.content[:60])
-        if reports:
+        if verb in ("status", "unmount"):
             if verb == "unmount":
                 msg(marker_line(m, now))
             return "the marker is unreadable" if verb == "status" else None
@@ -1765,30 +1952,129 @@ def marker_rules(verb: str) -> str | None:
             stop("107", "the marker", Place("N", next="`my-nimbie close-tray` replaces it (it moves nothing then) and "
                                                      "says what comes next; then the command again"),
                  f"the marker file could not be read ({c})")
-        new = Marker(None, int(now), "HAND", "-", os.getpid(), why="replacement", looked=True)
-        head, _, look = look_text(new, _REPLACED_THEN).partition(": ")
+        new = Marker(None, int(now), "HAND", "-", os.getpid(), why="replacement")
+        head, look = look_split(new, _REPLACED_THEN)
+        assert head is not None, new
         if dry_run:
             dbg(f"marker rules: --dry writes no replacement of {MARKER_FILE}")
         else:
             try:
                 copy = replace_unreadable(m, new)
-                look = f"{look}; its content ({c}) is kept as {copy}"
-            except OSError as e:
+            except OSError as e:   # the unreadable marker stays untouched: nothing more is written
                 dbg(f"marker rules: the replacement of {MARKER_FILE} failed: {e.strerror}")
                 head = f"{head} (the marker write failed: {e.strerror})"
+            else:
+                look = f"{look}; its content ({c}) is kept as {copy}"
+                head = _looked(new, head)
         stop("104", "the marker", Place("G", next=look), head)
     if verb in MARKER_REFUSED_VERBS:
         stop("105", "the marker", _marker_place(m), f"{MARKER_FILE}: {m.line()}")
     if verb == "reset --sign-and-reset" and not m.looked:
         evidence = (f"a disc may be in the mechanism ({MARKER_FILE}: {m.line()}): the RESET may spin the cam "
                     f"wheels")
-        if not dry_run:
-            try:
-                write_marker(dataclasses.replace(m, looked=True))
-            except OSError as e:
-                evidence = f"{evidence} (the marker write failed: {e.strerror})"
-        stop("106", "the marker", Place("G", m.nr, next=look_text(m, "run this again")), evidence)
+        stop("106", "the marker", Place("G", m.nr, next=look_text(m, "run this again")), _looked(m, evidence))
     return None
+
+
+# ---------------------------------------------------------------------------
+# The first run: the first verb of the lock sets on a machine finds no `run`
+# ---------------------------------------------------------------------------
+# The process check's next: what ends each kind of my-nimbie process it lists.
+PROCESS_NEXT: Final = ("wait for it to end, or end it (several: each): a `monitor` or a 2.4 verb: as its user, "
+                       "`kill -INT` on its pid (stopped, a T in the STAT column of `ps -axo pid,stat,command`: "
+                       "`kill -CONT` on it first, or `fg`; a 2.4 verb listed here holds a `run` someone deleted by "
+                       "hand, so `my-nimbie cancel` finds no lock); a v2.3 run: " + V23_STOP_TEXT
+                       + "; then the command again, which asks the look first")
+FIRST_RUN_TEXT: Final = "first 2.4 command on this machine"
+# What status and unmount print at the first run, which they do not record:
+NOT_RECORDED: Final = (f"{FIRST_RUN_TEXT} not yet recorded: the next verb other than `status` and `unmount` asks "
+                       f"the look")
+
+
+def other_runs() -> list[str]:
+    """The process check: "my-nimbie runs: <pid> <user> <command>" for each
+    process of every user (`ps -axo pid=,ppid=,user=,command=`) whose command
+    passes the first-words test, <command> the repr of its first 200
+    characters (another user's command line may hold control characters);
+    this process and its ancestors (os.getppid(), then each listed ppid, up
+    to 1) are none, so a `sh -c 'my-nimbie ...'` parent is no other run. -D
+    logs only the lines that pass the test. A ps that failed: Unanswered."""
+    procs: dict[int, tuple[int, str, str]] = {}
+    for ln in ps_answer("-axo", "pid=,ppid=,user=,command=", log_output=False):
+        f = ln.split(None, 3)
+        if len(f) == 4 and f[0].isdigit() and f[1].isdigit():
+            procs[int(f[0])] = (int(f[1]), f[2], f[3])
+    mine = {os.getpid()}
+    p = os.getppid()
+    while p > 1 and p not in mine:
+        mine.add(p)
+        p = procs[p][0] if p in procs else 0
+    lines: list[str] = []
+    for pid, (_ppid, user, command) in procs.items():
+        if not runs_my_nimbie(command):
+            continue
+        line = f"my-nimbie runs: {pid} {user} {command[:200]!r}"
+        if pid in mine:
+            dbg(f"other_runs: {line}: this process or an ancestor")
+            continue
+        dbg(f"other_runs: {line}")
+        lines.append(line)
+    dbg(f"other_runs: {len(lines)} other my-nimbie process(es)")
+    return lines
+
+
+def first_run(verb: str) -> str | None:
+    """The first run of VERB, a verb of the lock sets, when `run` does not
+    exist: the process check (another my-nimbie process refuses N 112; ps
+    failed: 092). `status` and `unmount` then create nothing: the marker
+    rules with no lock, the not-recorded line, the reader rule, and their
+    own work (`status` gets its skip reason). Every other verb, past the
+    marker's time, writes the first-run marker (HAND `#?` first-run, or
+    first-run added to a marker without a why), creates `run` (create_run),
+    takes its lock through live_check, and refuses itself before USB, G 116:
+    the look, with `looked` written right before. --dry writes nothing and
+    creates no `run`."""
+    status = verb == "status"
+    try:
+        lines = other_runs()
+    except Unanswered as e:
+        if not status:
+            e.stop()
+        return e.evidence
+    if lines:
+        evidence = "\n".join(lines)
+        if not status:
+            stop("112", "the process check", Place("N", next=PROCESS_NEXT), evidence)
+        for line in lines:
+            msg(f"  {line}")
+        msg(f"  next: {PROCESS_NEXT}")
+        return "the first run: a my-nimbie process runs"
+    if verb in ("status", "unmount"):
+        skip = marker_rules(verb)
+        msg(NOT_RECORDED)
+        reader_rule(verb)
+        return skip
+    now = time.time()
+    m = marker_age(verb, read_marker(), now).marker
+    # the first-run marker: written over no marker and over one without a why;
+    # over any other only built for the text (one way, so every look has the reader check)
+    first = (dataclasses.replace(m, why="first-run", looked=False) if isinstance(m, Marker)
+             else Marker(None, int(now), "HAND", "-", os.getpid(), why="first-run"))
+    written = m is None or (isinstance(m, Marker) and m.why is None)
+    if written and not dry_run:
+        try:
+            write_marker(first)
+        except OSError as e:
+            dbg(f"first_run: the first-run marker {MARKER_FILE} not written: {e.strerror}")
+            stop("113", "the first run", Place("N", next=group_writable(e)),
+                 f"cannot write the first-run marker {MARKER_FILE}: {e.strerror}")
+    live_check(verb, None if dry_run else create_run(verb))
+    head, rest = look_split(first, _REPLACED_THEN)
+    evidence = FIRST_RUN_TEXT + ("" if head is None else f": {head}") + status_command()
+    cur: Marker | Unreadable = first if written or m is None else m   # the marker the file holds
+    if isinstance(cur, Marker):   # an Unreadable cannot hold `looked`: it stays as it is
+        evidence = _looked(cur, evidence)
+    stop("116", "the first run", _marker_place(cur, rest), evidence)
 
 
 def first_state(nimbie: NimbieDevice) -> NimbieState | None:
@@ -4300,12 +4586,13 @@ def _rotate_run_files(status_json: str | None=None) -> None:
         _rotate_file(status_json)
 
 
-def unmount_disc(mount_point: str):
+def unmount_disc(mount_point: str, force: bool = True):
     """Unmount the disc before mechanical eject.
 
     Tries a normal unmount first.  If macOS loginwindow (or Finder) dissents
-    the unmount, retries with 'diskutil unmount force' — this is safe because
-    the rip command has already finished before this is called.
+    the unmount and FORCE is set, retries with 'diskutil unmount force' —
+    safe for eject and the batch, whose own reader has ended before this is
+    called; `unmount` passes False: a reader it cannot see may read the disc.
     """
     if not mounted(mount_point):
         dbg(f"Not mounted: {mount_point}")
@@ -4320,7 +4607,7 @@ def unmount_disc(mount_point: str):
         stderr = result.stderr.strip()
         warn(f"Unmount failed: {stderr}")
         # loginwindow or Finder holds the volume — retry with force
-        if "dissented" in stderr or "failed to unmount" in stderr.lower():
+        if force and ("dissented" in stderr or "failed to unmount" in stderr.lower()):
             vrb(f"  Retrying with force unmount...")
             result2 = run_tool("diskutil", "unmount", "force", mount_point, timeout=30)
             if result2.returncode == 0:
@@ -4954,12 +5241,14 @@ def cmd_unmount(_nimbie: NimbieDevice | None, config: configparser.ConfigParser,
     if not mounted(mount_point):
         msg(f"Not mounted: {mount_point}")
         return
-    if unmount_disc(mount_point):
+    if unmount_disc(mount_point, force=False):
         msg(f"Unmounted {mount_point}")
     else:
+        hint = "\n".join(wrap_kept(f"a reader a v2.3 run left may read it: {V23_READER_CHECK}; when none is listed: "
+                                    f"`diskutil unmount force {mount_point}`, as your own act", 76, "  ", "  "))
         err("039", f"Failed to unmount {mount_point}\n\n"
             f"  The disc may be in use by another process.\n"
-            f"  Try: diskutil unmount force {mount_point}")
+            f"{hint}")
 
 def cmd_eject(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
     mount_point = config.get("nimbie", "mount_point")
@@ -7742,6 +8031,10 @@ esac
     "reader": """printf '%s\\n' "reader $*" >> '{S}/calls'
 """,
     "ps": """printf '%s\\n' "ps $*" >> '{S}/calls'
+if [ "$*" = "-axo pid=,ppid=,user=,command=" ]; then
+  if [ -f '{S}/ps-ax' ]; then cat '{S}/ps-ax'; fi
+  exit 0
+fi
 exec /bin/ps "$@"
 """,
     "tee": """exec /usr/bin/tee "$@"
@@ -8947,9 +9240,12 @@ cat '{pid_file}' > '{s}/pid-content'
              ["the last motion"]),
             ({"nr": None, "motion": "LIFT"}, ["the LIFT of #? did not complete", "#? may be half lifted"], ["#7"]),
         ]
+        checked = ("look at the tray, the dropper, the gripper and the cam wheels and take out what you see; then "
+                   + V23_READER_CHECK + "; then X")
         for kw, has, lacks in cases:
             text = look_text(self._m(**kw), "X")
-            self.assertTrue(text.endswith(": " + lst), text)
+            self.assertTrue(text.endswith(": " + (checked if kw.get("why") in ("first-run", "crashed") else lst)),
+                            text)
             for x in has:
                 self.assertIn(x, text)
             for x in lacks:
@@ -8959,6 +9255,15 @@ cat '{pid_file}' > '{s}/pid-content'
                               "or in the dropper, the gripper or the cam wheels: ", text)
         for m in (self._m(step="PLACE", motion="PLACE"), None):
             self.assertEqual(look_text(m, "X"), lst)
+        # a complete marker of a first run: the list and the reader check, no head
+        self.assertEqual(look_text(self._m(step="PLACE", motion="PLACE", why="first-run"), "X"), checked)
+
+    def test_look_split_gives_an_incomplete_markers_head_and_the_rest(self) -> None:
+        lift = self._m(motion="LIFT")
+        self.assertEqual(look_split(lift, "X"), ("the LIFT of #7 did not complete (motion=LIFT)",
+                                                 look_text(lift, "X").partition(": ")[2]))
+        place = self._m(step="PLACE", motion="PLACE", why="first-run")
+        self.assertEqual(look_split(place, "X"), (None, look_text(place, "X")))
 
     def test_a_marker_it_cannot_read_ages_from_its_files_time(self) -> None:
         from unittest import mock
@@ -9178,7 +9483,7 @@ class TestRunLock(_HeldRun):
         def paused(pid: int) -> None:
             with open(STATUS_FILE, "w") as f:
                 f.write(f"mode=batch\nstate=PAUSED — command failed, waiting for: accept / reject / retry\n"
-                        f"pid={pid}\n")
+                        f"pid={pid}\nmarkers=yes\n")   # a 2.4 run's file: no crashed run for the held load
 
         paused(99999999)
         for verb in ("accept", "retry", "stop"):
@@ -9491,8 +9796,13 @@ class TestLiveness(_HeldRun):
         self._status_file(tail.pid)
         rc, out = self._main(["load"], FakeDev())
         self.assertNotIn("v2.3", out)
-        self.assertIn("ERROR 999 [1]: the test's load_disc", out)
+        self.assertIn("ERROR 117 [1]: stopped at the marker: #? must be taken out by hand", out)   # the crashed G
+        self.assertNotIn("ERROR 999 [1]: the test's load_disc", out)
         self.assertEqual(rc, 1, out)
+        m = read_marker()
+        assert isinstance(m, Marker), m
+        self.assertEqual((m.nr, m.step, m.why, m.looked), (None, "HAND", "crashed", True))
+        os.unlink(MARKER_FILE)
         sleeper = self._spawn("/bin/sleep", "30")
         self._status_file(sleeper.pid)
         rc, out = self._main(["status"], FakeDev())
@@ -9797,6 +10107,17 @@ class TestTableA(_MarkerRun):
             self.assertEqual(dev.writes, [], f"{cell} {label}")
             self.assertEqual(self._content(), line, f"{cell} {label}")
 
+    def test_c_a2_load_after_the_first_run(self) -> None:
+        os.unlink(RUN_FILE)
+        rc, out = self._main(["load"], FakeDev())
+        self.assertIn("ERROR 116 [1]: stopped at the first run", out)
+        dev = FakeDev()
+        rc, out = self._main(["load"], dev)   # a2/load: the first-run marker is HAND
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 105 [1]: stopped at the marker: #? must be taken out by hand", out)
+        self.assertNotIn(self.REACHED, out)
+        self.assertEqual(dev.writes, [])
+
 
 class TestMarkerRules(_MarkerRun):
     """A verb that opens USB meets the marker first: the clock rewrite, the
@@ -9878,12 +10199,21 @@ class TestMarkerRules(_MarkerRun):
         def full(*_a: object) -> int:
             raise OSError(errno.ENOSPC, "No space left on device")
 
-        with mock.patch.object(os, "write", full):
+        real = write_marker
+        written: list[Marker] = []
+
+        def recording(m: Marker) -> None:
+            written.append(m)
+            real(m)
+
+        with mock.patch.object(os, "write", full), \
+                mock.patch.object(sys.modules[__name__], "write_marker", recording):
             rc, out = self._main(["close-tray"], FakeDev())
         self.assertEqual(rc, 1, out)
         flat = " ".join(out.split())
         self.assertIn("ERROR 104 [1]: stopped at the marker: #? must be taken out by hand; a HAND marker is kept; "
                       "the marker file could not be read (the marker write failed: No space left on device)", flat)
+        self.assertEqual(written, [])   # no `looked` write after the failed replacement
         self.assertNotIn("kept as", flat)
         self.assertEqual((self._content(), self._temps(), self._copies(), self._tray_moves()),
                          ("garbage\n", [], [], []))
@@ -10168,6 +10498,706 @@ class TestMarkerRules(_MarkerRun):
         self.assertEqual(rc, 1, out)
         self.assertIn("ERROR 101 [1]", out)
         self.assertEqual(self._content(), place)
+
+
+    def test_o_the_replacement_is_born_without_looked_and_gets_it_before_104(self) -> None:
+        from unittest import mock
+        self._unreadable("garbage\n", 200)
+        real = replace_unreadable
+        born: list[Marker] = []
+
+        def recording(u: Unreadable, new: Marker) -> str:
+            born.append(new)
+            return real(u, new)
+
+        with mock.patch.object(sys.modules[__name__], "replace_unreadable", recording):
+            rc, out = self._main(["close-tray"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 104 [1]", out)
+        self.assertEqual([(m.why, m.looked) for m in born], [("replacement", False)])
+        m = read_marker()
+        assert isinstance(m, Marker), m
+        self.assertEqual((m.why, m.looked), ("replacement", True))
+        # the `looked` write fails: said in the evidence, the replacement kept without it
+        new_scratch()
+        self._unreadable("garbage\n", 200)
+        real_write = write_marker
+
+        def no_looked(m: Marker) -> None:
+            if m.looked:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real_write(m)
+
+        with mock.patch.object(sys.modules[__name__], "write_marker", no_looked):
+            rc, out = self._main(["close-tray"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("the marker file could not be read (the marker write failed: No space left on device); next:",
+                      " ".join(out.split()))
+        m = read_marker()
+        assert isinstance(m, Marker), m
+        self.assertEqual((m.why, m.looked), ("replacement", False))
+
+
+class TestFirstRun(_MarkerRun):
+    """The first run: no `run` in the cross-user folder. The process check
+    first (another my-nimbie process refuses N 112); status and unmount then
+    create nothing; every other verb writes the first-run marker, creates
+    `run` already locked (create_run), takes it through live_check and refuses
+    itself before USB, G 116, its look asked and `looked` written right
+    before. Then the crashed run, with `run` present: an unfinished v2.3
+    status file and no marker make a verb that moves ask the look once, 117."""
+
+    NOW: Final = 1_000_000   # FakeClock's start
+    LIST: Final = "look at the tray, the dropper, the gripper and the cam wheels and take out what you see"
+    FIRST: Final = ("first 2.4 command on this machine: a v2.3 run may have stopped mid-motion; next: a disc may be "
+                    "half lifted")
+    DISSENTED: Final = """printf '%s\\n' "diskutil $*" >> '{S}/calls'
+echo "Unmount of disk4 failed: at least one volume could not be unmounted: dissented by PID 77" >&2
+exit 1
+"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        os.unlink(RUN_FILE)
+
+    @staticmethod
+    def _flat(out: str) -> str:
+        return " ".join(out.split())
+
+    @staticmethod
+    def _run_temps() -> list[str]:
+        return [x for x in os.listdir(os.path.dirname(RUN_FILE)) if x.startswith(".run.")]
+
+    @staticmethod
+    def _ps_ax(*lines: str) -> None:
+        with open(os.path.join(scratch(), "ps-ax"), "w") as f:
+            f.write("".join(ln + "\n" for ln in lines))
+
+    @staticmethod
+    def _read() -> Marker:
+        m = read_marker()
+        assert isinstance(m, Marker), m
+        return m
+
+    def _first_g(self, out: str) -> None:
+        """OUT holds the first-run G over the first-run marker, its reader check, and no load_disc."""
+        flat = self._flat(out)
+        self.assertIn(f"ERROR 116 [1]: stopped at the first run: #? must be taken out by hand; a HAND marker is "
+                      f"kept; {self.FIRST}", flat)
+        self.assertIn(f"{self.LIST}; then {' '.join(V23_READER_CHECK.split())}; then (hopper empty", flat)
+        self.assertNotIn(self.REACHED, out)
+
+    def _spawn(self, *argv: str) -> subprocess.Popen[bytes]:
+        """ARGV in its own session, its group SIGKILLed at the test's end (TestLiveness._spawn)."""
+        child = subprocess.Popen(list(argv), start_new_session=True)
+
+        def end() -> None:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait(10)
+
+        self.addCleanup(end)
+        return child
+
+    def test_a_the_first_load_refuses_itself_and_asks_the_look(self) -> None:
+        dev = FakeDev()
+        rc, out = self._main(["load"], dev)
+        self.assertEqual(rc, 1, out)
+        self._first_g(out)
+        self.assertEqual((dev.writes, fakedev_log(scratch())), ([], []))
+        m = self._read()
+        self.assertEqual((m.nr, m.step, m.why, m.looked, m.motion), (None, "HAND", "first-run", True, None))
+        self.assertTrue(os.path.exists(RUN_FILE))
+        self.assertIsNone(_RUN_FD)
+
+    def test_b_a_refusal_in_live_check_leaves_the_marker_without_looked(self) -> None:
+        from unittest import mock
+
+        def refused_case(verb: str, fd: int | None = None) -> NoReturn:   # a *_case: TestErrCodes skips it
+            stop("087", "the run lock", Place("N"), "the test's refusal")
+
+        with mock.patch.object(sys.modules[__name__], "live_check", refused_case):
+            rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 087 [1]: stopped at the run lock", out)
+        self.assertNotIn("ERROR 116", out)
+        m = self._read()
+        self.assertEqual((m.why, m.looked), ("first-run", False))
+        self.assertTrue(os.path.exists(RUN_FILE))
+        self.assertIsNone(_RUN_FD)
+        dev = FakeDev()
+        rc, out = self._main(["load"], dev)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 105 [1]: stopped at the marker: #? must be taken out by hand", out)
+        self.assertNotIn(self.REACHED, out)
+        self.assertEqual(dev.writes, [])
+
+    def test_c_status_and_unmount_at_the_first_run_record_nothing(self) -> None:
+        s = scratch()
+        for _ in range(2):
+            start = len(fakedev_log(s))
+            rc, out = self._main(["status"], FakeDev())
+            self.assertEqual(rc, 0, out)
+            self.assertIn("first 2.4 command on this machine not yet recorded: the next verb other than `status` "
+                          "and `unmount` asks the look", out)
+            self.assertNotIn("ERROR 116", out)
+            self.assertNotIn("first 2.4 command on this machine:", out)
+            self.assertEqual((read_marker(), os.path.exists(RUN_FILE)), (None, False))
+            self.assertIn(TestStop.GET_STATE_W, fakedev_log(s)[start:], out)
+        mp = os.path.join(s, "mnt")
+        with open(os.path.join(s, "mounted"), "w") as f:
+            f.write(mp + "\n")
+        rc, out = self._main(["unmount"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("not yet recorded", out)
+        self.assertIn(f"diskutil unmount {mp}", calls(s))
+        self.assertEqual((read_marker(), os.path.exists(RUN_FILE)), (None, False))
+        rc, out = self._main(["load"], FakeDev())
+        self._first_g(out)
+
+    def test_d_a_marker_without_a_why_gets_first_run_and_its_own_head(self) -> None:
+        self._marker(Marker(7, self.NOW - 300, "LIFT", "000101100", 4242, motion="LIFT"))
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        flat = self._flat(out)
+        self.assertIn("ERROR 116 [1]: stopped at the first run: #7 may be in the mechanism; a marker, if any, is kept; "
+                      "first 2.4 command on this machine: the LIFT of #7 did not complete", flat)
+        self.assertIn(f"then {' '.join(V23_READER_CHECK.split())}; then (hopper empty", flat)
+        m = self._read()
+        self.assertEqual((m.why, m.looked, m.motion, m.since, m.nr), ("first-run", True, "LIFT", self.NOW - 300, 7))
+
+    def test_e_dry_refuses_and_writes_nothing(self) -> None:
+        rc, out = self._main(["--dry", "load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self._first_g(out)
+        self.assertEqual((read_marker(), os.path.exists(RUN_FILE), self._run_temps()), (None, False, []))
+
+    def test_f_a_first_run_marker_that_cannot_be_written_refuses_n_113(self) -> None:
+        from unittest import mock
+
+        def denied(_m: Marker) -> None:
+            raise PermissionError(errno.EACCES, "Permission denied")
+
+        with mock.patch.object(sys.modules[__name__], "write_marker", denied):
+            rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"ERROR 113 [1]: stopped at the first run: nothing moved, nothing in hand; cannot write the "
+                      f"first-run marker {MARKER_FILE}: Permission denied; next: the folder must be group-writable",
+                      self._flat(out))
+        self.assertEqual((read_marker(), os.path.exists(RUN_FILE)), (None, False))
+
+    def test_g_an_unreadable_marker_stays_and_the_g_speaks_over_a_first_run_marker(self) -> None:
+        mtime = self._unreadable("x", 300)
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        flat = self._flat(out)
+        self.assertIn("ERROR 116 [1]: stopped at the first run: #? may be in the mechanism; a marker, if any, is kept; "
+                      + self.FIRST, flat)
+        self.assertIn(' '.join(V23_READER_CHECK.split()), flat)
+        self.assertEqual((self._content(), os.stat(MARKER_FILE).st_mtime), ("x", mtime))
+        self.assertTrue(os.path.exists(RUN_FILE))
+
+    def test_h_a_marker_with_a_why_keeps_it_and_gets_looked(self) -> None:
+        self._marker(Marker(7, self.NOW - 300, "HAND", "-", 4242, why="lift-failed"))
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        flat = self._flat(out)
+        self.assertIn("ERROR 116 [1]: stopped at the first run: #7 must be taken out by hand", flat)
+        self.assertIn(' '.join(V23_READER_CHECK.split()), flat)
+        m = self._read()
+        self.assertEqual((m.why, m.looked), ("lift-failed", True))
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 105 [1]: stopped at the marker: #7 must be taken out by hand", out)
+        self.assertNotIn(self.REACHED, out)
+
+    def test_i_sign_and_reset_at_the_first_run_sends_nothing_then_runs(self) -> None:
+        rc, out = self._main(["reset", "--sign-and-reset"], FakeDev(bootloader=True))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 116 [1]: stopped at the first run", out)
+        self.assertEqual(self._writes(), [], out)
+        start = len(fakedev_log(scratch()))
+        rc, out = self._main(["reset", "--sign-and-reset"], FakeDev(bootloader=True))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self._writes(start), self._boot(0x04, 0x07, 0x07, 0x06), out)
+        m = self._read()
+        self.assertEqual((m.why, m.motion), ("first-run", "RESET"))
+        self.clock.now = m.since + 37
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 105 [1]: stopped at the marker: #? must be taken out by hand", out)
+        self.assertNotIn(self.REACHED, out)
+
+    def test_j_a_young_marker_refuses_first_and_status_and_unmount_create_nothing(self) -> None:
+        s = scratch()
+        line = self._marker(Marker(7, self.NOW - 30, "PLACE", "-", 99999999, motion="PLACE"))
+        until = local_time(self.NOW - 30 + PLACE_YOUNG_S)
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"ERROR 101 [1]: stopped at the marker: #7 may be in the mechanism; a marker, if any, is kept; "
+                      f"a motion may still run; next: wait until {until}", out)
+        self.assertEqual((self._content(), os.path.exists(RUN_FILE)), (line, False))
+        rc, out = self._main(["status"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"; wait until {until}", out)
+        self.assertEqual((self._content(), os.path.exists(RUN_FILE)), (line, False))
+        mp = os.path.join(s, "mnt")
+        with open(os.path.join(s, "mounted"), "w") as f:
+            f.write(mp + "\n")
+        rc, out = self._main(["unmount"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"marker {MARKER_FILE}: #7 since", out)
+        self.assertIn(f"diskutil unmount {mp}", calls(s))
+        self.assertEqual((self._content(), os.path.exists(RUN_FILE)), (line, False))
+        self.clock.now = self.NOW - 30 + 126
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        flat = self._flat(out)
+        self.assertIn(f"ERROR 116 [1]: stopped at the first run: #7 may be in the mechanism; a marker, if any, is "
+                      f"kept; first 2.4 command on this machine; next: {self.LIST}; then "
+                      f"{' '.join(V23_READER_CHECK.split())}; then (hopper empty", flat)
+        m = self._read()
+        self.assertEqual((m.why, m.looked, m.step), ("first-run", True, "PLACE"))
+
+    def test_k_an_ahead_marker_is_rewritten_or_refused_at_the_first_run(self) -> None:
+        line = self._marker(Marker(7, self.NOW + 10, "PLACE", "-", 99999999, motion="PLACE"))
+        rc, out = self._main(["status"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("is ahead of the clock", out)
+        self.assertEqual((self._content(), os.path.exists(RUN_FILE)), (line, False))
+        rc, out = self._main(["probe", "--raw", "000043000000"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 102 [1]", out)
+        self.assertEqual((self._content(), os.path.exists(RUN_FILE)), (line, False))
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("was ahead of the clock", out)
+        self.assertIn(f"ERROR 101 [1]: stopped at the marker: #7 may be in the mechanism; a marker, if any, is kept; "
+                      f"a motion may still run; next: wait until {local_time(self.NOW + PLACE_YOUNG_S)}", out)
+        self.assertEqual((self._read().since, os.path.exists(RUN_FILE)), (self.NOW, False))
+        self.clock.now = self.NOW + 126
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"ERROR 116 [1]: stopped at the first run: #7 may be in the mechanism; a marker, if any, is "
+                      f"kept; first 2.4 command on this machine; next: {self.LIST}", self._flat(out))
+
+    def test_l_run_is_created_0660_whatever_the_umask(self) -> None:
+        old = os.umask(0o022)
+        try:
+            rc, out = self._main(["load"], FakeDev())
+        finally:
+            os.umask(old)
+        self.assertEqual(rc, 1, out)
+        self._first_g(out)
+        self.assertEqual(os.stat(RUN_FILE).st_mode & 0o777, 0o660)
+        self.assertEqual(self._run_temps(), [])
+
+    def test_m_a_run_removed_before_lock_runs_open_refuses_089(self) -> None:
+        from unittest import mock
+        with open(RUN_FILE, "w"):
+            pass
+        real = os.open
+
+        def removing(path: str, flags: int, mode: int = 0o777) -> int:
+            if path == RUN_FILE:
+                os.unlink(RUN_FILE)
+            return real(path, flags, mode)
+
+        with mock.patch.object(os, "open", removing):
+            rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"ERROR 089 [1]: stopped at the run lock: nothing moved, nothing in hand; {RUN_FILE} was removed "
+                      f"while this verb opened it; next: the command again", out)
+        self.assertFalse(os.path.exists(RUN_FILE))
+
+    def test_n_a_temp_files_flock_that_fails_refuses_090(self) -> None:
+        from unittest import mock
+        real = fcntl.flock
+
+        def nolock(fd: int, op: int) -> None:
+            if not os.path.exists(RUN_FILE):
+                raise OSError(errno.ENOLCK, "No locks available")
+            real(fd, op)
+
+        with mock.patch.object(fcntl, "flock", nolock):
+            rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 090 [1]: stopped at the run lock: nothing moved, nothing in hand; cannot lock ", out)
+        self.assertIn(": No locks available", out)
+        self.assertEqual((os.path.exists(RUN_FILE), self._run_temps()), (False, []))
+        self.assertFalse(self._read().looked)
+
+    def test_o_another_first_commands_run_is_opened_as_built(self) -> None:
+        from unittest import mock
+        real = os.link
+
+        def other_first(src: str, dst: str) -> None:
+            if dst != RUN_FILE:
+                return real(src, dst)
+            with open(RUN_FILE, "w"):
+                pass
+            raise FileExistsError(errno.EEXIST, "File exists")
+
+        with mock.patch.object(os, "link", other_first):
+            rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self._first_g(out)
+        self.assertEqual(self._run_temps(), [])
+        self.assertTrue(self._read().looked)
+
+    def test_p_run_appears_already_locked(self) -> None:
+        from unittest import mock
+        real = os.link
+        seen: list[str] = []
+
+        def link_then_try(src: str, dst: str) -> None:
+            real(src, dst)
+            if dst == RUN_FILE:
+                fd = os.open(RUN_FILE, os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    seen.append("locked")
+                except BlockingIOError:
+                    seen.append("blocked")
+                finally:
+                    os.close(fd)
+
+        with mock.patch.object(os, "link", link_then_try):
+            rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self._first_g(out)
+        self.assertEqual(seen, ["blocked"])
+
+    def test_q_a_create_that_fails_refuses_114(self) -> None:
+        from unittest import mock
+        real = tempfile.mkstemp
+
+        def denied(*a: Any, **kw: Any) -> tuple[int, str]:
+            if kw.get("prefix") == ".run.":
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return cast(tuple[int, str], real(*a, **kw))
+
+        with mock.patch.object(tempfile, "mkstemp", denied):
+            rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        flat = self._flat(out)
+        self.assertIn(f"ERROR 114 [1]: stopped at the run lock: nothing moved, nothing in hand; cannot create a file "
+                      f"in {os.path.dirname(RUN_FILE)}: Permission denied; next: the folder must be group-writable",
+                      flat)
+        self.assertEqual(os.path.exists(RUN_FILE), False)
+        self.assertFalse(self._read().looked)
+
+    def test_r_a_link_that_fails_refuses_115(self) -> None:
+        from unittest import mock
+
+        def nolink(_src: str, _dst: str) -> None:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+
+        with mock.patch.object(os, "link", nolink):
+            rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        flat = self._flat(out)
+        self.assertIn("ERROR 115 [1]: stopped at the run lock: nothing moved, nothing in hand; cannot link ", flat)
+        self.assertIn(f"to {RUN_FILE}: Operation not permitted; next: the folder must be on APFS or HFS+", flat)
+        self.assertEqual((os.path.exists(RUN_FILE), self._run_temps()), (False, []))
+        self.assertFalse(self._read().looked)
+
+    def test_s_beside_a_holder_of_the_other_first_commands_run_087(self) -> None:
+        from unittest import mock
+        fds: list[int] = []
+
+        def held_first(_src: str, _dst: str) -> None:
+            fd = os.open(RUN_FILE, os.O_RDWR | os.O_CREAT, 0o660)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            fds.append(fd)
+            raise FileExistsError(errno.EEXIST, "File exists")
+
+        try:
+            with mock.patch.object(os, "link", held_first):
+                rc, out = self._main(["load"], FakeDev())
+        finally:
+            for fd in fds:
+                os.close(fd)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 087 [1]", out)
+        self.assertNotIn("ERROR 116", out)
+        m = self._read()
+        self.assertEqual((m.why, m.looked), ("first-run", False))
+
+    def test_t_a_reader_its_parent_left_refuses_at_the_first_run(self) -> None:
+        s = scratch()
+        reader = self._spawn("/bin/sleep", "30")
+        with open(CMD_CHILD_PID_FILE, "w") as f:
+            f.write(str(reader.pid))
+        rc, out = TestLiveness._real(["load"], FakeDev())   # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"ERROR 097 [1]: stopped at the reader check: nothing moved, nothing in hand; a reader (group "
+                      f"{reader.pid}, user {self.ME}) still reads the disc", out)
+        self.assertNotIn("ERROR 116", out)
+        m = self._read()
+        self.assertEqual((m.why, m.looked), ("first-run", False))
+        self.assertTrue(os.path.exists(RUN_FILE))
+        os.unlink(RUN_FILE)
+        with open(os.path.join(s, "mounted"), "w") as f:
+            f.write(os.path.join(s, "mnt") + "\n")
+        rc, out = TestLiveness._real(["unmount"])   # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 097 [1]", out)
+        self.assertEqual([c for c in calls(s) if c.startswith("diskutil unmount")], [])
+        self.assertFalse(os.path.exists(RUN_FILE))
+
+    def test_u_a_live_v23_run_refuses_096_at_the_first_run(self) -> None:
+        fake = write_fake_tool(scratch(), "my-nimbie", "sleep 30\n")
+        child = self._spawn("/bin/dash", fake)
+        with open(STATUS_FILE, "w") as f:
+            f.write(f"mode=batch\nstate=running\npid={child.pid}\ndisc_nr=3\ncurrent=reading\n")
+        self._ps_ax()
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 096 [1]", out)
+        self.assertIn(" ".join(V23_STOP_TEXT.split()), self._flat(out))
+        self.assertNotIn("ERROR 116", out)
+        m = self._read()
+        self.assertEqual((m.why, m.looked), ("first-run", False))
+
+    def test_v_the_first_run_g_names_the_status_files_command(self) -> None:
+        with open(STATUS_FILE, "w") as f:
+            f.write("mode=next\nstate=ejecting\npid=99999999\ncommand=sleep 1\n")
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"{self.FIRST.partition('; next:')[0]} (its status file names the reader's command: "
+                      f"'sleep 1'); next:", self._flat(out))
+
+    def test_w_lock_run_opens_no_run_after_create_run(self) -> None:
+        from unittest import mock
+        real = os.open
+        opened: list[str] = []
+
+        def counted(path: str, flags: int, mode: int = 0o777) -> int:
+            if path == RUN_FILE:
+                opened.append(path)
+            return real(path, flags, mode)
+
+        with mock.patch.object(os, "open", counted):
+            rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self._first_g(out)
+        self.assertEqual(opened, [])
+
+    PY: Final = "4242 1 other /usr/bin/python3 -u /x/my-nimbie.py load"
+
+    def test_x_another_my_nimbie_process_refuses_112(self) -> None:
+        self._ps_ax(self.PY, "4243 1 other tail -f /x/my-nimbie/status-log.json")
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        flat = self._flat(out)
+        self.assertIn("ERROR 112 [1]: stopped at the process check: nothing moved, nothing in hand; my-nimbie runs: "
+                      "4242 other '/usr/bin/python3 -u /x/my-nimbie.py load'; next: wait for it to end, or end it", flat)
+        self.assertIn(" ".join(V23_STOP_TEXT.split()), flat)
+        self.assertIn("a `monitor` or a 2.4 verb: as its user, `kill -INT` on its pid", flat)
+        self.assertIn("deleted by hand", flat)
+        self.assertNotIn("4243", out)
+        for x in ("<", "a stopped one (Ctrl-Z)", "each), as its user"):
+            self.assertNotIn(x, out)
+        self.assertEqual((read_marker(), os.path.exists(RUN_FILE)), (None, False))
+        self._ps_ax(self.PY, "4246 1 tests /bin/dash /y/my-nimbie monitor")
+        rc, out = self._main(["load"], FakeDev())
+        self.assertIn("my-nimbie runs: 4242 other", out)
+        self.assertIn("my-nimbie runs: 4246 tests '/bin/dash /y/my-nimbie monitor'", out)
+        self.assertEqual(out.count("wait for it to end, or end it"), 1, out)
+        rc, out = self._main(["status"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("USB look skipped: the first run: a my-nimbie process runs", out)
+        self.assertIn("my-nimbie runs: 4242 other", out)
+        self.assertEqual((read_marker(), os.path.exists(RUN_FILE)), (None, False))
+
+    def test_y_a_command_is_printed_as_its_repr(self) -> None:
+        self._ps_ax(self.PY + " \x1b[2J")
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("load \\x1b[2J'", out)
+        self.assertNotIn("\x1b", out)
+        self._ps_ax()
+        rc, out = self._main(["load"], FakeDev())
+        self._first_g(out)
+
+    def test_z_this_process_its_parents_and_other_commands_are_no_other_run(self) -> None:
+        for line in (f"{os.getpid()} {os.getppid()} {self.ME} /usr/bin/python3 /x/my-nimbie.py --run-tests",
+                     f"{os.getppid()} 1 {self.ME} /bin/sh -c my-nimbie load",
+                     "4243 1 other tail -f /x/my-nimbie/status-log.json"):
+            new_scratch()
+            os.unlink(RUN_FILE)
+            self._ps_ax(line)
+            rc, out = self._main(["load"], FakeDev())
+            self.assertNotIn("ERROR 112", out, line)
+            self._first_g(out)
+        new_scratch()
+        os.unlink(RUN_FILE)
+        self._ps_ax("4245 1 other /usr/bin/python3 -W ignore /x/my-nimbie.py load")
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 112 [1]", out)
+        self.assertIn("my-nimbie runs: 4245 other", out)
+
+    def test_za_a_ps_that_fails_refuses_and_status_skips(self) -> None:
+        write_fake_tool(scratch(), "ps", 'echo "ps: error"; exit 1\n')
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 092 [1]", out)
+        self.assertIn("ps failed", out)
+        self.assertFalse(os.path.exists(RUN_FILE))
+        rc, out = self._main(["status"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("USB look skipped: ps failed: rc 1, ps: error", out)
+        self.assertNotIn("ERROR 09", out)
+        self.assertEqual((read_marker(), os.path.exists(RUN_FILE)), (None, False))
+
+    def test_zb_debug_logs_only_the_lines_that_pass_the_test(self) -> None:
+        import contextlib, io
+        global debug
+        self._ps_ax(self.PY, "4243 1 other tail -f /x/my-nimbie/status-log.json")
+        log = io.StringIO()
+        debug = True
+        try:
+            with contextlib.redirect_stderr(log):
+                lines = other_runs()
+        finally:
+            debug = False
+        self.assertEqual(lines, ["my-nimbie runs: 4242 other '/usr/bin/python3 -u /x/my-nimbie.py load'"])
+        mine = [x for x in log.getvalue().splitlines() if "other_runs:" in x]
+        self.assertEqual(len(mine), 2, log.getvalue())
+        self.assertIn("my-nimbie runs: 4242 other", mine[0])
+        self.assertIn("1 other my-nimbie process(es)", mine[1])
+        self.assertNotIn("status-log.json", log.getvalue())
+
+    def test_zc_unmount_never_forces(self) -> None:
+        s = scratch()
+        mp = os.path.join(s, "mnt")
+        write_fake_tool(s, "diskutil", self.DISSENTED)
+        for _ in ("at the first run", "after it"):
+            with open(os.path.join(s, "mounted"), "w") as f:
+                f.write(mp + "\n")
+            rc, out = self._main(["unmount"])
+            self.assertEqual(rc, 1, out)
+            flat = self._flat(out)
+            self.assertIn("ERROR 039 [1]", flat)
+            self.assertIn(" ".join(V23_READER_CHECK.split()), flat)
+            self.assertIn(f"when none is listed: `diskutil unmount force {mp}`, as your own act", flat)
+            self.assertNotIn("Try: diskutil unmount force", out)
+            self.assertEqual([c for c in calls(s) if "unmount force" in c], [])
+            with open(RUN_FILE, "w"):
+                pass
+        import contextlib, io
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(unmount_disc(mp))
+        self.assertIn(f"diskutil unmount force {mp}", calls(s))
+
+    # the crashed run: `run` present, no marker, an unfinished status file
+    EJECTING: Final = "mode=next\nstate=ejecting\npid=99999999\ndisc_nr=3\ncurrent=ejecting\n"
+
+    @staticmethod
+    def _status(text: str) -> str:
+        with open(STATUS_FILE, "w") as f:
+            f.write(text)
+        return text
+
+    def _crashed_g(self, out: str) -> None:
+        flat = self._flat(out)
+        self.assertIn("ERROR 117 [1]: stopped at the marker: #? must be taken out by hand; a HAND marker is kept; an "
+                      "earlier run ended unfinished and may have stopped mid-motion", flat)
+        self.assertIn("; next: a disc may be half lifted", flat)
+        self.assertIn(f"then {' '.join(V23_READER_CHECK.split())}; then (hopper empty", flat)
+        self.assertNotIn(self.REACHED, out)
+
+    def test_zd_a_crashed_run_asks_the_look_once(self) -> None:
+        with open(RUN_FILE, "w"):
+            pass
+        text = self._status(self.EJECTING)
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self._crashed_g(out)
+        m = self._read()
+        self.assertEqual((m.nr, m.step, m.why, m.looked), (None, "HAND", "crashed", True))
+        with open(STATUS_FILE) as f:
+            self.assertEqual(f.read(), text)
+        line = self._content()
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 105 [1]: stopped at the marker: #? must be taken out by hand", out)
+        self.assertNotIn(self.REACHED, out)
+        self.assertEqual(self._content(), line)
+
+    def test_ze_the_crashed_runs_writes_that_fail(self) -> None:
+        from unittest import mock
+        with open(RUN_FILE, "w"):
+            pass
+        self._status(self.EJECTING)
+        real = write_marker
+
+        def no_looked(m: Marker) -> None:
+            if m.looked:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real(m)
+
+        with mock.patch.object(sys.modules[__name__], "write_marker", no_looked):
+            rc, out = self._main(["load"], FakeDev())
+        self.assertIn("mid-motion (the marker write failed: No space left on device); next:", self._flat(out))
+        m = self._read()
+        self.assertEqual((m.why, m.looked), ("crashed", False))
+        os.unlink(MARKER_FILE)
+
+        def full(_m: Marker) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with mock.patch.object(sys.modules[__name__], "write_marker", full):
+            rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 118 [1]: stopped at the marker: #? must be taken out by hand", out)
+        self.assertIn("(the marker write failed: No space left on device)", out)
+        self.assertIsNone(read_marker())
+
+    def test_zf_a_status_file_with_markers_yes_is_a_24_runs(self) -> None:
+        s = scratch()
+        with open(RUN_FILE, "w"):
+            pass
+        self._status(self.EJECTING + "markers=yes\n")
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn(self.REACHED, out)
+        self.assertIsNone(read_marker())
+        fake = write_fake_tool(s, "my-nimbie", "sleep 30\n")
+        child = self._spawn("/bin/dash", fake)
+        self._status(f"mode=batch\nstate=running\npid={child.pid}\nmarkers=yes\n")
+        rc, out = self._main(["load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("v2.3", out)
+        self.assertIn(self.REACHED, out)
+        self.assertEqual([c for c in calls(s) if c.startswith("ps ") and str(child.pid) in c], [])
+
+    def test_zg_the_crashed_g_names_the_command_status_dry_and_sign_and_reset(self) -> None:
+        with open(RUN_FILE, "w"):
+            pass
+        self._status(self.EJECTING + "command=sleep 1\n")
+        rc, out = self._main(["status"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("CRASHED", out)
+        self.assertIsNone(read_marker())
+        rc, out = self._main(["--dry", "load"], FakeDev())
+        self.assertEqual(rc, 1, out)
+        self._crashed_g(out)
+        self.assertIn("mid-motion (its status file names the reader's command: 'sleep 1'); next:", self._flat(out))
+        self.assertIsNone(read_marker())
+        start = len(fakedev_log(scratch()))   # status's own look wrote GET_STATE
+        rc, out = self._main(["reset", "--sign-and-reset"], FakeDev(bootloader=True))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 117 [1]", out)
+        self.assertEqual(self._writes(start), [], out)
+        start = len(fakedev_log(scratch()))
+        rc, out = self._main(["reset", "--sign-and-reset"], FakeDev(bootloader=True))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self._writes(start), self._boot(0x04, 0x07, 0x07, 0x06), out)
 
 
 class TestNoVenvNeeded(unittest.TestCase):
@@ -11736,7 +12766,8 @@ class TestDebugCalls(unittest.TestCase):
                     "stop_collector",
                     "check_write", "NimbieDevice._send_command",
                     "write_marker", "remove_marker",
-                    "lock_run", "held_content", "v23_run", "live_reader", "first_state")
+                    "lock_run", "held_content", "v23_run", "live_reader", "first_state",
+                    "create_run", "marker_age", "status_command", "other_runs")
 
     def test_each_listed_unit_calls_dbg(self) -> None:
         import ast
@@ -13115,15 +14146,20 @@ def _main() -> None:
 
     # The run lock (lock_run), held from here to the end of the dispatch, and
     # the one refusal rule: beside a live run (2.4 or v2.3) a verb refuses and
-    # status skips its USB look; beside a reader a mover and unmount refuse
+    # status skips its USB look; beside a reader a mover and unmount refuse.
+    # No `run`: the first run (first_run), which creates it, or for status and
+    # unmount goes on unlocked
     skip = folder_skip
     live: Live | None = None
     verb = lock_verb(args)
     try:
         if skip is None and verb in LOCK_EX_VERBS | LOCK_SH_VERBS:
-            skip, live = live_check(verb)   # a refusal once the lock is held lets it go: the finally
-            if skip is None:   # the marker rules, before USB: status gets the reason it skips its look
-                skip = marker_rules(verb)
+            if not os.path.lexists(RUN_FILE):
+                skip = first_run(verb)   # every verb but status and unmount stops in it
+            else:
+                skip, live = live_check(verb)   # a refusal once the lock is held lets it go: the finally
+                if skip is None:   # the marker rules, before USB: status gets the reason it skips its look
+                    skip = marker_rules(verb)
 
         # Unmount command: no USB needed
         if args.command == "unmount":

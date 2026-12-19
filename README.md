@@ -134,6 +134,20 @@ file is in the old user folder, and its group was the dead run's. A live v2.3 `b
 or `next` refuses every 2.4 verb that opens USB with ERROR 096, naming how to stop
 it; `status` prints its status file and skips its USB look.
 
+The first 2.4 command on a machine (no `run` in the shared folder yet) refuses with
+ERROR 112 while `ps` shows a my-nimbie process of any user, each one listed with how
+to end it; then it refuses itself before USB with ERROR 116 and asks the look, with
+the reader check above: do what it names, then the command again. `status` and
+`unmount` before it record nothing. `unmount` never forces: refused (ERROR 039), it
+names the reader check, then `diskutil unmount force <mount point>` as your own act.
+A v2.3 run that ended unfinished (its status file not finished, its process gone)
+makes the next verb that moves ask the look once (ERROR 117). Another user's v2.3 run
+started after the first 2.4 command is seen only through ERROR 022 (2.4 reads only
+the invoking user's status file). A hand verb of an older copy (v2.3's `load`,
+`eject`, `reject`, `reset`: no status file, no marker) is seen by the process check
+only while it runs, so one that ended or died mid-motion after the first 2.4 command
+is seen by nothing: look at the mechanism before the next command.
+
 ---
 
 ## Quick Start
@@ -1539,7 +1553,8 @@ macOS Finder (via loginwindow) holds optical volumes and can veto unmount
 requests. The batch crashed mid-accept sequence.
 
 **Fix:** `unmount_disc()` now retries with `diskutil unmount force <path>` when
-the error contains "dissented" or "failed to unmount". Force unmount overrides
+the error contains "dissented" or "failed to unmount" (for `eject` and the batch,
+after their own reader ended; `unmount` never forces). Force unmount overrides
 the loginwindow veto. Confirmed working on subsequent discs.
 
 ---
