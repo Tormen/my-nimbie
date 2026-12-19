@@ -414,6 +414,129 @@ and Acronova's BS Utility Windows application.
 | USB standard | USB 2.0 / 3.0 |
 | Interface class | 0 (Reserved / vendor-specific) |
 
+### LED Indicators (label on the device)
+
+Source: photo of the device's own label, P/N `749-NT21-1P02-1`, taken 2026-12-18,
+stored as `,archive/nimbie-led-indicators-label.webp`. Legend on the label:
+○ on, ● off, ◉ flashing. Four LEDs per row; the label is printed rotated, and the
+order below (LED 1 … LED 4) is read from the photo bottom to top.
+
+The four LEDs sit in a row on the top panel, with a small printed name above each.
+Read right to left in the webcam picture `,archive/nimbie-led-panel-camera-view.webp`
+(2026-12-18 22:57, named by the owner from the device): **ERROR, LINK, USB3.0,
+READY**. Taken as LED 1 … LED 4, this agrees with the label table below (a flashing
+LED 1 is the error rows; LED 3 is on in exactly the USB 3.0 rows). Three rows
+were observed on the powered device (below).
+
+| LED 1 | LED 2 | LED 3 | LED 4 | Meaning (label text) |
+|-------|-------|-------|-------|----------------------|
+| ● | ◉ | ● | ◉ | Initialization in progress… |
+| ● | ○ | ○ | ○ | USB 3.0/SuperSpeed connection established (discs in loader) |
+| ● | ○ | ○ | ◉ | USB 3.0/SuperSpeed connection established (disc-loader empty) |
+| ● | ○ | ● | ○ | USB 2.0/Hi-speed connection established (discs in loader) |
+| ● | ○ | ● | ◉ | USB 2.0/Hi-speed connection established (disc-loader empty) |
+| ● | ● | ● | ○ | USB connection NOT detected (discs in loader) |
+| ● | ● | ● | ◉ | USB connection NOT detected (disc-loader empty) |
+| ◉ | ● | ● | ● | Hardware error (no USB connection) |
+| ◉ | ○ | ○ | ● | Hardware error (USB 3.0/SuperSpeed connection) |
+| ◉ | ○ | ● | ● | Hardware error (USB 2.0/Hi-speed connection) |
+
+What follows from it, with the names above: ERROR flashing is a hardware error;
+LINK on is a USB connection (flashing: initialization); USB3.0 on is SuperSpeed,
+off with LINK on is USB 2.0; READY reports the loader (on: discs in loader,
+flashing: empty).
+
+### LED observations on the powered device
+
+Sources: two webcam recordings of the LED panel, 960x720 at 15 fps, one frame
+checked per LED per 0.2 s (lit = brightness above 200 of 255), hopper empty, no
+disc.
+
+#### 2026-12-18 23:03  #FROM:webcam recording 23:03:10, 90 s (USB cable not plugged in)
+
+- Power on at 23:03:20.6: LINK and READY flash alternately (period 0.8 s, half a
+  period apart) for about 8.5 s. This is the label's "Initialization" row (● ◉ ● ◉).
+- Then LINK goes dark and READY keeps flashing at the same period until the end of
+  the recording. USB3.0 and ERROR stay dark. This is the label's "USB connection NOT
+  detected (disc-loader empty)" row (● ● ● ◉). `my-nimbie status` then fails with
+  ERROR 021, the device is not on the USB bus.
+
+#### 2026-12-18 23:07  #FROM:webcam recording 23:06:57, 75 s (USB cable plugged in)
+
+- Before the power-off (23:06:57 to 23:07:37): USB3.0 and LINK on, READY flashing
+  (period 0.8 s), ERROR dark. This is the label's "USB 3.0/SuperSpeed connection
+  established (disc-loader empty)" row (● ○ ○ ◉). `my-nimbie status` reads "Idle,
+  hopper empty".
+- Power off at 23:07:37: all four LEDs dark within one 0.2 s step.
+- Power on at 23:07:44.6 (a finger snap marks it in the sound, 47.1 s into the file):
+  LINK and READY flash alternately for about 8 s; LINK goes steady at 23:07:52.6 and
+  USB3.0 goes on at 23:07:53.8, 1.2 s later. READY keeps flashing.
+- ERROR was never lit in either recording.
+
+### Observations with an empty machine (2026-12-18)
+
+#### 2026-12-18 23:14 to 23:28  #FROM:11 filmed runs, no disc in hopper, tray or gripper
+
+Each run: one command at a time, filmed (video, sound, LEDs), every USB packet logged
+with its epoch. The device stayed on USB and ERROR never lit.
+
+- **Nothing in the loader moved** for `load`, `eject`, `reject` or the raw `PLACE_DISC`
+  (`52 01`), `ACCEPT` (`52 02`), `REJECT` (`52 03`): no sound, no change of the
+  diagnostics counters (Supply-N 208, Pick-N 183, Release-N 173, all `-E` counters
+  10/10/0/0). The only motion was the drive's own tray, moved by the tool through
+  `drutil` (open about 2 s, close audible about 1.2 s after the command).
+- **State string** read `{0000001xx}` idle and `{0000011xx}` tray out: seven digits
+  followed by `xx`. The unknown bits 0, 2 and 6 never changed without a disc.
+- **Replies with nothing in the machine:** `PLACE_DISC` gives `AT+S14` (hopper empty),
+  also with the tray closed. `LIFT_DISC` (`47 01`) gives `AT+S10` with the tray
+  closed and `AT+S00` with it open. `ACCEPT` and `REJECT` give `AT+S03` open or
+  closed (here: nothing lifted). `4a 00` gives `AT+E09`.
+- **The tray bit reads closed before the tray has finished closing:** `tray_out=0`
+  read 0.7 s after the close started, the closing thump 1.2 s after it.
+- **READY goes dark while a reply is waiting to be read**, even after a read-only
+  `GET_STATE`; it relights within about 0.1 s of the read. Its normal blink is
+  about 0.43 s on, 0.37 s off.
+- **`OL-Timer`** rose 2379 (23:14:40), 2389 (23:24:25), 2392 (23:27:45): about 60 s
+  per unit. Inference: powered-on minutes since the switch-on at 23:07.
+- **Camera sync:** avfoundation stamps the first frame 0.067 s and the rest with the
+  host clock, so ffmpeg drops the sound unless `-use_wallclock_as_timestamps 1`
+  and `-r 15` are given.
+
+#### 2026-12-19 00:48 to 00:58  #FROM:5 filmed runs with one unread disc (hopper, then tray, gripper, accept bin)
+
+Packets are `00 00 CMD PARAM 00 00 00 00`; video times are good to about 0.5 s.
+
+- **One disc in the hopper, tray closed:** `GET_STATE` reads `{0100001xx}`. Only bit 1
+  differs from idle: bit 1 is "disc in hopper". READY is steady on (the label's
+  `● ○ ○ ○` row, seen for the first time).
+- **`PLACE_DISC` (`52 01`) sent without reading the reply, then `GET_STATE`:** the device
+  held the `GET_STATE` reply for 12.1 s and released it together with `AT+S07`
+  (`{0001011xx}`: disc on tray, tray out). The video shows the disc dropping onto the
+  tray about 3 s before `AT+S07` arrived. Bit 3 is "disc on tray". `AT+S07` is a
+  dependable "landed" event, and a `GET_STATE` sent during the drop blocks until then.
+- **`LIFT_DISC` (`47 01`) straight after `PLACE_DISC`** (no tray close and reopen between)
+  answered `AT+S12` ("tray already has a disc") 1.5 s later, yet the video shows the
+  disc lifted off the tray. The state then read `{0000011xx}`: **bit 4 (disc lifted)
+  stayed 0 with the disc in the gripper**; it never read 1 in this round. Inference,
+  not tested: the firmware expects the tray to close and reopen between placing and
+  lifting.
+- **`ACCEPT` (`52 02`) after closing the tray** (`eject --force`): replied `OK`, then
+  `AT+O` 1.4 s later, with mechanism sound and the disc leaving the view within about
+  1.5 s; the disc ended in the accept bin. Together with the empty-machine runs:
+  `ACCEPT` answers `AT+O` when the gripper held a disc and `AT+S03` when it did not,
+  which works as an "is a disc in the gripper" check even when bit 4 reads 0.
+- Bits 0, 2 and 6 never changed (bit 6 always 1). The device stayed on USB throughout
+  and ERROR never lit.
+
+### Output bins (owner's report, 2026-12-19)
+
+- **Success (accept) slot:** in front of the machine. Room for 25 discs in the owner's
+  container; about 100 if the machine is raised.
+- **Reject slot:** below the machine. Room for about 20 discs at most (an estimate, not
+  measured).
+- Whether the device can tell that a bin is missing or full is not known (`AT+S08`,
+  "output bin not attached properly", is the only bin-related code seen).
+
 ### Endpoint Configuration
 
 The device uses interrupt transfer endpoints (not control transfers):
@@ -868,6 +991,48 @@ engineering section below: [BS Utility (Windows) — Reverse Engineering](#bs-ut
 | Stored at | `,archive/BSUtility/BSUtility_3_0_0_1.exe` |
 | Format | PE32 executable (GUI) Intel 80386, stripped to external PDB, for MS Windows |
 
+### Second pass with Ghidra (2026-12-19)
+
+#### 2026-12-19 01:30  #FROM:`,archive/BSUtility/BSUtility_3_0_0_1.exe` (Ghidra 12.2 headless, Apple objdump)
+
+Corrections to the sections below, from the disassembly:
+
+- **Not a Delphi program but Borland C++Builder** (VCL underneath): the string
+  `Borland C++ - Copyright 2002 Borland Corporation` at VA 0x493000, exports such as
+  `@@Nbthread@Initialize`, linker 5.0, `borlndmm`. Internal string `BS DTX 3.0.0.1 Build
+  Date: 2016-11-10` (VA 0x4936cb). Units: Unit1, Nk50vthread, Nk50ythread, Cd20thread,
+  Xbthread, Nbthread, Unit2, Device. One 22-entry command table (VA 0x4979dc for the NB
+  copy) serves all of them; the NB thread handles NB11 (PID_0923) and NB21 (PID_0945).
+- **No HID.** The program opens the device through SETUPAPI with the interface GUID
+  `{a5dcbf10-6530-11d2-901f-00c04fb951ed}`, reading `...\PIPE00` and writing `...\PIPE01`
+  (the layout of the Windows BulkUSB sample driver; inference: a vendor kernel driver),
+  synchronous, no timeout of its own.
+- **`AT+I00` and `AT+I99` are log labels**, not responses: the program labels packets as
+  `AT+<char cmd[2]><hex cmd[3]>`, so `49 00` is `AT+I00` and `49 99` is `AT+I99`.
+- **New commands:** `3F 00` ("Get device information", the only error query the vendor
+  has; sent at every test start and after every `AT+E`; reply token 2 names the model,
+  e.g. NK50Y) and `49 01 <aa> <aa+7>` (EEPROM read, aa = 0x00 to 0x78 in steps of 8, 16
+  reads of 8 bytes, sent at every test start). Neither was sent by us yet.
+- **`52 03` (REJECT) is not in the vendor's table and is never sent by it.** The vendor
+  has `52 02` ACCEPT, `52 01` PLACE, `47 01` LIFT, `52 99` (recovery after `AT+S12` on
+  LIFT: close tray, `52 99`, open tray, LIFT again), `52 90` (drop from the input bin with
+  no drive tray under it; inference), `47 99` (XB models only).
+- **Not in the binary at all:** `4A`, `55`, `56`, any firmware or bootloader code, and the
+  strings `AT+S00`, `AT+S03`, `AT+S10`, `AT+S14`, `AT+E09`. Known AT+ strings: `AT+?`,
+  `AT+E`, `AT+I00`, `AT+I99`, `AT+O`, `AT+S01`, `AT+S07`, `AT+S08`, `AT+S12`.
+- **State string:** the parser expects `"OK;{.........}"` (nine characters between braces).
+  The NB code reads only bit 1 (disc in input bin) and bit 5 (tray out); bits 0, 2, 3, 4, 6,
+  7, 8 are never read.
+- **Reply rule:** the central sender re-sends a command after 100 ms unless the joined reply
+  holds both `OK` and `AT+`; the result is the first packet containing `AT+`; success is
+  `AT+O` (PLACE also `AT+S07`). An `AT+E` reply raises Retry/Cancel and the retry sends
+  `3F` instead of the motion command; the digits after `AT+E` are never parsed.
+- **Timing:** no `Sleep()`; waits are 100 ms (resend and drive discovery), 500 ms (between
+  passes, tray polls), 1500 ms (after closing a tray found open). Tray open or close: SCSI
+  command (`1E` allow removal then `1B` eject / load), then up to 21 polls of 500 ms.
+- **The drive is found** by ejecting each candidate and polling GET_STATE every 100 ms until
+  tray_out reads 1 three times in a row, then closing it.
+
 ### Binary Identity
 
 ```text
@@ -1241,6 +1406,9 @@ the loginwindow veto. Confirmed working on subsequent discs.
 ### ERROR LED State — Not Yet Readable (2026-03-30)
 
 **Status:** OPEN
+
+The label's table (see "LED Indicators") says a flashing LED 1 is the hardware
+error state; whether `GET_STATE` carries it is what is open here.
 
 The Nimbie ERROR LED turns on when the cam ring jams (PLACE_DISC fails). We
 confirmed this on 2026-03-30 (retainer wheel stuck, disc #346). `my-nimbie status`
