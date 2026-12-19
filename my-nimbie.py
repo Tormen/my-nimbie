@@ -1740,6 +1740,8 @@ def usb_dev_reset(dev: UsbDevice) -> None:
 
 
 def usb_release(dev: UsbDevice, interface: int) -> None:
+    if _blocked_unless_fake(dev, "usb_release"):
+        return
     import usb.util  # pyright: ignore[reportMissingTypeStubs] -- typed by the Protocols above
     usb.util.release_interface(dev, interface)  # pyright: ignore[reportUnknownMemberType] -- pyusb is unannotated; the Protocols above state its types
 
@@ -7592,6 +7594,28 @@ class TestPoison(unittest.TestCase):
         with open(path, "w") as f:
             f.write(re.sub(r"(?m)^    default =.*$", "    default =", text))
         self.assertEqual(load_config(path).get("target_dirs", "default"), "")
+
+
+class TestUsbRelease(unittest.TestCase):
+    """In test mode usb_release never reaches pyusb: a FakeDev's disconnect raised
+    in pyusb's release_interface and was caught, which hid whether pyusb ran."""
+
+    def test_a_fakedev_is_released_without_pyusb_anything_else_is_blocked(self) -> None:
+        import types
+        from unittest import mock
+        calls: list[str] = []
+        util, usb = types.ModuleType("usb.util"), types.ModuleType("usb")
+
+        def release_interface(*_args: object) -> None:
+            calls.append("release_interface")
+        setattr(util, "release_interface", release_interface)
+        setattr(usb, "util", util)
+        with mock.patch.dict(sys.modules, {"usb": usb, "usb.util": util}):
+            usb_release(FakeDev(), 0)
+            self.assertEqual(calls, [])
+            with self.assertRaises(DeviceBlocked):
+                usb_release(cast(UsbDevice, object()), 0)
+        self.assertEqual(calls, [])
 
 
 class TestChildEnv(unittest.TestCase):
