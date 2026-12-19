@@ -848,8 +848,9 @@ Packets are `00 00 CMD PARAM 00 00 00 00`; video times are good to about 0.5 s.
 
 - **Success (accept) slot:** in front of the machine. Room for 25 discs in the owner's
   container; about 100 if the machine is raised.
-- **Reject slot:** below the machine. Room for about 20 discs at most (an estimate, not
-  measured).
+- **Reject slot:** below the machine. 18 discs fit, with about 2 cm of air left to the
+  underside of the machine (measured by the owner, 2026-12-20). It can block earlier,
+  depending on how the discs land.
 - Whether the device can tell that a bin is missing or full is not known (`AT+S08`,
   "output bin not attached properly", is the only bin-related code seen).
 
