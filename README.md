@@ -844,15 +844,19 @@ Packets are `00 00 CMD PARAM 00 00 00 00`; video times are good to about 0.5 s.
 - Bits 0, 2 and 6 never changed (bit 6 always 1). The device stayed on USB throughout
   and ERROR never lit.
 
-### Output bins (owner's report, 2026-12-19)
+### Output bins (owner's report, 2026-12-19 and 2026-12-20)
 
-- **Success (accept) slot:** in front of the machine. Room for 25 discs in the owner's
-  container; about 100 if the machine is raised.
-- **Reject slot:** below the machine. 18 discs fit, with about 2 cm of air left to the
-  underside of the machine (measured by the owner, 2026-12-20). It can block earlier,
-  depending on how the discs land.
-- Whether the device can tell that a bin is missing or full is not known (`AT+S08`,
-  "output bin not attached properly", is the only bin-related code seen).
+- **Success (accept) slot:** in front of the machine. The owner places a DVD spindle lid
+  there. A firmer foam template that came with the Nimbie positions it: two holes take
+  the machine's two front feet, and a round cutout holds the spindle. It holds 25 discs
+  in the owner's container; about 100 if the machine is raised.
+- **Reject slot:** there is no bin. The machine stands on four feet, each 4-5 cm high,
+  and a rejected disc falls through the air onto the surface below. 18 discs fit, with
+  about 2 cm of air left to the underside of the machine (measured by the owner,
+  2026-12-20). It can block earlier, depending on how the discs land.
+- Neither place has a sensor known to the device: the reject place is air, and for the
+  accept place none is known. `AT+S08` ("output bin not attached properly", the vendor
+  program's text, meaning on the NB21 unknown) is the only bin-related code seen.
 
 ### Endpoint Configuration
 
