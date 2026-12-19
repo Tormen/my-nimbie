@@ -1356,6 +1356,14 @@ def refuse_run(verb: str, r: RunRefusal) -> str:
     stop("090", "the run lock", Place("N", next=r.next), r.evidence)
 
 
+# The one spelling of every next that sends a person to check-gripper. A lit or
+# flashing ERROR may be a cam-ring jam (README "ERROR LED State — Not Yet
+# Readable"), and what check-gripper's ACCEPT does to a jammed ring is not observed:
+# then 2.4 sends nothing.
+CHECK_GRIPPER: Final = ("(hopper empty; if ERROR is lit or flashes: nothing else to send) "
+                        "`my-nimbie reset --check-gripper`")
+
+
 # ---------------------------------------------------------------------------
 # Liveness: a 2.4 run holds `run` (run_holder); a v2.3 run (v23_run) and a
 # reader its parent left (live_reader) are asked of ps
@@ -1366,26 +1374,27 @@ _INTERPRETERS: Final = ("dash", "sh", "Python")
 # signal handler lets only a running `batch` finish its disc (`next` and the hand
 # verbs exit mid-motion; a paused batch exits at the second signal); a Ctrl-Z
 # stops the whole job group, the reader with it, so the CONT goes first, to the group.
-V23_READER_CHECK: Final = ("check that `ps -axo pid,pgid,stat,command` lists no reader it left (its `on_load` "
-                           "command): if one is listed, wait for it to end, or, as its user, `kill -TERM` on its "
-                           "group (its pgid with a minus sign before it) once `ps` lists no other process of that "
-                           "group, else on the reader's pid (a T in its STAT column: `kill -CONT` on the same target "
-                           "right after the `kill -TERM`), and check again; never open the tray (`my-nimbie "
-                           "open-tray` or an eject) while one is listed")
+V23_READER_CHECK: Final = ("check that `ps -axo pid,pgid,stat,command` lists no reader it left (its `on_load` or "
+                           "`on_validate` command): if one is listed, wait for it to end, or, as its user, `kill "
+                           "-TERM` on its group (its pgid with a minus sign before it) once `ps` lists no other "
+                           "process of that group, else on the reader's pid (a T in its STAT column: `kill -CONT` on "
+                           "the same target right after the `kill -TERM`), and check again; never open the tray "
+                           "(`my-nimbie open-tray` or an eject) while one is listed")
 V23_STOP_TEXT: Final = ("as its user: first, if any of its processes is stopped (a T in the STAT column of `ps -axo "
                         "pid,pgid,stat,command`: Ctrl-Z, or v2.3's `pause` on its reader): `kill -CONT` on its group "
                         "(its pgid with a minus sign before it); then `kill -INT` on its pid once: a v2.3 next or "
                         "hand verb (load, eject, reject, reset) exits at once, wherever the disc is; a running v2.3 "
                         "batch finishes its disc, then stops (wait while `ps -p` on that pid lists it and its status "
                         "file (`my-nimbie status`, as its user) does not say paused; a reader that does not end: "
-                        "`kill -TERM` on each process of its `on_load` command (the `sh -c` and what it started), and "
-                        "the batch then rejects that disc and stops (under `--pause-on-err`: pauses); while it loads, "
-                        "settles or waits for the mount it rejects that disc unread, to the lower bin: read it "
-                        "again); a v2.3 batch whose status file says paused exits only at a second `kill -INT`; "
-                        "then " + V23_READER_CHECK)
+                        "`kill -TERM` on each process of its `on_load` or `on_validate` command (the `sh -c` and "
+                        "what it started), and the batch then rejects that disc and stops (under `--pause-on-err`: "
+                        "pauses; with `on_validate`, after a TERM'd `on_load` that command runs next and decides); "
+                        "while it loads, settles or waits for the mount it rejects that disc unread, to the lower "
+                        "bin: read it again); a v2.3 batch whose status file says paused exits only at a second "
+                        "`kill -INT`; then " + V23_READER_CHECK)
 # the text after a v2.3 run's way to stop it, as err 022 ends
 _V23_TAIL: Final = ("then look at the tray, the dropper, the gripper and the cam wheels, take out what you see, "
-                    "and run `my-nimbie reset --check-gripper` (hopper empty)")
+                    "and run " + CHECK_GRIPPER)
 
 
 def runs_my_nimbie(command: str) -> bool:
@@ -1590,8 +1599,8 @@ MARKER_REFUSED_VERBS: Final = frozenset({"load", "next", "batch", "eject", "reje
 SIGN_AND_RESET_NEXT: Final = ("the Nimbie stays in bootloader mode: fix what the line names, then `my-nimbie reset "
                               "--sign-and-reset` again")
 # The unreadable marker's G, after its look: what the person runs then
-_REPLACED_THEN: Final = ("(hopper empty) `my-nimbie reset --check-gripper` (in bootloader mode: `my-nimbie reset "
-                         "--sign-and-reset` first, which keeps this marker)")
+_REPLACED_THEN: Final = (CHECK_GRIPPER + " (in bootloader mode: `my-nimbie reset --sign-and-reset` first, which "
+                          "keeps this marker)")
 
 
 def marker_time(m: Marker | Unreadable) -> float:
@@ -2780,11 +2789,12 @@ def wrap_kept(text: str, width: int, first: str, rest: str) -> list[str]:
 # U's no-Nimbie text: what a person does when no Nimbie is enumerated, before the command again
 NO_NIMBIE_TEXT: Final = ("look at the tray, the dropper, the gripper and the cam wheels and take out what you see; "
                          "then, if ERROR is lit or flashes, it reports a hardware error (README \"ERROR LED State — "
-                         "Not Yet Readable\"): do not touch its switch or the cable; 2.4 cannot clear this: nothing "
-                         "else to send; never switch it off while a disc may be in it; nothing below applies (all "
-                         "four LEDs solid and `system_profiler SPUSBDataType` lists a device with Vendor ID 0x04d8 "
-                         "and Product ID 0x000b: bootloader mode instead: `my-nimbie reset --sign-and-reset`, then "
-                         "the command again). Else: if all four LEDs stay dark for 5 s it is "
+                         "Not Yet Readable\"): do not touch the cable; never switch it off while a disc may be in it; "
+                         "2.4 cannot clear this: nothing else to send; nothing below applies (all four LEDs solid and "
+                         "`system_profiler SPUSBDataType` lists a device with Vendor ID 0x04d8 and Product ID "
+                         "0x000b: bootloader mode instead: `my-nimbie reset --sign-and-reset`, then the command "
+                         "again (in a run: `my-nimbie status` names the last run: its command with the `--offset` "
+                         "after the result file's last line)). Else: if all four LEDs stay dark for 5 s it is "
                          "off: (hopper empty) switch it on (the cam wheels may spin) and wait 36 s; if LINK is dark "
                          "and READY is on or flashes (ERROR dark), it is on and sees no USB link: do not touch its "
                          "switch; replug the cable at both ends, or try another cable or port (`system_profiler "
@@ -9408,6 +9418,7 @@ class TestLiveness(_HeldRun):
                       f"(pid {pid}) is running; next: wait for it to end, or end it: as its user: first, if any of "
                       f"its processes is stopped", flat)
         self._assert_v23_text(flat)
+        self.assertIn("if ERROR is lit or flashes: nothing else to send) `my-nimbie reset --check-gripper`", flat)
         self.assertEqual(dev.writes, [])
         dev = FakeDev()
         rc, out = self._main(["-V", "status"], dev)
@@ -9819,6 +9830,8 @@ class TestMarkerRules(_MarkerRun):
         self.assertIn("ERROR 104 [1]: stopped at the marker: #? must be taken out by hand; a HAND marker is kept; "
                       "the marker file could not be read; next: a disc may be half lifted", flat)
         self.assertIn("look at the tray", flat)
+        self.assertIn("if ERROR is lit or flashes: nothing else to send) `my-nimbie reset --check-gripper` "
+                      "(in bootloader mode", flat)
         self.assertIn(f"its content ('garbage\\n') is kept as {copy}", flat)
         with open(copy) as f:
             self.assertEqual(f.read(), "garbage\n")
@@ -10503,7 +10516,8 @@ class TestNoStaleText(unittest.TestCase):
                             "if ERROR flashes, it reports", "a paused v2.3 run: `kill -INT <pid>` twice",
                             "and again while `ps -p` lists it", "do not touch its switch; 2.4 cannot clear this",
                             "only when its status file says paused", ", and nothing below applies",
-                            "twice (a paused v2.3 batch"]
+                            "twice (a paused v2.3 batch", "do not touch its switch or the cable; 2.4 cannot clear this",
+                            "(its `on_load` command)"]
     # in any case, on word boundaries; in README only above the protocol reference,
     # which records what was done, dated
     FALSIFIED_ANY_CASE: list[str] = ["switch off", "turn off", "turning off", "power cycle if needed",
@@ -10570,10 +10584,12 @@ class TestNoPowerCycle(unittest.TestCase):
 
     # U's no-Nimbie look, each after "what you see": literals, not NO_NIMBIE_TEXT
     LOOK: Final = ("stay dark for 5 s", "(hopper empty) switch it on", "READY is on or flashes", "(ERROR dark)",
-                   "if ERROR is lit or flashes, it reports a hardware error", "or the cable", "nothing below applies",
+                   "if ERROR is lit or flashes, it reports a hardware error", "nothing below applies",
                    "do not touch its switch", "2.4 cannot clear this: nothing else to send",
-                   "system_profiler SPUSBDataType", "never switch it off while a disc may be in it; nothing below applies",
-                   "Vendor ID 0x04d8 and Product ID 0x000b")
+                   "system_profiler SPUSBDataType",
+                   "do not touch the cable; never switch it off while a disc may be in it; 2.4 cannot clear this: "
+                   "nothing else to send; nothing below applies",
+                   "`my-nimbie status` names the last run", "Vendor ID 0x04d8 and Product ID 0x000b")
 
     def _assert_spans_whole(self, lines: list[str]) -> None:
         """No command (a backtick span) of LINES is split across two of them."""
@@ -10598,6 +10614,7 @@ class TestNoPowerCycle(unittest.TestCase):
         self.assertIn("ERROR 051 [1]", out)
         self.assertIn("wait 36 s", out)
         self._assert_look(out)
+        self.assertNotIn("do not touch its switch or the cable", " ".join(out.split()), out)
         self.assertEqual(self._any_case(out), [], out)
 
     def test_b_status_in_bootloader_mode_names_60_s_and_no_power_cycle(self) -> None:
@@ -10624,6 +10641,8 @@ class TestNoPowerCycle(unittest.TestCase):
         self.assertIn("wait for it to end (a stopped one that is no v2.3 run: `kill -CONT` on its pid", flat, out)
         self.assertIn("`kill -INT` on its pid once", flat, out)
         self.assertIn(f"a v2.3 run: {' '.join(V23_STOP_TEXT.split())}); {' '.join(_V23_TAIL.split())}", flat, out)
+        self.assertIn("its `on_load` or `on_validate` command", flat, out)
+        self.assertIn("that command runs next and decides", flat, out)
         self.assertNotIn("again while", flat, out)
         self._assert_spans_whole(out[out.index("ERROR 022"):].splitlines())
         self.assertIn("`ps -axo pid,user,command`", flat, out)
@@ -10740,6 +10759,14 @@ class TestOneOwner(unittest.TestCase):
         for phrase in ("on its pid once", "lists no reader it left"):
             self.assertEqual(sum(t.count(phrase) for _, t in texts), 1,
                              f"{phrase!r} at lines {[line for line, t in texts if phrase in t]}")
+
+    def test_b_the_check_gripper_next_is_written_once(self) -> None:
+        """CHECK_GRIPPER is the one spelling of a next to check-gripper: a copy
+        outside it would skip its ERROR clause and send 52 02 into a jam."""
+        with open(os.path.realpath(__file__), encoding="utf-8") as f:
+            own = [n for n, line in enumerate(f, 1) if line.startswith("CHECK_GRIPPER: Final")]
+        span = "`my-nimbie reset --check-gripper`"
+        self.assertEqual([line for line, t in self.texts() for _ in range(t.count(span))], own)
 
 
 class TestUsbLock(unittest.TestCase):
