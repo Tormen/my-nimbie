@@ -265,6 +265,7 @@ import datetime
 import errno
 import fcntl
 import grp
+import math
 import pwd
 import re
 import shutil
@@ -474,8 +475,6 @@ CMD_PLACE_DISC = (0x52, 0x01)   # drop disc from hopper onto open tray
 CMD_ACCEPT     = (0x52, 0x02)   # drop lifted disc into accept pile
 CMD_REJECT     = (0x52, 0x03)   # drop lifted disc into reject pile
 CMD_LIFT_DISC  = (0x47, 0x01)   # lift disc from open tray with gripper
-CMD_CAM_LOWER  = (0x47, 0x99)   # engage/lower cam wheels (discovered 2026-03-30); may push
-                                 # a disc stuck just above the wheels down toward the tray
 
 # Microchip PIC HID Bootloader (entered via 0x56 command)
 BL_VID = 0x04D8
@@ -555,6 +554,13 @@ STATE_BIT_DISC_AVAILABLE   = 1  # discs in input hopper
 STATE_BIT_DISC_IN_TRAY     = 3  # disc sitting in ejected tray
 STATE_BIT_DISC_LIFTED      = 4  # disc held by gripper
 STATE_BIT_TRAY_OUT         = 5  # drive tray is ejected/open
+
+# The waits of `load` (the design's Timing table; LOAD_SETTLE_S is the config's load_settle_time)
+TRAY_OPEN_S: Final = 15.0     # TRAY_OPEN_OK: bit 5 reads 1 at two reads 1 s apart within this
+BIT3_WAIT_S: Final = 5.0      # bit 3 is polled (1 s) this long after an open: how late it reports is not observed
+RETRACT_S: Final = 0.8        # after S07, before the state read and the close (README "Dropper Retraction Delay")
+DRUTIL_S: Final = 30.0        # `drutil status`
+LoadResult = Literal["more", "last", "empty"]   # load_disc: a disc landed and bit 1 reads 1 or 0; the hopper read empty
 
 # ---------------------------------------------------------------------------
 # Batch flavors: maps CLI name → config key suffix
@@ -1458,6 +1464,14 @@ def refuse_run(verb: str, r: RunRefusal) -> str:
 # then 2.4 sends nothing.
 CHECK_GRIPPER: Final = ("(hopper empty; if ERROR is lit or flashes: nothing else to send) "
                         "`my-nimbie reset --check-gripper`")
+
+# status after a run that died while placing a disc (a PLACE or HAND `from-place`
+# marker): a jammed cam ring is the case README "ERROR LED State" names
+JAM_TEXT: Final = ("the run died while placing a disc; the marker line above is kept: " + CHECK_GRIPPER
+                   + " asks the look and says what comes next")
+JAM_CARE: Final = ("with the Nimbie empty: clean the 3 cam wheels with isopropyl alcohol (label residue and dust "
+                   "are the most common cause), a little silicone lubricant (not oil) on the cam pivot; Acronova "
+                   "recommends cleaning every 500 discs")
 
 
 # ---------------------------------------------------------------------------
@@ -2757,17 +2771,6 @@ def ddbg(text: str) -> None:
 def warn(text: str) -> None:
     print(f"  WARNING: {text}", file=sys.stderr)
 
-def _write_result_recovery_note(note: str) -> None:
-    """Append a one-line recovery comment to the active result file (if any)."""
-    global batch_status
-    try:
-        rf = batch_status.result_file if batch_status else DEFAULT_RESULT_FILE
-        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with open(rf, "a") as f:
-            f.write(f"# {ts}  RECOVERY NEEDED: {note}\n")
-    except Exception:
-        pass
-
 
 # ---------------------------------------------------------------------------
 # Log tee: capture all stdout + stderr (including subprocesses) to a file
@@ -3365,6 +3368,106 @@ def usb_error() -> type[OSError]:
     return usb.core.USBError
 
 
+def is_usb_timeout(e: BaseException) -> bool:
+    """Whether E is a read that timed out: pyusb's USBTimeoutError, or a
+    USBError with errno 60 (ETIMEDOUT); without pyusb, any OSError with it."""
+    try:
+        cls = usb_error()
+    except ImportError:
+        cls = OSError
+    return isinstance(e, cls) and (type(e).__name__ == "USBTimeoutError" or e.errno == errno.ETIMEDOUT)
+
+
+@dataclasses.dataclass(frozen=True)
+class Malformed:
+    """A reply whose packets break rule R (a state read: not `OK`, one `{..}`,
+    `AT+O`, as a reply queued from an earlier read does): its packets. The bus
+    is alive, so it is M, never U."""
+    packets: tuple[str, ...]
+
+    def text(self) -> str:
+        return f"the device answered out of shape: {' '.join(self.packets)}"
+
+
+def rule_r(packets: list[str]) -> str | None:
+    """A motion's reply under rule R: its `AT+` code when the packets are `OK`,
+    then one `AT+xx`; None for any other shape (a `{..}`, a second `OK` or an
+    `AT+` before `OK`: a reply queued from an earlier read) and for none at all
+    (the deadline passed)."""
+    if len(packets) == 2 and packets[0] == "OK" and packets[1].startswith("AT+"):
+        return packets[1]
+    return None
+
+
+def state_of(bits: str) -> NimbieState:
+    """The named bits of a GET_STATE's `{..}`."""
+    def bit(pos: int) -> bool:
+        return pos < len(bits) and bits[pos] == "1"
+
+    return {
+        "raw":            bits,
+        "disc_available":  bit(STATE_BIT_DISC_AVAILABLE),
+        "disc_in_tray":    bit(STATE_BIT_DISC_IN_TRAY),
+        "disc_lifted":     bit(STATE_BIT_DISC_LIFTED),
+        "tray_out":        bit(STATE_BIT_TRAY_OUT),
+    }
+
+
+def hand_marker(bits: str, evidence: str) -> tuple[Marker | Unreadable, str]:
+    """The marker, a HAND `#?` one (BITS its state) written first when there is
+    none ("Bit 4", rule R's malformed read): it, with EVIDENCE, "(the marker
+    write failed: ...)" added when that write failed."""
+    m = read_marker()
+    if m is not None:
+        return m, evidence
+    new = Marker(None, int(time.time()), "HAND", bits, os.getpid())
+    try:
+        write_marker(new)
+    except OSError as e:
+        return new, f"{evidence} (the marker write failed: {e.strerror})"
+    return new, evidence
+
+
+def held(state: NimbieState, when: str) -> NoReturn:
+    """bit 4 reads 1 at a `load`: H, a HAND `#?` marker written (a3, step 2)."""
+    _, evidence = hand_marker(state["raw"], f"bit 4 reads 1 {when} ({state['raw']})")
+    stop("123", "load", Place("H", "?"), evidence)
+
+
+def on_tray(state: NimbieState, when: str) -> NoReturn:
+    """bit 3 reads 1 with the tray out before PLACE: T for `#?` (it was there before)."""
+    stop("128", "load", Place("T", "?"), f"bit 3 reads 1 {when} ({state['raw']}): a disc was on the tray "
+         "before PLACE was sent")
+
+
+def in_drive(evidence: str) -> NoReturn:
+    """A disc seen in the closed drive at `load` step 1: D for `#?` (a5)."""
+    stop("124", "load", Place("D", "?"), f"a disc is in the drive: {evidence}")
+
+
+def drutil_media() -> str:
+    """What `drutil status` shows in the drive: its `Type:` ("" for No Media).
+    One that fails (rc != 0, a timeout, no `Type:` line) stops N (127)."""
+    try:
+        r = run_tool("drutil", "status", timeout=DRUTIL_S)
+    except (OSError, subprocess.SubprocessError) as e:   # subprocess.TimeoutExpired
+        why = f"{type(e).__name__}: {e}"
+    else:
+        types = [ln.split("Type:", 1)[1].split("Name:", 1)[0].strip() for ln in r.stdout.splitlines() if "Type:" in ln]
+        if r.returncode == 0 and types:
+            dbg(f"drutil_media: Type: {types[0]}")
+            return "" if "No Media" in types[0] else types[0]
+        first = (r.stdout.strip() or r.stderr.strip() or "no output").splitlines()[0].strip()
+        why = f"rc {r.returncode}, {first}" + ("" if types else " (no `Type:` line)")
+    stop("127", "drutil status", Place("N"), f"drutil status failed: {why}")
+
+
+def hopper_empty() -> NoReturn:
+    """`load_disc`'s "empty" at a run's first disc or a hand `load`: N, rc 1
+    (later in a batch the run ends, rc 0)."""
+    stop("134", "load", Place("N"), "hopper empty: bit 1 read 0 with the tray open; the tray was closed again")
+
+
 class DeviceBlocked(Exception):
     """A test reached for a USB device that is not a FakeDev."""
 
@@ -3447,6 +3550,7 @@ class NimbieDevice:
         # status-JSON collector's GET_STATE never lands between them; reentrant,
         # since get_state holds it across its send_and_read and its recovery.
         self._usb_lock = threading.RLock()
+        self.moved = False   # a motion's packet was written (motion): `load` then clears the recorded stop
 
     def connect(self) -> None:
         """Find and claim the Nimbie USB device."""
@@ -3721,12 +3825,29 @@ class NimbieDevice:
                 return r
         return None
 
-    def _find_state_string(self, responses: list[str]) -> str | None:
-        """Find the {xxxxxxxxx} state string in responses."""
-        for r in responses:
-            if r.startswith("{") and r.endswith("}"):
-                return r[1:-1]  # strip braces
-        return None
+    def _find_state_string(self, responses: list[str]) -> str | Malformed | None:
+        """The bits of a state read's packets under rule R: None when nothing
+        answered; Malformed unless they are `OK`, one `{..}`, `AT+O` (two
+        `{..}` are a reply queued from an earlier read)."""
+        if not responses:
+            return None
+        if (len(responses) == 3 and responses[0] == "OK" and responses[2] == AT_OK
+                and responses[1].startswith("{") and responses[1].endswith("}")):
+            return responses[1][1:-1]
+        return Malformed(tuple(responses))
+
+    def read_state(self) -> NimbieState | Malformed | None:
+        """One GET_STATE, with no recovery: its state; Malformed when its reply
+        breaks rule R; None when nothing answered (a failed read: U)."""
+        if self.dev is None:
+            return None
+        responses = self.send_and_read(CMD_GET_STATE, "GET_STATE", timeout=20000)
+        bits = self._find_state_string(responses)
+        if bits is None or isinstance(bits, Malformed):
+            dbg(f"read_state: {'no state reply' if bits is None else 'out of shape'}: {responses}")
+            return bits
+        dbg(f"State bits: {bits}")
+        return state_of(bits)
 
     # -- State query --
 
@@ -3752,20 +3873,18 @@ class NimbieDevice:
                 return None
             err("025", "Not connected to Nimbie device")
         with self._usb_lock:
-            responses = self.send_and_read(CMD_GET_STATE, "GET_STATE", timeout=20000)
-            bits = self._find_state_string(responses)
-
-            if bits is None and fatal:
+            state = self.read_state()
+            if (state is None or isinstance(state, Malformed)) and fatal:
                 # Attempt USB recovery before giving up
                 warn(f"No state response — attempting USB recovery...")
                 try:
                     self.reconnect()
-                    responses = self.send_and_read(CMD_GET_STATE, "GET_STATE", timeout=20000)
-                    bits = self._find_state_string(responses)
+                    state = self.read_state()
                 except Exception:
                     pass
 
-        if bits is None:
+        if state is None or isinstance(state, Malformed):   # nothing, or a reply out of rule R's shape
+            responses = [] if state is None else list(state.packets)
             if fatal:
                 err("026", f"No state response from Nimbie device.\n"
                     f"  Responses received: {responses}\n\n"
@@ -3776,25 +3895,7 @@ class NimbieDevice:
                     f"    - Try: unplug USB cable, wait 5s, reconnect")
             dbg(f"get_state: no state response (transient), responses={responses}")
             return None
-
-        dbg(f"State bits: {bits}")
-
-        def bit(pos: int) -> bool:
-            return pos < len(bits) and bits[pos] == "1"
-
-        # AT+S07 ("disc placed on tray") can arrive as an unsolicited status mixed in
-        # with the GET_STATE response — the device holds the USB read open while
-        # mechanically dropping the disc, then sends AT+S07 when it lands.
-        # Treat it as authoritative: disc IS in tray even if the bit hasn't updated yet.
-        at_s07_seen = AT_PLACED in responses
-
-        return {
-            "raw":            bits,
-            "disc_available":  bit(STATE_BIT_DISC_AVAILABLE),
-            "disc_in_tray":    bit(STATE_BIT_DISC_IN_TRAY) or at_s07_seen,
-            "disc_lifted":     bit(STATE_BIT_DISC_LIFTED),
-            "tray_out":        bit(STATE_BIT_TRAY_OUT),
-        }
+        return state
 
     def poll_state(self, condition_fn: Callable[[NimbieState], bool], description: str, timeout: float=30,
                     interval: float=0.5) -> NimbieState:
@@ -3852,35 +3953,62 @@ class NimbieDevice:
         self._drutil_drive_nr = "1"
         return self._drutil_drive_nr
 
-    def open_tray(self) -> None:
-        """Open the optical drive tray via drutil."""
+    def open_tray(self, place: Place | None = None) -> None:
+        """Open the drive's tray (drutil tray eject). With PLACE (the caller's
+        stop, for a tray that does not open): TRAY_OPEN_OK, bit 5 reads 1 at two
+        reads 1 s apart within TRAY_OPEN_S, each read through read_or_stop
+        (119 at PLACE when it does not); without one, v2.3's poll (027)."""
         drive = self._find_drutil_drive()
         vrb(f"  Opening tray (drutil drive {drive})...")
         try:
             run_tool("drutil", "-drive", drive, "tray", "eject", timeout=15)
         except Exception as e:
             warn(f"drutil tray eject failed: {e}")
+        if place is None:
+            self.poll_state(lambda s: s["tray_out"], "tray to open", timeout=15)
+            return
+        end = time.monotonic() + TRAY_OPEN_S
+        before = False   # the read 1 s before this one showed bit 5 = 1
+        while True:
+            state = self.read_or_stop()
+            if state["tray_out"] and before:
+                dbg(f"open_tray: bit 5 reads 1 at two reads 1 s apart ({state['raw']})")
+                return
+            before = state["tray_out"]
+            if time.monotonic() + 1 > end:
+                stop("119", "the tray", place, f"the tray did not open: bit 5 did not read 1 at two reads 1 s apart "
+                     f"within {TRAY_OPEN_S:.0f} s (last {state['raw']})")
+            time.sleep(1)
 
-        # Poll until tray is actually out
-        self.poll_state(lambda s: s["tray_out"], "tray to open", timeout=15)
-
-    def close_tray(self) -> None:
-        """Close the optical drive tray via drutil."""
+    def close_tray(self, place: Place | None = None) -> None:
+        """Close the drive's tray (drutil tray close). bit 5 flips to 0 almost at
+        once, while the motor takes about 4 s to seat the tray (2026-03-30: a
+        PLACE into a still-closing tray loaded two discs), so the close holds
+        bit 5 = 0 for 4 s throughout (TRAY_SETTLE_S, reads 0.5 s apart; a 1
+        starts it again). With PLACE (the caller's stop): each read through
+        read_or_stop, and 120 at PLACE when it is not held within 15 s plus
+        TRAY_SETTLE_S; without one, v2.3's poll (027) and a warning."""
         drive = self._find_drutil_drive()
         vrb(f"  Closing tray (drutil drive {drive})...")
         try:
             run_tool("drutil", "-drive", drive, "tray", "close", timeout=15)
         except Exception as e:
             warn(f"drutil tray close failed: {e}")
-
-        # Poll until tray sensor reports closed, then verify physical seat.
-        # IMPORTANT: tray_out flips False almost immediately (firmware reports command
-        # receipt, not physical completion — confirmed by log: sensor False at 0.5s,
-        # but tray motor takes ~4s to physically seat).
-        # Active detection: require tray_out=False continuously for _TRAY_SETTLE_S.
-        # If tray_out ever goes True again (unexpected reopen), reset and re-wait.
-        # Confirmed needed: 2026-03-30 double-load caused by PLACE_DISC into still-closing tray.
         _TRAY_SETTLE_S = 4.0
+        if place is not None:
+            end = time.monotonic() + 15 + _TRAY_SETTLE_S
+            since: float | None = None   # when bit 5 last turned 0
+            while True:
+                state = self.read_or_stop()
+                now = time.monotonic()
+                since = None if state["tray_out"] else (now if since is None else since)
+                if since is not None and now - since >= _TRAY_SETTLE_S:
+                    dbg(f"close_tray: bit 5 reads 0 since {_TRAY_SETTLE_S:.0f} s ({state['raw']})")
+                    return
+                if now + 0.5 > end:
+                    stop("120", "the tray", place, f"the tray did not close: bit 5 did not read 0 for "
+                         f"{_TRAY_SETTLE_S:.0f} s within {15 + _TRAY_SETTLE_S:.0f} s (last {state['raw']})")
+                time.sleep(0.5)
         self.poll_state(lambda s: not s["tray_out"], "tray to close", timeout=15)
         dbg(f"close_tray: sensor closed — waiting {_TRAY_SETTLE_S:.0f}s for physical seat...")
         settled_since = time.time()
@@ -3901,300 +4029,6 @@ class NimbieDevice:
         warn("close_tray: settle timeout — proceeding (tray may not be fully seated)")
 
     # -- Autoloader mechanism commands --
-
-    def place_disc(self):
-        """Place a disc from the hopper onto the open tray.
-
-        Returns True if there are more discs in the hopper, False if this was the last one.
-        Retries up to 3 times if the disc doesn't land on the tray within the timeout
-        (the dropper mechanism can be slow or need a second attempt).
-        """
-        # CRITICAL: Do NOT read USB after PLACE_DISC.
-        # The device is mechanically busy and doesn't respond to reads.
-        # Reading during this time causes [Errno 60] timeout which cascades
-        # into [Errno 5] I/O Error, killing the USB bus entirely.
-        #
-        # Reference: BS Utility / nimbiestatemachine uses 20s read timeout
-        # and waits for the device to respond. We take a simpler approach:
-        # just send the command, wait for the mechanism, and poll state bits.
-        for attempt in range(3):
-            # SAFETY: Before sending PLACE_DISC on retry attempts, re-check the state.
-            # USB instability can cause us to miss the disc_in_tray=True transition from
-            # the previous attempt — the mechanism DID fire, but we never saw the result.
-            # Sending PLACE_DISC again would drop a SECOND disc on top of the first.
-            if attempt > 0:
-                pre_state = self.get_state(fatal=False)
-                if pre_state is not None:
-                    if pre_state["disc_in_tray"]:
-                        dbg("place_disc: disc_in_tray=True before retry — previous attempt succeeded "
-                            "(USB was unstable and we missed it). Not sending another PLACE_DISC.")
-                        time.sleep(0.8)
-                        return True
-                    if pre_state.get("disc_lifted"):
-                        # Previous recovery attempt didn't clear the stuck disc — try once more.
-                        warn("place_disc: pre-retry check: disc still stuck (disc_lifted=True) — REJECT again...")
-                        self.close_tray()
-                        self.reject_disc()
-                        time.sleep(1)
-                        self.open_tray()
-                        time.sleep(1)
-                        continue
-                    if not pre_state["disc_available"]:
-                        return False  # hopper empty
-
-            self._send_command(CMD_PLACE_DISC, "PLACE_DISC")
-
-            # Give the mechanism time to physically place the disc.
-            # The dropper picks up a disc and drops it on the tray — takes ~3-5 seconds.
-            dbg(f"place_disc: command sent (attempt {attempt + 1}/3), waiting 5s for mechanism...")
-            time.sleep(5)
-
-            # Confirm via state polling: disc_in_tray becomes True, or hopper empties.
-            # Use 120s timeout — mechanism can be slow when slightly stuck (observed 86s
-            # real-world drop time on 2026-03-30). get_state() also watches for the
-            # unsolicited AT+S07 "disc placed" signal which arrives when disc lands.
-            dbg("place_disc: polling state to confirm...")
-            deadline = time.time() + 120
-            state = None
-            while time.time() < deadline:
-                state = self.get_state(fatal=False)
-                if state is None:
-                    time.sleep(0.5)
-                    continue
-                if state["disc_in_tray"] or not state["disc_available"]:
-                    break
-                time.sleep(0.5)
-
-            if state is None:
-                warn(f"place_disc: USB unresponsive during poll (attempt {attempt + 1}/3)")
-                time.sleep(3)
-                continue
-
-            if not state["disc_in_tray"] and not state["disc_available"]:
-                # DOUBLE-LOAD PREVENTION: disc_lifted=True here means the disc moved
-                # past the hopper sensor but stalled at cam wheel level — it did NOT
-                # land. This is NOT hopper-empty. Retrying PLACE_DISC would spin the
-                # cam wheels again and pull a 2nd disc down (double load).
-                #
-                # Safe recovery: close tray → REJECT (deflector only, no cam wheels)
-                # → disc drops to reject bin → open tray → retry PLACE_DISC cleanly.
-                # Confirmed working on 2026-03-30: REJECT released disc 349 without
-                # turning the cam wheels, no double load.
-                if state.get("disc_lifted"):
-                    warn(f"place_disc: disc stuck in cam wheels (disc_lifted=True) — not hopper-empty "
-                         f"(attempt {attempt + 1}/3).")
-                    # Primary recovery: REJECT — deflector releases disc to reject bin, no cam wheels.
-                    # Confirmed working 2026-03-30 (disc 349). Firmware interlock prevents PLACE_DISC
-                    # (returns AT+S14) while disc_lifted=True, so only REJECT or ACCEPT can clear this.
-                    warn("  Recovering (primary): close tray → REJECT (deflector only, no cam wheels)...")
-                    self.close_tray()
-                    self.reject_disc()
-                    time.sleep(1)
-                    state_after = self.get_state(fatal=False)
-                    if state_after and not state_after.get("disc_lifted"):
-                        warn("  Stuck disc cleared to reject bin — retrying PLACE_DISC with next disc.")
-                        self.open_tray()
-                        time.sleep(1)
-                        continue
-                    # Secondary recovery: ACCEPT — cam wheels run BACKWARD (upward), disc ejected
-                    # to accept bin at top. Does NOT involve the deflector (upward path bypasses it).
-                    # Does NOT pull a new disc from hopper (wheels go up, not down). Retrieve
-                    # the disc from the accept bin and reload it.
-                    warn("  REJECT did not clear disc_lifted — trying ACCEPT (cam wheels backward → accept bin)...")
-                    self.accept_disc()
-                    time.sleep(1)
-                    state_after2 = self.get_state(fatal=False)
-                    if state_after2 and not state_after2.get("disc_lifted"):
-                        warn("  Stuck disc ejected to ACCEPT BIN — retrieve it manually and reload.")
-                        self.open_tray()
-                        time.sleep(1)
-                        continue
-                    warn("  WARNING: disc_lifted still True after REJECT + ACCEPT — manual intervention needed.")
-                    self.open_tray()
-                    time.sleep(1)
-                    continue
-                # Hopper sensor went empty — could be the last disc just fed through
-                # but disc_in_tray hasn't updated yet (timing race). Re-check once.
-                time.sleep(1.0)
-                state2 = self.get_state(fatal=False)
-                if state2 and state2["disc_in_tray"]:
-                    dbg("place_disc: disc_in_tray became True after disc_available=False — last disc did land")
-                    return True  # disc landed, hopper now empty (has_more=False not correct here)
-                # disc_available=False + disc_in_tray=False + disc_lifted=False:
-                # Disc passed the hopper sensor (it WAS dropped) but never reached the
-                # tray. Probe with LIFT_DISC (tray is open) — if the disc is physically
-                # on the tray or in the cam wheels with a lying sensor, grab and reject
-                # it to clear the mechanism automatically before stopping.
-                warn("place_disc: disc passed hopper sensor but did not land on tray — "
-                     "probing with LIFT_DISC to detect sensor lie...")
-                probe_resps = self.send_and_read(
-                    CMD_LIFT_DISC, "LIFT_DISC probe (hopper-empty, no disc on tray)",
-                    timeout=10000, max_reads=5, wait_for_at=False)
-                probe_at = self.find_at_response(probe_resps)
-                dbg(f"place_disc: LIFT_DISC probe (hopper-empty) response: {probe_at}")
-                if probe_at in (AT_OK, AT_DROPPER_ERR):
-                    # Disc found — sensor was lying. Close tray + REJECT to clear it.
-                    warn(f"  LIFT_DISC probe got {probe_at} — disc found. "
-                         "Closing tray + REJECT to auto-clear...")
-                    self.close_tray()
-                    self.reject_disc()
-                    time.sleep(1)
-                    state_clr = self.get_state(fatal=False)
-                    if state_clr and not state_clr.get("disc_lifted"):
-                        warn("  Disc auto-cleared to REJECT BIN — retrieve it and re-queue if needed.")
-                        self._hopper_empty_auto_cleared = True
-                    else:
-                        warn("  REJECT did not clear disc — manual inspection needed.")
-                elif probe_at == AT_NO_DISC:
-                    dbg("  LIFT_DISC probe (hopper-empty): AT+S00 — no disc at cam wheel level.")
-                else:
-                    warn(f"  LIFT_DISC probe (hopper-empty): unexpected response {probe_at!r}.")
-                return False  # hopper empty; disc auto-cleared or truly gone
-            if state["disc_in_tray"]:
-                time.sleep(0.8)  # Wait for dropper to retract (per reference code)
-                return True
-
-            # Timeout: disc_in_tray still False, disc_available may still be True.
-            # DOUBLE-LOAD PREVENTION: same check — if disc_lifted=True the disc is
-            # stuck at cam level. Retrying PLACE_DISC would spin the wheels and pull
-            # a 2nd disc down. Recover via REJECT before retrying.
-            if state.get("disc_lifted"):
-                warn(f"place_disc: timeout with disc stuck in cam wheels (disc_lifted=True, "
-                     f"attempt {attempt + 1}/3).")
-                warn("  Recovering (primary): close tray → REJECT (deflector only, no cam wheels)...")
-                self.close_tray()
-                self.reject_disc()
-                time.sleep(1)
-                state_after = self.get_state(fatal=False)
-                if state_after and not state_after.get("disc_lifted"):
-                    warn("  Stuck disc cleared to reject bin — retrying PLACE_DISC with next disc.")
-                else:
-                    warn("  REJECT did not clear — trying ACCEPT (cam wheels backward → accept bin)...")
-                    self.accept_disc()
-                    time.sleep(1)
-                self.open_tray()
-                time.sleep(1)
-                continue
-            # disc_lifted=False + disc_in_tray=False after 120s: the disc may have
-            # transited the cam wheels but failed to land on the tray, OR a sensor glitch
-            # is hiding a disc that is physically on the tray or in the cam wheels.
-            #
-            # Probe with LIFT_DISC before giving up: if the disc IS on the tray
-            # (disc_in_tray sensor lied), LIFT_DISC succeeds (AT+O). If it IS in the
-            # cam wheels (disc_lifted sensor lied), LIFT_DISC returns AT+S03 (already
-            # in gripper). Either way: close tray → REJECT → cleared → retry.
-            # Only stop if firmware confirms no disc (AT+S00).
-            #
-            # SAFE: we are NOT dropping another disc. LIFT_DISC only engages the cam
-            # wheel mechanism — the same probe already used in load_disc() pre-check.
-            warn(f"place_disc: disc_lifted=False, disc_in_tray=False after 120s "
-                 f"(attempt {attempt + 1}/3) — probing with LIFT_DISC to detect sensor lie...")
-            probe_resps = self.send_and_read(
-                CMD_LIFT_DISC, "LIFT_DISC probe (timeout recovery)",
-                timeout=10000, max_reads=5, wait_for_at=False)
-            probe_at = self.find_at_response(probe_resps)
-            dbg(f"place_disc: LIFT_DISC probe response: {probe_at}")
-            if probe_at in (AT_OK, AT_DROPPER_ERR):
-                # AT+O  = disc was on tray (disc_in_tray sensor lied) → now lifted.
-                # AT+S03 = disc in cam wheels (disc_lifted sensor lied) → already in gripper.
-                # Either way: close tray + REJECT → disc goes to reject bin → retry.
-                warn(f"  LIFT_DISC probe got {probe_at} — disc found (sensor was lying). "
-                     "Closing tray + REJECT to clear stuck disc...")
-                self.close_tray()
-                self.reject_disc()
-                time.sleep(1)
-                state_after = self.get_state(fatal=False)
-                if state_after and not state_after.get("disc_lifted"):
-                    warn("  Stuck disc cleared to reject bin — retrying PLACE_DISC.")
-                    self.open_tray()
-                    time.sleep(1)
-                    continue
-                warn("  REJECT did not clear disc — manual intervention required.")
-            elif probe_at == AT_NO_DISC:
-                warn("  LIFT_DISC probe: AT+S00 — no disc at cam wheel level.")
-                # Last-resort: try CAM_LOWER (0x47,0x99) — lowers/engages the cam wheels.
-                # A disc stuck just above the wheel entry point may get pushed down to tray
-                # level by the downward wheel motion. Discovered 2026-03-30 via param scan.
-                warn("  Trying CAM_LOWER (0x47,0x99) to push stuck disc through cam wheels...")
-                for cam_attempt in range(2):
-                    self._send_command(CMD_CAM_LOWER, "CAM_LOWER")
-                    time.sleep(3)
-                    state_cam = self.get_state(fatal=False)
-                    if state_cam and state_cam.get("disc_in_tray"):
-                        warn(f"  CAM_LOWER attempt {cam_attempt+1}: disc landed on tray — retrying PLACE_DISC sequence.")
-                        continue   # outer attempt loop will re-check
-                    if state_cam and state_cam.get("disc_lifted"):
-                        warn(f"  CAM_LOWER attempt {cam_attempt+1}: disc now in gripper — rejecting to clear...")
-                        self.close_tray()
-                        self.reject_disc()
-                        time.sleep(1)
-                        self.open_tray()
-                        time.sleep(1)
-                        break
-                    warn(f"  CAM_LOWER attempt {cam_attempt+1}: no change in state.")
-                # Reset cam wheel state (REJECT resets to disengaged; already done above if disc_lifted)
-                state_post = self.get_state(fatal=False)
-                if state_post and state_post.get("disc_in_tray"):
-                    continue  # disc landed — continue outer retry loop
-            else:
-                warn(f"  LIFT_DISC probe: unexpected response {probe_at!r}.")
-            # Probe failed to recover — SAFE STOP. Do NOT drop another disc.
-            _write_result_recovery_note(
-                "disc did not land on tray (sensor glitch); "
-                "power cycle Nimbie → my-nimbie reset → restart batch"
-            )
-            err("028", 
-                f"place_disc: disc did not land on tray after 120s "
-                f"(disc_lifted=False, disc_in_tray=False) — attempt {attempt + 1}/3.\n"
-                "\n"
-                "MANUAL INTERVENTION REQUIRED — do not drop another disc.\n"
-                "\n"
-                "Possible causes:\n"
-                "  - Disc is physically above the open tray (jam above cam wheels)\n"
-                "  - Disc fell past the tray (check reject/accept bin)\n"
-                "  - Sensor glitch — disc may actually be in the tray\n"
-                "\n"
-                "Recovery steps:\n"
-                "  1. Inspect the disc position visually.\n"
-                "  2. If disc is in the tray: run  my-nimbie next readdvd --use-loaded\n"
-                "  3. If hopper jam: clear it manually, then restart the batch.\n"
-                "  4. Power cycle the Nimbie (off → 5s → on), then:\n"
-                "       my-nimbie reset\n"
-                "       my-nimbie batch readdvd --offset <last_completed>\n"
-            )
-
-        _write_result_recovery_note(
-            "disc did not land on tray (sensor glitch?); "
-            "power cycle Nimbie → my-nimbie reset → restart batch"
-        )
-        _write_result_recovery_note(
-            "disc stuck in cam wheels after 3 attempts; "
-            "run my-nimbie reset (ACCEPT to eject stuck disc) → restart batch"
-        )
-        err("029", 
-            "place_disc: disc failed to land on tray after 3 attempts.\n"
-            "\n"
-            "The disc is stuck in the dropper mechanism (held by the cam wheel rollers\n"
-            "at the intermediate position between the hopper and the tray). This is the\n"
-            "'in transit' state: disc_lifted=1, disc_in_tray=0.\n"
-            "\n"
-            "Automatic recovery (run: my-nimbie reset --diagnostics):\n"
-            "  1. Close the tray (drutil tray close).\n"
-            "  2. Issue ACCEPT (0x52/0x02) — runs cam wheels in reverse (upward),\n"
-            "     ejecting the stuck disc to the accept output bin at the top.\n"
-            "  3. Retrieve the disc from the accept bin and reload it.\n"
-            "\n"
-            "If automatic recovery fails:\n"
-            "  1. Power OFF the Nimbie.\n"
-            "  2. Power ON and wait. The ERROR LED should be OFF; wheels will NOT rotate\n"
-            "     yet on first power-on — that is normal.\n"
-            "  3. Power OFF again, then Power ON a second time. Wheels rotate to home.\n"
-            "  4. Reload discs and resume the batch.\n"
-            "\n"
-            "If the wheel assembly is physically broken, Acronova sells it as a spare part.\n"
-            "Longer-term: apply a small amount of silicone lubricant (not oil) to the\n"
-            "cam pivot. Acronova recommends cleaning the wheel cams every 500 discs."
-        )
 
     def lift_disc(self) -> bool:
         """Lift disc from open tray with the gripper mechanism. Returns True on success."""
@@ -4300,46 +4134,138 @@ class NimbieDevice:
 
     # -- High-level operations --
 
-    def load_disc(self):
-        """Load next disc from hopper into drive. Returns False if hopper empty."""
-        # Pre-load check: detect disc stuck in cam wheel clamps with sensor lie.
-        # If we open the tray and send PLACE_DISC while a disc is physically in the
-        # clamps, the mechanism would jam. Probe with LIFT_DISC (tray must be closed):
-        #   AT+S03 → firmware confirms disc in gripper → auto-eject to accept bin first
-        #   AT+S00 or other → clear, proceed normally
-        pre_state = self.get_state(fatal=False)
-        if (pre_state and not pre_state.get("disc_lifted")
-                and not pre_state.get("disc_in_tray")
-                and not pre_state.get("tray_out")):
-            try:
-                probe_resps = self.send_and_read(CMD_LIFT_DISC, "LIFT_DISC probe (pre-load)",
-                                                  timeout=5000, max_reads=5, wait_for_at=False)
-                probe_at = self.find_at_response(probe_resps)
-                if probe_at == AT_DROPPER_ERR:
-                    warn("load_disc: disc detected in cam wheel clamps before loading "
-                         "(disc_lifted sensor=False, AT+S03 = sensor lie).")
-                    warn("  Auto-ejecting stuck disc to accept bin before loading next...")
-                    self.close_tray()
-                    time.sleep(1)
-                    self.accept_disc()
-                    time.sleep(2)
-                    warn("  Stuck disc cleared — proceeding with load.")
-            except Exception as _probe_ex:
-                dbg(f"load_disc: pre-load probe failed (non-fatal): {_probe_ex}")
+    def motion(self, packet: tuple[int, ...], deadline_s: float, description: str) -> list[str]:
+        """Write PACKET (a motion) and read its reply, holding the RLock from the
+        write to the return, so no other thread's GET_STATE lands in between:
+        the packets read until the first `AT+` one, or DEADLINE_S (monotonic)
+        after the write, when the reads time out (is_usb_timeout). Empty packets
+        are skipped. The write goes through _send_command, so check_write runs
+        first; any other USB error stops U (133). The caller applies rule R."""
+        with self._usb_lock:
+            self._send_command(packet, description)
+            end = time.monotonic() + deadline_s
+            self.moved = True
+            packets: list[str] = []
+            while True:
+                left_ms = (end - time.monotonic()) * 1000
+                if left_ms <= 0 or self.dev is None:
+                    break
+                try:
+                    raw = bytes(self.dev.read(EP_IN, 64, timeout=max(1, math.ceil(left_ms))))   # 0 waits for ever
+                except OSError as e:
+                    if is_usb_timeout(e):
+                        break
+                    stop("133", description, Place("U"), f"the read of its reply failed: {e} (read: {packets})")
+                text = raw.rstrip(b"\x00").decode("ascii", errors="replace")
+                if not text:
+                    continue
+                packets.append(text)
+                if text.startswith("AT+"):
+                    break
+            dbg(f"motion: {description}: {packets} after {deadline_s - max(0.0, end - time.monotonic()):.1f} s")
+            return packets
 
+    def read_or_stop(self) -> NimbieState:
+        """One state read (read_state), or the stop: none answered: U (121); a
+        reply out of rule R's shape: M (122), the marker kept, a HAND `#?` one
+        written when there is none."""
+        state = self.read_state()
+        if state is None:
+            stop("121", "the state read", Place("U"), "no reply to GET_STATE")
+        if isinstance(state, Malformed):
+            m, evidence = hand_marker("-", state.text())
+            nr = m.nr if isinstance(m, Marker) else None
+            stop("122", "the state read", Place("M", "?" if nr is None else nr), evidence)
+        return state
+
+    def load_disc(self, nr: int | None, settle_s: float, flavor: str | None = None,
+                  verb: str | None = None) -> LoadResult:
+        """Place the next disc from the hopper on the tray and close it: "more"
+        or "last" by bit 1 once the disc landed, "empty" when the hopper read
+        empty (nothing sent). NR is the disc's number (None: `#?`), SETTLE_S
+        LOAD_SETTLE_S; FLAVOR and VERB name the run for a6's next. Step 1 is
+        the decision table's a-rows, steps 2-6 the design's "S1.8's steps";
+        PLACE is sent once, never retried, and its reply read under the RLock
+        (motion); every other case stops."""
+        self._load_step1(nr, settle_s, flavor, verb)
+        # 2. open, TRAY_OPEN_OK, bit 3 for BIT3_WAIT_S, then one read
         vrb("  Opening tray...")
-        self.open_tray()
-
+        self.open_tray(Place("N", nr))
+        end = time.monotonic() + BIT3_WAIT_S
+        while True:
+            state = self.read_or_stop()
+            if state["disc_in_tray"]:
+                on_tray(state, "after the open")
+            if time.monotonic() + 1 > end:
+                break
+            time.sleep(1)
+        state = self.read_or_stop()
+        if state["disc_lifted"]:
+            held(state, "after the open")
+        if state["disc_in_tray"]:
+            on_tray(state, "after the open")
+        if not state["disc_available"]:
+            dbg(f"load_disc: bit 1 reads 0 ({state['raw']}): the hopper is empty")
+            self.close_tray(Place("N", nr))
+            return "empty"
+        # 3. the marker, then PLACE
+        try:
+            write_marker(Marker(nr, int(time.time()), "PLACE", state["raw"], os.getpid(), motion="PLACE"))
+        except OSError as e:
+            stop("129", "the marker", Place("N", nr), f"{MARKER_FILE}: the PLACE marker not written "
+                 f"({e.strerror}): PLACE not sent; the tray is out and empty")
         vrb("  Placing disc from hopper...")
-        has_more = self.place_disc()
+        packets = self.motion(CMD_PLACE_DISC, PLACE_YOUNG_S, "PLACE_DISC")
+        reply = rule_r(packets)
+        # 4. S07: the disc landed when bit 3 reads 1 and bit 4 0
+        if reply == AT_PLACED:
+            time.sleep(RETRACT_S)
+            state = self.read_or_stop()
+            if not (state["disc_in_tray"] and not state["disc_lifted"]):
+                stop("130", "PLACE_DISC", Place("M", nr), f"PLACE answered {' '.join(packets)}, then the state "
+                     f"{state['raw']}: bit 3 and bit 4 do not show the disc on the tray")
+            remove_marker()
+            vrb("  Closing tray...")
+            self.close_tray(Place("T", nr))
+            return "more" if state["disc_available"] else "last"
+        # 5. S14 after bit 1 read 1; 6. anything else
+        if reply == AT_HOPPER_EMPTY:
+            stop("131", "PLACE_DISC", Place("M", nr), f"PLACE answered {' '.join(packets)} after bit 1 read 1: "
+                 "a disc left the hopper and is not on the tray; the tray is out")
+        what = (f"no reply to PLACE within {PLACE_YOUNG_S} s" if not packets
+                else f"PLACE answered {' '.join(packets)}" + ("" if reply else " (out of rule R's shape)"))
+        stop("132", "PLACE_DISC", Place("M", nr), f"{what}; the tray is out")
 
-        vrb("  Closing tray...")
-        self.close_tray()
-
-        if not has_more:
-            warn("Hopper is empty — this was the last disc")
-        return has_more
-
+    def _load_step1(self, nr: int | None, settle_s: float, flavor: str | None, verb: str | None) -> None:
+        """`load` step 1, the decision table's a-rows a0 and a3-a7 (a1 and a2,
+        the marker's, refused before USB): returns at a4 (closed, nothing seen,
+        bit 4 = 0); every other row stops. Closed: bit 5 = 0 held for SETTLE_S
+        (reads 1 s apart; bit 3 = 1 at any of them: seen), then `drutil status`
+        twice 1 s apart (media at either: seen)."""
+        since: float | None = None   # the first read with the tray closed
+        while True:
+            state = self.read_or_stop()
+            if state["disc_lifted"]:
+                held(state, "before PLACE")
+            if state["tray_out"]:
+                if state["disc_in_tray"]:   # T's next: close-tray, then this run with --use-loaded
+                    stop("125", "load", Place("N", nr, next=Place("T", nr, flavor, verb).next_text()),
+                         f"tray out with a disc on it ({state['raw']})")
+                stop("126", "load", Place("N", nr, next="look; then `my-nimbie close-tray`"), f"tray out ({state['raw']})")
+            now = time.monotonic()
+            since = now if since is None else since
+            if state["disc_in_tray"]:
+                in_drive(f"bit 3 reads 1 with the tray closed ({state['raw']})")
+            if now - since >= settle_s:
+                break
+            time.sleep(1)
+        for i in (1, 2):
+            media = drutil_media()
+            if media:
+                in_drive(f"`drutil status` shows {media}")
+            if i == 1:
+                time.sleep(1)
+        dbg(f"load_disc: step 1: closed, nothing seen, bit 4 reads 0 ({state['raw']})")
     def _eject_common(self, accept: bool) -> None:
         """Shared eject logic for accept and reject.
 
@@ -4437,17 +4363,17 @@ class NimbieDeviceDryRun(NimbieDevice):
                    interval: float=0.5) -> NimbieState:
         return self._state()
 
-    def open_tray(self) -> None:
+    def read_state(self) -> NimbieState | Malformed | None:
+        msg("  [DRY-RUN] Would query device state")
+        return self._state()
+
+    def open_tray(self, place: Place | None = None) -> None:
         msg("  [DRY-RUN] Would open the tray")
         self._tray_out = True
 
-    def close_tray(self) -> None:
+    def close_tray(self, place: Place | None = None) -> None:
         msg("  [DRY-RUN] Would close the tray")
         self._tray_out = False
-
-    def place_disc(self) -> bool:
-        msg("  [DRY-RUN] Would place a disc from the hopper onto the tray")
-        return self._load_count < self._max_demo_discs
 
     def lift_disc(self) -> bool:
         msg("  [DRY-RUN] Would lift the disc from the tray")
@@ -4459,11 +4385,11 @@ class NimbieDeviceDryRun(NimbieDevice):
     def reject_disc(self) -> None:
         msg("  [DRY-RUN] Would drop the lifted disc into the reject bin")
 
-    def load_disc(self) -> bool:
+    def load_disc(self, nr: int | None, settle_s: float, flavor: str | None = None,
+                  verb: str | None = None) -> LoadResult:
         self._load_count += 1
-        has_more = self._load_count < self._max_demo_discs
         msg(f"  [DRY-RUN] Would load next disc from hopper (demo disc {self._load_count}/{self._max_demo_discs})")
-        return has_more
+        return "more" if self._load_count < self._max_demo_discs else "last"
 
     def eject_accept(self) -> None:
         msg("  [DRY-RUN] Would eject disc to accept (done) bin")
@@ -5163,7 +5089,13 @@ def cmd_load(nimbie: NimbieDevice, config: configparser.ConfigParser, _args: arg
     settle_time = config.getfloat("batch", "load_settle_time")
 
     msg("Loading next disc...")
-    has_more = nimbie.load_disc()
+    try:
+        loaded = nimbie.load_disc(None, settle_time)
+    finally:
+        if nimbie.moved:   # PLACE was written: the recorded stop no longer says where a disc is
+            BatchStatus.clear_stop()
+    if loaded == "empty":
+        hopper_empty()
 
     if not dry_run:
         vrb(f"  Waiting {settle_time}s for disc to settle...")
@@ -5173,7 +5105,6 @@ def cmd_load(nimbie: NimbieDevice, config: configparser.ConfigParser, _args: arg
             stop("075", "the mount", Place("D"), unmounted_evidence(mount_point, mount_timeout))
 
     msg("  Disc loaded and mounted.")
-    return has_more
 
 
 def _detect_disc_in_drive(nimbie: NimbieDevice):
@@ -6172,33 +6103,13 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
                 msg(f"    my-nimbie reject   — open tray, lift disc, drop to reject bin")
             else:
                 msg(f"  No disc in drive.")
-                if state["disc_available"] and sf.get("current") == "loading":
+                m = read_marker()
+                if (state["disc_available"] and sf.get("current") == "loading" and isinstance(m, Marker)
+                        and (m.step == "PLACE" or (m.step == "HAND" and m.why == "from-place"))):
                     msg("")
-                    msg("  *** RETAINER WHEEL / CAM RING MAY BE STUCK — ERROR LED LIKELY LIT ***")
-                    msg("  Disc was available in the hopper but failed to drop onto the tray.")
-                    msg("  The 3 cam wheels are driven by a common ring. If the ring jams")
-                    msg("  mid-rotation, the wheels stop at different angles and the disc")
-                    msg("  tilts and wedges instead of dropping cleanly.")
-                    msg("")
-                    msg("  Fix:")
-                    msg("    1. Power OFF the Nimbie.")
-                    msg("    2. Remove the stuck disc:")
-                    msg("         First try GENTLY pulling it UP out of the hopper.")
-                    msg("         If it will not come up, carefully push it DOWN through onto the tray.")
-                    msg("    3. If necessary, clean all 3 wheels with isopropyl alcohol")
-                    msg("       (sticky label residue / dust is the most common cause).")
-                    msg("    4. Power ON and wait. ERROR LED should be OFF; the wheels")
-                    msg("       will NOT rotate yet on first power-on — that is normal.")
-                    msg("    5. Power OFF again, then Power ON a second time. The wheels")
-                    msg("       will now rotate back to their default (home) positions.")
-                    msg("    6. Reload discs and resume the batch.")
-                    msg("")
-                    msg("  Longer-term: apply a small amount of silicone lubricant (not oil)")
-                    msg("  to the cam pivot. Acronova recommends cleaning every 500 discs.")
-                    msg("")
-                    msg("  NOTE: The Nimbie ERROR LED state is not readable via USB —")
-                    msg("  my-nimbie cannot confirm it directly. Power cycling the device")
-                    msg("  (step 4+5 above) will reset both the cam ring and the ERROR LED.")
+                    for text in (JAM_TEXT, JAM_CARE):
+                        for line in wrap_kept(text, 76, "  ", "  "):
+                            msg(line)
 
         else:
             _no_nimbie(ts)
@@ -6631,7 +6542,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
 
         if use_loaded:
             msg("\n  --use-loaded: processing disc already in drive")
-            has_more = True  # hopper status unknown, assume more discs
+            loaded: LoadResult = "more"  # hopper status unknown, assume more discs
             if not dry_run:
                 hw = nimbie.get_state(fatal=False)
                 dbg(f"cmd_next --use-loaded: state={hw}")
@@ -6655,23 +6566,10 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
             status.update("loading")
             msg("\n  Loading disc from hopper...")
             dbg("cmd_next: calling nimbie.load_disc()")
-            has_more = nimbie.load_disc()
-            dbg(f"cmd_next: load_disc returned has_more={has_more}")
-
-            # Same load-failed guard as cmd_batch: if no disc landed, don't try to mount.
-            if not dry_run and not has_more:
-                _chk = nimbie.get_state(fatal=False)
-                if _chk and not _chk["disc_in_tray"]:
-                    err("056", "Load failed: disc did not reach the tray.\n\n"
-                        "  The disc is stuck in the cam wheel clamps between the hopper and tray.\n"
-                        "\n"
-                        "  Recovery options:\n"
-                        "    my-nimbie eject   — close tray + CMD_ACCEPT → disc drops to accept bin\n"
-                        "    my-nimbie reject  — close tray + CMD_REJECT → disc drops to reject bin\n"
-                        "    my-nimbie reset   — full hardware reset + auto-recovery\n"
-                        "\n"
-                        "  After recovery, reload and retry:\n"
-                        "    my-nimbie next --use-loaded   (if disc is now seated on tray)")
+            loaded = nimbie.load_disc(status.at_nr, settle_time, status.flavor, status.mode)
+            dbg(f"cmd_next: load_disc returned {loaded}")
+            if loaded == "empty":   # next's one disc is its first
+                hopper_empty()
 
         if not dry_run:
             if not mounted(mount_point):
@@ -6802,7 +6700,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
                                  fail_reason=fail_reason, result=fail_result)
             status.at_nr = index_val + 1
 
-        if has_more:
+        if loaded == "more":
             msg("  Hopper has more discs available.")
         else:
             msg("  Hopper is empty — that was the last disc.")
@@ -6964,7 +6862,6 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         msg(f"  Dir naming: {preview_dir_name}  (preview for disc #1)")
 
         first_disc_use_loaded = use_loaded
-        batch_exit_reason = ""   # set on abnormal exit; used for result trailer
 
         while not interrupted:
             _wait_if_paused(status)
@@ -6987,7 +6884,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             status.start_disc_timer()
             if first_disc_use_loaded:
                 msg("  --use-loaded: processing disc already in drive")
-                has_more = True  # assume more in hopper
+                loaded: LoadResult = "more"  # assume more in hopper
                 first_disc_use_loaded = False  # only skip loading for first disc
                 # Disc may not be mounted (e.g. unmounted before crash).
                 # macOS only mounts on a physical tray insertion — open + close tray to trigger it.
@@ -7001,25 +6898,12 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             else:
                 status.update("loading", status.disc_nr)
                 msg("  Loading disc from hopper...")
-                has_more = nimbie.load_disc()
-
-                # Verify a disc actually landed on the tray. place_disc() can return False
-                # when the hopper appears empty AND no disc reached the tray (e.g. disc
-                # fell into the transit chute and automatic recovery couldn't seat it).
-                # In that case, skip wait_for_mount — there's nothing to mount.
-                if not dry_run and not has_more:
-                    _chk = nimbie.get_state(fatal=False)
-                    if _chk and not _chk["disc_in_tray"]:
-                        warn("  Load failed: disc did not reach the tray — stuck in cam wheel clamps.\n"
-                             "  Use 'my-nimbie eject' or 'my-nimbie reject' to release it, then reload.")
-                        status.update("load-failed", status.disc_nr)
-                        total_elapsed = status.get_disc_total_elapsed()
-                        status.record_reject(index=index_val, dir_name="", source_size=0,
-                                             elapsed=0.0, rc=1, total_elapsed=total_elapsed,
-                                             result="ABORTED", fail_reason="n/a")
-                        msg("  Stopping batch — cannot continue without a disc in drive.")
-                        batch_exit_reason = "ABORTED: load failed — disc did not reach tray"
-                        break
+                loaded = nimbie.load_disc(index_val, settle_time, status.flavor, status.mode)
+                if loaded == "empty":
+                    if status.disc_nr == 1:   # the run's first disc: nothing was read
+                        hopper_empty()
+                    msg("  Hopper empty. Stopping.")
+                    break
 
             if not dry_run:
                 if not mounted(mount_point):
@@ -7150,7 +7034,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                                      fail_reason=batch_fail_reason, result=batch_fail_result)
                 status.at_nr = index_val + 1
 
-            if not has_more:
+            if loaded != "more":
                 msg("  Hopper empty. Stopping.")
                 break
 
@@ -7164,7 +7048,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         # Summary
         final_state = "interrupted" if interrupted else "finished"
         status.finish(final_state)
-        status.write_result_trailer("INTERRUPTED" if interrupted else batch_exit_reason or "FINISHED")
+        status.write_result_trailer("INTERRUPTED" if interrupted else "FINISHED")
 
         msg(f"\n{'=' * 60}")
         msg(f"  Batch {final_state} (flavor: {flavor_label})")
@@ -8438,7 +8322,7 @@ def _remount_case(_argv: list[str]) -> None:
 
 _CHILD_CASES["remount"] = _remount_case
 
-LOADED: Final = True   # what a prefix test's load_disc returns: a disc on the tray
+LOADED: Final[LoadResult] = "more"   # what a prefix test's load_disc returns: a disc on the tray
 
 # Every cell id of the decision table: each TestTable* checks its case ids against it
 TABLE_CELLS: Final = tuple("""
@@ -8465,7 +8349,7 @@ def _stopped_case(argv: list[str]) -> None:
     def find(vid: int, _pid: int) -> UsbDevice | None:
         return dev if vid == NIMBIE_VID else None
 
-    def load(*_a: object) -> bool:
+    def load(*_a: object) -> LoadResult:
         if argv[0] == "err":
             err("999", "the test's load_disc")
         if argv[0] == "exit130":
@@ -8554,7 +8438,7 @@ def _collector_blocked_case(argv: list[str]) -> None:
     def find(vid: int, _pid: int) -> UsbDevice | None:
         return dev if vid == NIMBIE_VID else None
 
-    def load(*_a: object) -> bool:
+    def load(*_a: object) -> LoadResult:
         n = len(dev.writes)
         dev.script((CMD_GET_STATE[0], 0), FakeRead(b"OK", block=True), FakeRead(b"{000000000}"),
                    FakeRead(AT_OK.encode()))
@@ -10000,7 +9884,8 @@ class _MarkerRun(unittest.TestCase):
     def setUp(self) -> None:
         self.clock = FakeClock()
 
-    def _main(self, argv: list[str], *devs: FakeDev) -> tuple[int, str]:
+    def _main(self, argv: list[str], *devs: FakeDev, real: bool = False) -> tuple[int, str]:
+        """main with ARGV; load_disc errs 999, or with REAL is the real one."""
         import contextlib, io
         from unittest import mock
 
@@ -10009,7 +9894,8 @@ class _MarkerRun(unittest.TestCase):
 
         out = io.StringIO()
         rc = 0
-        with fake_usb(*devs), self.clock, mock.patch.object(NimbieDevice, "load_disc", load_case), \
+        load = contextlib.nullcontext() if real else mock.patch.object(NimbieDevice, "load_disc", load_case)
+        with fake_usb(*devs), self.clock, load, \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
                 mock.patch.object(sys, "argv", ["my-nimbie", "--config", os.path.join(scratch(), "conf"), *argv]):
             try:
@@ -10066,13 +9952,133 @@ class _MarkerRun(unittest.TestCase):
         return [x for x in fakedev_log(scratch())[start:] if x.startswith("W ")]
 
 
-class TestTableA(_MarkerRun):
+class IdleDev(FakeDev):
+    """A FakeDev whose GET_STATE reply ends as the Nimbie's does, with two
+    empty packets (README "Response Sequence"), so a state read under a
+    FakeClock costs no 20 s read timeout. FN, when set, gives each reply's bits
+    from the base bits (STATE, bit 5 from <scratch>/tray); `out_reads` counts
+    the replies whose base bit 5 reads 1, `asked` the clock time of each
+    GET_STATE write."""
+
+    def __init__(self, state: str = "010000000", fn: Callable[[IdleDev, str], str] | None = None) -> None:
+        super().__init__(state)
+        self.fn = fn
+        self.out_reads = 0
+        self.asked: list[float] = []
+
+    def bits(self) -> str:
+        b = super().bits()
+        self.out_reads += b[5] == "1"
+        return b if self.fn is None else self.fn(self, b)
+
+    def write(self, endpoint: int, data: bytes | bytearray, timeout: int | None = None) -> int:
+        pkt = bytes(data)
+        state = len(pkt) == 8 and (pkt[2], pkt[3]) == (CMD_GET_STATE[0], 0) and not self.replies.get((pkt[2], pkt[3]))
+        n = super().write(endpoint, data, timeout)
+        if state:
+            self.asked.append(time.monotonic())
+            self.queue.extend([FakeRead(b""), FakeRead(b"")])
+        return n
+
+
+def _loaded_case(argv: list[str]) -> None:
+    """main with ARGV and the real load_disc on an IdleDev (hopper loaded, tray
+    closed): PLACE answers `OK`, then `AT+S07` once a line arrives on
+    <scratch>/release, the state unchanged (bit 3 reads 0: load stops M)."""
+    s = scratch()
+    dev = IdleDev()
+    dev.script(CMD_PLACE_DISC, FakeRead(b"OK"), FakeRead(AT_PLACED.encode(), block=True))
+    sys.argv = ["my-nimbie", "--config", os.path.join(s, "conf"), *argv]
+    with fake_usb(dev):
+        main()
+
+
+_CHILD_CASES["loaded"] = _loaded_case
+
+
+class _LoadRun(_MarkerRun):
+    """`load` in-process with the real load_disc on an IdleDev, under one FakeClock."""
+
+    PLACE_W: Final = "W " + bytes([0, 0, *CMD_PLACE_DISC, 0, 0, 0, 0]).hex()
+    DRUTIL_MEDIA: Final = _FAKE_TOOLS["drutil"].replace("Type: No Media Inserted",
+                                                         "Type: DVD-ROM              Name: /dev/disk4")
+    DRUTIL_FAILS: Final = _FAKE_TOOLS["drutil"].replace(
+        """  *" status "*) printf""", """  *" status "*) echo 'drutil: no such drive' >&2; exit 1; printf""")
+
+    def _load(self, dev: FakeDev, *argv: str) -> tuple[int, str]:
+        return self._main(["load", *argv], dev, real=True)
+
+    @staticmethod
+    def _landing(dev: FakeDev, bits: str = "010100000", *before: bytes) -> None:
+        """PLACE answers BEFORE, `OK`, `AT+S07`, the state then BITS (the disc on the tray)."""
+        dev.script(CMD_PLACE_DISC, *before, FakeRead(b"OK"),
+                   FakeRead(AT_PLACED.encode(), hook=lambda: setattr(dev, "state", bits)))
+
+    @staticmethod
+    def _mounted() -> None:
+        with open(os.path.join(scratch(), "mounted"), "w") as f:
+            f.write(os.path.join(scratch(), "mnt") + "\n")
+
+    @staticmethod
+    def _drutil(body: str) -> None:
+        write_fake_tool(scratch(), "drutil", body)
+
+    @staticmethod
+    def _flat(out: str) -> str:
+        return " ".join(out.split())
+
+    def _places(self) -> int:
+        return self._writes().count(self.PLACE_W)
+
+    def _after_place(self) -> list[str]:
+        """The writes after the first PLACE."""
+        w = self._writes()
+        return w[w.index(self.PLACE_W) + 1:]
+
+    @staticmethod
+    def _status_file(*lines: str) -> None:
+        with open(STATUS_FILE, "w") as f:
+            f.write("".join(x + "\n" for x in lines))
+
+    @staticmethod
+    def _settle_0() -> None:
+        """The scratch's config with load_settle_time 0 (a child's real-time step 1)."""
+        path = os.path.join(scratch(), "conf")
+        with open(path) as f:
+            text = f.read()
+        with open(path, "w") as f:
+            f.write(re.sub(r"(?m)^    load_settle_time = .*$", "    load_settle_time = 0", text))
+
+    def _child(self, *argv: str) -> subprocess.Popen[bytes]:
+        """The child case `loaded ARGV`, its group SIGKILLed at the test's end."""
+        child = start_child_case("loaded", *argv)
+
+        def end() -> None:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+        self.addCleanup(end)
+        return child
+
+    def _wait_place(self, child: subprocess.Popen[bytes]) -> None:
+        """Until the child wrote PLACE (30 s at most)."""
+        deadline = _real_monotonic() + 30
+        while self.PLACE_W not in fakedev_log(scratch()):
+            self.assertIsNone(child.poll(), child_output(scratch()))
+            self.assertLess(_real_monotonic(), deadline, child_output(scratch()))
+            _real_sleep(0.1)
+
+
+class TestTableA(_LoadRun):
     """The decision table's part a, before any motion: a1 (a PLACE, LIFT or
     REJECT marker) refuses M before USB, a2 (a HAND marker) G, for load, next,
-    batch and v2.3's moving eject and reject."""
+    batch and v2.3's moving eject and reject; a0 and a3-a7 for `load` step 1."""
 
     PART: Final = "a"
-    CELLS: Final = ("a1/load", "a2/load", "a1/eject", "a2/eject")   # the rows built so far: S1.7d
+    CELLS: Final = ("a1/load", "a2/load", "a1/eject", "a2/eject",   # the rows built so far: S1.7d, S1.8
+                    "a0/load", "a3/load", "a4/load", "a5/load", "a6/load", "a7/load")
     CASES: Final[tuple[tuple[str, str, list[str], Marker], ...]] = (
         ("a1/load", "load PLACE", ["load"], Marker(7, 1_000_000 - 300, "PLACE", "-", 4242, motion="PLACE")),
         ("a1/load", "next LIFT", ["next"], Marker(7, 1_000_000 - 300, "LIFT", "000101100", 4242, motion="LIFT")),
@@ -10085,9 +10091,34 @@ class TestTableA(_MarkerRun):
         ("a2/eject", "eject HAND", ["eject"], Marker(7, 1_000_000 - 30, "HAND", "-", 4242, why="from-place")),
         ("a2/eject", "reject HAND", ["reject"], Marker(None, 1_000_000 - 30, "HAND", "-", 4242, why="first-run")),
     )
+    # `load` step 1 with no marker: (id, label, the state, the tray, drutil's media, GET_STATE's first
+    # reply (None: IdleDev's), the stop's code and text (None: the disc lands), the marker after it)
+    LOAD: Final[tuple[tuple[str, str, str, str, bool, tuple[bytes, ...] | None, str | None, str, str | None], ...]] = (
+        ("a0/load", "a failed read", "010000000", "in", False, (), "121",
+         "stopped at the state read: a USB write or read failed; no reply to GET_STATE", None),
+        ("a0/load", "malformed", "010000000", "in", False,
+         (b"OK", b"{010000000}", b"{010000000}", AT_OK.encode(), b"", b""), "122",
+         "stopped at the state read: #? may be in the mechanism; a marker, if any, is kept; the device answered "
+         "out of shape: OK {010000000} {010000000} AT+O", "HAND -"),
+        ("a3/load", "bit 4", "010010000", "in", False, None, "123",
+         "stopped at load: bit 4 reads 1 and nothing explains it: a disc may be in the mechanism; a HAND marker for "
+         "#? is written; bit 4 reads 1 before PLACE (010010000)", "HAND 010010000"),
+        ("a4/load", "closed, nothing seen", "010000000", "in", False, None, None, "", None),
+        ("a5/load", "media", "010000000", "in", True, None, "124",
+         "stopped at load: #? in the closed drive, not known to be read; a disc is in the drive: `drutil status` "
+         "shows DVD-ROM", None),
+        ("a5/load", "bit 3 with the tray closed", "010100000", "in", False, None, "124",
+         "a disc is in the drive: bit 3 reads 1 with the tray closed (010100000)", None),
+        ("a6/load", "tray out, a disc on it", "010100000", "out", False, None, "125",
+         "stopped at load: nothing moved, nothing in hand; tray out with a disc on it (010101000); next: "
+         "`my-nimbie close-tray`, then `my-nimbie batch <flavor> --use-loaded --offset <its number - 1>`", None),
+        ("a7/load", "tray out, empty", "010000000", "out", False, None, "126",
+         "stopped at load: nothing moved, nothing in hand; tray out (010001000); next: look; then "
+         "`my-nimbie close-tray`", None),
+    )
 
     def test_a_its_cells(self) -> None:
-        ids = {c[0] for c in self.CASES}
+        ids = {c[0] for c in self.CASES} | {c[0] for c in self.LOAD}
         self.assertLessEqual(ids, set(TABLE_CELLS))
         self.assertEqual({i for i in ids if not i.startswith(self.PART)}, set())
         self.assertLessEqual(set(self.CELLS), ids)
@@ -10117,6 +10148,282 @@ class TestTableA(_MarkerRun):
         self.assertIn("ERROR 105 [1]: stopped at the marker: #? must be taken out by hand", out)
         self.assertNotIn(self.REACHED, out)
         self.assertEqual(dev.writes, [])
+
+    def test_d_load_step_1(self) -> None:
+        for cell, label, state, tray, media, reply, code, text, marker in self.LOAD:
+            new_scratch()
+            self._tray(tray)
+            if media:
+                self._drutil(self.DRUTIL_MEDIA)
+            dev = IdleDev(state)
+            if reply is not None:
+                dev.script((CMD_GET_STATE[0], 0), *reply)
+            self._landing(dev)
+            self._mounted()
+            rc, out = self._load(dev)
+            flat = self._flat(out)
+            tray_moves = self._tray_moves()
+            m = read_marker()
+            if code is None:
+                self.assertEqual(rc, 0, f"{cell} {label}: {out}")
+                self.assertEqual(self._places(), 1, f"{cell} {label}")
+                self.assertEqual(tray_moves, ["drutil -drive 1 tray eject", "drutil -drive 1 tray close"], cell)
+                self.assertEqual([c for c in calls(scratch()) if c.startswith("drutil")][:2], ["drutil status"] * 2)
+                self.assertIsNone(m, cell)
+                continue
+            self.assertEqual(rc, 1, f"{cell} {label}: {out}")
+            self.assertIn(f"ERROR {code} [1]: ", flat, f"{cell} {label}")
+            self.assertIn(text, flat, f"{cell} {label}")
+            self.assertEqual(self._places(), 0, f"{cell} {label}")
+            self.assertEqual(tray_moves, [], f"{cell} {label}")
+            got = None if m is None else f"{m.step} {m.state}" if isinstance(m, Marker) and m.nr is None else repr(m)
+            self.assertEqual(got, marker, f"{cell} {label}")
+
+    def test_e_a3s_hand_marker_refuses_the_next_load_a2(self) -> None:
+        rc, out = self._load(IdleDev("010010000"))
+        self.assertIn("ERROR 123 [1]", out)
+        dev = IdleDev("010000000")
+        self._landing(dev)
+        rc, out = self._load(dev)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 105 [1]: stopped at the marker: #? must be taken out by hand", out)
+        self.assertEqual(dev.writes, [])
+
+
+class TestLoadDisc(_LoadRun):
+    """load_disc's cases without a cell id (the design's test rules, S1.8;
+    the a-rows are TestTableA's)."""
+
+    def test_a_a_place_read_that_times_out_stops_m_with_the_marker_and_the_tray_out(self) -> None:
+        dev = IdleDev()
+        rc, out = self._load(dev)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 132 [1]: stopped at PLACE_DISC: #? may be in the mechanism", out)
+        self.assertIn("no reply to PLACE within 125 s; the tray is out", out)
+        self.assertEqual(self._places(), 1, out)
+        self.assertEqual(self._after_place(), [], out)
+        self.assertNotIn("drutil -drive 1 tray close", calls(scratch()))
+        m = read_marker()
+        assert isinstance(m, Marker), m
+        self.assertEqual((m.nr, m.step, m.motion, m.pid), (None, "PLACE", "PLACE", os.getpid()))
+
+    def test_b_the_motion_reads_with_the_time_left_and_never_with_0(self) -> None:
+        for left, timeouts in ((0.0004, [1000, 1]), (0.0, [1000])):
+            new_scratch()
+            dev = IdleDev()
+            with self.clock:
+                d = NimbieDevice(ctx="run")
+                d.dev = dev
+                dev.script(CMD_PLACE_DISC, FakeRead(b"OK", hook=lambda: self.clock.advance(1.0 - left)))
+                packets = d.motion(CMD_PLACE_DISC, 1.0, "PLACE_DISC")
+            self.assertEqual(packets, ["OK"], left)
+            self.assertEqual(dev.read_timeouts, timeouts, left)
+
+    def test_c_bit3_late_after_the_open_stops_t_before_place(self) -> None:
+        # bit 3 = 1 from the third read of the bit-3 poll on (two TRAY_OPEN_OK reads before it)
+        dev = IdleDev(fn=lambda d, b: b[:3] + ("1" if d.out_reads >= 5 else b[3]) + b[4:])
+        rc, out = self._load(dev)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 128 [1]: stopped at load: #? on the open tray, nothing held", out)
+        self.assertEqual(self._places(), 0, out)
+
+    def test_d_s14_after_bit1_stops_m_with_the_marker_kept_and_the_tray_out(self) -> None:
+        dev = IdleDev()
+        dev.script(CMD_PLACE_DISC, FakeRead(b"OK"),
+                   FakeRead(AT_HOPPER_EMPTY.encode(), hook=lambda: setattr(dev, "state", "000000000")))
+        rc, out = self._load(dev)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 131 [1]: stopped at PLACE_DISC: #? may be in the mechanism", out)
+        self.assertIn("a disc left the hopper and is not on the tray", out)
+        self.assertNotIn("drutil -drive 1 tray close", calls(scratch()))
+        m = read_marker()
+        self.assertTrue(isinstance(m, Marker) and m.step == "PLACE", m)
+        dev = IdleDev()
+        rc, out = self._load(dev)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(dev.writes, [], out)
+
+    def test_e_a_reply_queued_before_place_breaks_rule_r(self) -> None:
+        dev = IdleDev()
+        self._landing(dev, "010100000", b"{010000000}")
+        rc, out = self._load(dev)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 132 [1]: stopped at PLACE_DISC: #? may be in the mechanism", out)
+        self.assertIn("PLACE answered {010000000} OK AT+S07 (out of rule R's shape)", out)
+        self.assertNotIn("drutil -drive 1 tray close", calls(scratch()))
+        self.assertIsInstance(read_marker(), Marker)
+
+    def test_f_the_last_disc_is_last(self) -> None:
+        import contextlib, io
+        dev = IdleDev()
+        self._landing(dev, "000100000")
+        out = io.StringIO()
+        with self.clock, contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            d = NimbieDevice(ctx="run")
+            d.dev = dev
+            self.assertEqual(d.load_disc(7, 5), "last", out.getvalue())
+        self.assertNotIn("Load failed", out.getvalue())
+        self.assertIsNone(read_marker())
+        self.assertEqual(self._tray_moves()[-1], "drutil -drive 1 tray close")
+
+    def test_g_drutil_status_failing_stops_n_before_the_open(self) -> None:
+        self._drutil(self.DRUTIL_FAILS)
+        dev = IdleDev()
+        rc, out = self._load(dev)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 127 [1]: stopped at drutil status: nothing moved, nothing in hand; "
+                      "drutil status failed: rc 1, drutil: no such drive", out)
+        self.assertEqual(self._tray_moves(), [], out)
+
+    def test_h_media_at_the_second_drutil_read_is_seen(self) -> None:
+        self._drutil(_FAKE_TOOLS["drutil"].replace(
+            """  *" status "*) printf '   Vendor   Product           Rev\\n   PIONEER  BD-RW   BDR-XD05 1.10\\n\\n"""
+            """           Type: No Media Inserted\\n' ;;""",
+            """  *" status "*) if [ "$(grep -c 'drutil status' '{S}/calls')" -ge 2 ]; then """
+            """echo '           Type: DVD-ROM'; else echo '           Type: No Media Inserted'; fi ;;"""))
+        dev = IdleDev()
+        rc, out = self._load(dev)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 124 [1]: stopped at load: #? in the closed drive, not known to be read; "
+                      "a disc is in the drive: `drutil status` shows DVD-ROM", out)
+        self.assertEqual([c for c in calls(scratch()) if c.startswith("drutil")], ["drutil status"] * 2)
+        self.assertEqual(self._tray_moves(), [], out)
+
+    def test_i_drutil_is_asked_once_bit5_held_0_for_load_settle_s(self) -> None:
+        from unittest import mock
+        self._drutil(self.DRUTIL_MEDIA)
+        asked: list[float] = []
+        real = run_tool
+
+        def tool(name: str, *args: str, timeout: float | None = None, log_output: bool = True
+                 ) -> subprocess.CompletedProcess[str]:
+            if args[:1] == ("status",):
+                asked.append(time.monotonic())
+            return real(name, *args, timeout=timeout, log_output=log_output)
+
+        dev = IdleDev()
+        with mock.patch.object(sys.modules[__name__], "run_tool", tool):
+            rc, out = self._load(dev)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 124 [1]", out)
+        self.assertGreaterEqual(asked[0] - dev.asked[0], 5, (asked, dev.asked))
+
+    def test_j_step_2s_last_read(self) -> None:
+        for bit, code, where in ((3, "128", "#? on the open tray, nothing held"),
+                                 (4, "123", "bit 4 reads 1 and nothing explains it")):
+            new_scratch()
+            # the read after the bit-3 poll: two TRAY_OPEN_OK reads and four poll reads before it (each
+            # read takes POST_SEND's 0.3 s, then 1 s to the next: reads at 0.3, 1.6, 2.9 and 4.2 s of 5 s)
+            dev = IdleDev(fn=lambda d, b, bit=bit: b[:bit] + ("1" if d.out_reads >= 7 else b[bit]) + b[bit + 1:])
+            rc, out = self._load(dev)
+            self.assertEqual(rc, 1, out)
+            self.assertIn(f"ERROR {code} [1]: stopped at load: {where}", out)
+            self.assertIn("after the open", out)
+            self.assertEqual(self._places(), 0, out)
+            m = read_marker()
+            if bit == 4:
+                self.assertTrue(isinstance(m, Marker) and m.step == "HAND" and m.nr is None, m)
+            else:
+                self.assertIsNone(m)
+
+    def test_k_a_stop_recorded_before_the_motion_writes_nothing(self) -> None:
+        from unittest import mock
+        real = NimbieDevice.motion
+
+        def motion(d: NimbieDevice, packet: tuple[int, ...], deadline_s: float, description: str) -> list[str]:
+            global _STOP
+            _STOP = Stop("998", "the test's stop", 1, threading.current_thread().name, Place("N"), "")  # pyright: ignore[reportConstantRedefinition]
+            return real(d, packet, deadline_s, description)
+
+        dev = IdleDev()
+        with mock.patch.object(NimbieDevice, "motion", motion):
+            rc, out = self._load(dev)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(self._places(), 0, out)
+
+    def test_l_a_load_that_places_clears_the_recorded_stop(self) -> None:
+        stopped = ("mode=batch", "state=stopped", "pid=99999999", "flavor=readdvd", "markers=yes", "stop=124 D 7")
+        self._status_file(*stopped)
+        self._tray("out")   # a7/load: refused before PLACE, the stop kept
+        rc, out = self._load(IdleDev())
+        self.assertIn("ERROR 126 [1]", out)
+        self.assertEqual(BatchStatus.read_stop(), RecordedStop("124", "D", 7, "readdvd", "batch", ""))
+        self._tray("in")
+        dev = IdleDev()
+        self._landing(dev)
+        self._mounted()
+        rc, out = self._load(dev)
+        self.assertEqual(rc, 0, out)
+        self.assertIsNone(BatchStatus.read_stop())
+        self.assertNotIn("stop=", "".join(_read_lines(STATUS_FILE)))
+
+    def test_m_beside_a_load_in_place_with_run_deleted_a_second_load_is_refused(self) -> None:
+        self._settle_0()
+        release_fifo(scratch())
+        child = self._child("load")
+        self._wait_place(child)
+        m = read_marker()
+        self.assertTrue(isinstance(m, Marker) and m.motion == "PLACE" and m.pid == child.pid, m)
+        os.unlink(RUN_FILE)
+        with open(os.path.join(scratch(), "ps-ax"), "w") as f:
+            f.write(f"{child.pid} 1 {self.ME} /usr/bin/python3 /x/my-nimbie.py load\n")
+        rc, out = self._main(["load"], IdleDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 112 [1]", out)
+        self.assertIn(f"my-nimbie runs: {child.pid} {self.ME}", out)
+        self.assertFalse(os.path.lexists(RUN_FILE))
+
+    def test_n_with_real_time_and_the_collector_nothing_is_written_between_place_and_s07(self) -> None:
+        self._settle_0()
+        release_fifo(scratch())
+        child = self._child("next")
+        self._wait_place(child)
+        _real_sleep(1)   # the collector asks every 0.1 s
+        write_release(scratch())
+        self.assertEqual(child.wait(timeout=60), 1, child_output(scratch()))
+        self.assertIn("ERROR 130 [1]: stopped at PLACE_DISC", child_output(scratch()))
+        with open(os.path.join(scratch(), "fakedev.log")) as f:
+            raw = [ln.split(" ", 2) for ln in f.read().splitlines()]
+        place = next(i for i, x in enumerate(raw) if f"{x[2]}" == self.PLACE_W)
+        s07 = next(i for i, x in enumerate(raw) if x[2] == "R " + AT_PLACED.encode().hex())
+        self.assertEqual([x for x in raw[place + 1:s07] if x[2].startswith("W ")], [])
+        self.assertTrue(any(x[1] != "MainThread" and x[2].startswith("W ") for x in raw[:place]), raw[:place])
+
+    def test_o_batch_offset_12s_first_disc_stops_n_13(self) -> None:
+        self._settle_0()
+        self._drutil(self.DRUTIL_FAILS)
+        child = self._child("batch", "--offset", "12")
+        self.assertEqual(child.wait(timeout=60), 1, child_output(scratch()))
+        out = " ".join(child_output(scratch()).split())
+        self.assertIn("ERROR 127 [1]: stopped at drutil status: nothing moved, nothing in hand;", out)
+        self.assertIn("--offset 12`, which starts at #13", out)
+        self.assertIn("stop=127 N 13", _read_lines(STATUS_FILE))
+
+    def _jam(self, marker: Marker | None) -> str:
+        self._status_file("mode=batch", "state=running", "pid=99999999", "flavor=readdvd", "markers=yes",
+                          "current=loading")
+        if marker is not None:
+            self._marker(marker)
+        rc, out = self._main(["status"], IdleDev("010000000"))
+        self.assertEqual(rc, 0, out)
+        return self._flat(out)
+
+    def test_p_status_after_a_death_in_place_names_check_gripper_while_the_marker_stays(self) -> None:
+        out = self._jam(Marker(7, 1_000_000 - 130, "PLACE", "-", 4242, motion="PLACE"))
+        self.assertIn(" ".join(JAM_TEXT.split()), out)
+        self.assertIn(" ".join(JAM_CARE.split()), out)
+        self.assertLess(out.index("if ERROR is lit or flashes: nothing else to send"), out.index("check-gripper"))
+        self.assertEqual([p for p in TestNoStaleText.FALSIFIED if p in out], [])   # the old block's heading
+        self.assertEqual([p for p in TestNoStaleText.FALSIFIED_ANY_CASE
+                          if re.search(rf"\b{re.escape(p)}\b", out, re.IGNORECASE)], [])
+        new_scratch()
+        out = self._jam(Marker(7, 1_000_000 - 30, "HAND", "-", 4242, why="from-place"))
+        self.assertIn(" ".join(JAM_TEXT.split()), out)
+
+    def test_q_status_after_a_death_in_place_without_a_marker_names_no_jam(self) -> None:
+        out = self._jam(None)
+        self.assertIn("No disc in drive.", out)
+        self.assertNotIn("died while placing", out)
 
 
 class TestMarkerRules(_MarkerRun):
@@ -11547,11 +11854,12 @@ class TestNoStaleText(unittest.TestCase):
                             "and again while `ps -p` lists it", "do not touch its switch; 2.4 cannot clear this",
                             "only when its status file says paused", ", and nothing below applies",
                             "twice (a paused v2.3 batch", "do not touch its switch or the cable; 2.4 cannot clear this",
-                            "(its `on_load` command)"]
+                            "(its `on_load` command)", "before every PLACE_DISC retry", "RETAINER WHEEL"]
     # in any case, on word boundaries; in README only above the protocol reference,
     # which records what was done, dated
     FALSIFIED_ANY_CASE: list[str] = ["switch off", "turn off", "turning off", "power cycle if needed",
-                                     "power on the nimbie", "if its LEDs are dark it is off"]
+                                     "power on the nimbie", "if its LEDs are dark it is off", "power cycle the Nimbie",
+                                     "power cycle Nimbie", "power off", "power cycling"]
     PROTOCOL_HEADING: Final = "## Nimbie NB21 USB Protocol Reference"
 
     def _readme(self) -> str:
@@ -12767,7 +13075,8 @@ class TestDebugCalls(unittest.TestCase):
                     "check_write", "NimbieDevice._send_command",
                     "write_marker", "remove_marker",
                     "lock_run", "held_content", "v23_run", "live_reader", "first_state",
-                    "create_run", "marker_age", "status_command", "other_runs")
+                    "create_run", "marker_age", "status_command", "other_runs",
+                    "NimbieDevice.motion", "NimbieDevice.load_disc")
 
     def test_each_listed_unit_calls_dbg(self) -> None:
         import ast

@@ -479,10 +479,9 @@ the mechanism fired and the disc landed, but USB dropped before the state could
 be read. Without a pre-retry state check, the next PLACE_DISC attempt drops a
 second disc onto the first.
 
-**Prevention:** my-nimbie checks `disc_in_tray` state before every PLACE_DISC
-retry. If the previous attempt physically succeeded (disc landed) but was missed
-due to USB instability, the retry is skipped. This guard is not present in the
-reference code (nimbiestatemachine, nimbie-driver.py).
+**Prevention:** 2.4 sends PLACE once and never retries; it refuses PLACE while
+bit3 or bit4 reads 1, the drive shows media, or the marker exists; it waits 5 s
+after each open for a late bit 3.
 
 **2. Static cling (physical):** The lacquered surfaces of DVD/CD media can
 develop electrostatic charge, causing two discs to stick together in the hopper
@@ -492,9 +491,11 @@ to only load one disc at a time — look out for discs that are stuck together."
 
 **Prevention:** Fan the discs before loading if static cling is suspected.
 
-**If two discs load:** Power off immediately — the rattling sound of two discs
-spinning against each other indicates double loading. Remove the extra disc before
-resuming.
+**If two discs load** (a rattling sound from the drive): press Ctrl-C: the run
+ends the reader and stops with the discs in the drive; then `my-nimbie open-tray`,
+take both off by hand, `my-nimbie close-tray`, put them on top of the hopper one
+at a time, and run again with the stop line's `--offset` (without `--use-loaded`).
+2.4 does not detect a double load.
 
 ---
 
@@ -1032,15 +1033,11 @@ the microcontroller is unresponsive to USB reads.
 mechanical operation, the reads time out. With a short timeout, this triggers
 `[Errno 60]` which cascades to `[Errno 5]`, killing the USB bus.
 
-**The solution in my-nimbie:** After sending `PLACE_DISC`, do NOT read from the
-IN endpoint. Instead:
-
-1. Send the command (write only, no read)
-2. Sleep 5 seconds for the mechanism to complete
-3. Poll `GET_STATE` to confirm `disc_in_tray = 1`
-
-This approach is simpler and more reliable than the reference code's approach of
-using a 20-second read timeout and waiting for the AT+ response.
+**In my-nimbie:** after PLACE, my-nimbie reads its reply (OK, then AT+S07 about
+12.6 s later) for up to 125 s under the USB lock, and sends nothing meanwhile: no
+`GET_STATE` between the write and the reply. A reply that is not `OK`, then one
+`AT+xx` (a state reply queued from an earlier read) stops the run M, the marker
+kept.
 
 ### Dropper Retraction Delay
 
