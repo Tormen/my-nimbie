@@ -187,7 +187,7 @@ my-nimbie batch readdvd --target-dir /Volumes/ext-data/
 | `reject` | (also) Tell a paused batch/next to reject the current disc |
 | `stop` | Tell a paused batch or next to stop; the disc stays in the drive |
 | `cancel` | Cancel a running batch/next (sends SIGINT to the process) |
-| `reset` | Show the device state; bootloader recovery |
+| `reset` | Show the device state; bootloader recovery; `--check-gripper`, the marker's last exit |
 
 ### Global Options
 
@@ -221,6 +221,7 @@ my-nimbie batch readdvd --target-dir /Volumes/ext-data/
 |--------|-------------|
 | (none) | Normal mode: prints the device state, moves nothing (to move a disc: `eject`, `reject`, `close-tray`). Bootloader mode: prints `my-nimbie reset --sign-and-reset`, sends nothing |
 | `--diagnostics` | Show device diagnostics (state, DIAG values, bootloader info) |
+| `--check-gripper` | With the hopper empty and no lit or flashing ERROR: looks at the tray and the drive, then sends ACCEPT (`52 02`) once and says where the disc went (see "Monitoring") |
 | `--sign-and-reset` | Bootloader recovery: PROGRAM_COMPLETE, SIGN_FLASH twice, 60 s, RESET_DEVICE |
 
 One `reset` runs one action: its action flags exclude each other. The bootloader
@@ -419,7 +420,8 @@ and the collector writes nothing after a stop of the run.
 One verb uses the Nimbie at a time. Every verb that opens USB or runs `drutil` or
 `diskutil` holds `run` (see "State and log files") for its lifetime: one that moves
 (`load`, `next`, `batch`, `eject`, `reject`, `open-tray`, `close-tray`, `reset
---sign-and-reset`) alone, the others (`status`, `reset`, `probe`, `unmount`) shared.
+--sign-and-reset`, `reset --check-gripper`) alone, the others (`status`, `reset`,
+`probe`, `unmount`) shared.
 Beside a run that moves, a second such verb refuses with ERROR 087, its line ending
 "load by <user> since <time>; next: wait, or `my-nimbie cancel` as <user>" (and,
 when that run is stopped by Ctrl-Z, "`kill -CONT <pid>` lets it go on"); beside a
@@ -438,8 +440,13 @@ running) refuses the next verb that moves, and `unmount`, with ERROR 097: "a rea
 `unpause` removes the flag and resumes it; with no live reader each says so ("no
 reader to suspend (<why>)"), rc 0. Both act only on the invoking user's run (ERROR
 099 otherwise). `status` prints the marker first, `marker <path>: #N since <t> at
-<step>`, followed by "; in flight: <verb> pid <P>" beside a live run, or by "; wait
-until <t>" while the motion it names may still run.
+<step>`, followed by "; in flight: <verb> pid <P>" beside a live run, by "; wait
+until <t>" while the motion it names may still run, by the ahead text while its
+time lies ahead of the clock, else by "; next: (hopper empty; if ERROR is lit or
+flashes: nothing else to send) `my-nimbie reset --check-gripper`". Every status
+file a run writes holds `markers=yes`: that run writes the marker before each
+motion of the gripper and the dropper, so with such a file and no marker the
+mechanism was at rest.
 
 A verb that opens USB reads the marker first. While its motion may still run (a
 PLACE 125 s, any other motion 36 s; an unreadable marker 125 s from its file's
@@ -468,6 +475,34 @@ writes HAND `#?` first. Each rewrites the marker with `motion=OPEN` or
 clears the last run's recorded stop. With a marker and no Nimbie enumerated, a verb
 that connects to the Nimbie stops U (ERROR 152), the marker kept.
 
+`reset --check-gripper` is the marker's last exit, and the one next of every
+stop that leaves a disc in the mechanism (M, G, H, U with a marker, R). It wants
+the hopper empty and no lit or flashing ERROR (then nothing else is sent: what
+ACCEPT does to a jammed cam ring is not observed). After the refusals above it
+reads the state (a failure U, a reply out of shape M), then looks: with the tray
+out at bit 3, closed once bit 5 held 0 for `load_settle_time`, then at two `drutil
+status` reads 1 s apart. Under a PLACE marker it sends nothing: the marker becomes
+HAND `from-place`, and the look at the dropper is asked (ERROR 156). A disc seen
+with no marker (or HAND `from-place`) and bit 4 reading 0: it prints where the
+disc is and removes the marker, rc 0; with bit 4 reading 1: G (ERROR 163), a HAND
+marker; under any other marker: G (ERROR 158), the marker HAND `seen`. With the
+tray out (ERROR 164) or discs in the hopper (ERROR 165) it refuses; under a marker
+whose last motion may not have completed it asks the look once (ERROR 157). Else
+it writes the marker (HAND `#?` when there is none) with `motion=ACCEPT`, reads
+DIAG, sends ACCEPT once, polls bit 4 for 10 s, reads DIAG again, prints the raw
+replies and says what it found: AT+O with bit 4 then 0 put the held disc on top
+of the front bin (a result line `UNVERIFIED` for #N; an unknown disc, a disc from
+a PLACE or one a person took off the tray, rc 1); S03 with bit 4 0: the gripper is
+empty; bit 4 still reading 1 after either (ERROR 169, 170) keeps the marker and
+names the one case to switch the Nimbie off and on, with the Nimbie emptied and
+looked at; any other reply stops M (ERROR 168), a USB error U. Once ACCEPT was
+written it clears the last run's recorded stop. With a marker and neither id
+enumerated it stops U (ERROR 152); in bootloader mode N (ERROR 085).
+
+A U stop whose Nimbie is enumerated asks whether `04D8:000B` is (it only
+enumerates): then its next names the bootloader and `reset --sign-and-reset`
+instead of the ERROR LED's branch and the replug.
+
 `batch` does not start with the tray out (ERROR 159: look, then `my-nimbie
 close-tray`). Under `--use-loaded`, `next` with a disc on the open tray stops T
 (ERROR 160); `batch`'s remount of a disc in the drive that is not mounted runs only
@@ -484,6 +519,9 @@ While the reader runs, a second Ctrl-C does not cut that short.
 ---
 
 ## Error Recovery
+
+A disc a v2.3 run may have left in the mechanism is asked for by the first 2.4
+command on a machine: "Upgrading from 2.3".
 
 ### Double Disc Loading — Prevention
 
@@ -1014,6 +1052,7 @@ normal endpoint 0x02, 8 bytes 00 00 cc pp 00 00 00 00:
   run          43 00, 49 00, 52 01, 52 02, 52 03, 47 01
   diagnostics  43 00, 49 00
   tray         43 00
+  check-gripper  43 00, 49 00, 52 02
 bootloader endpoint 0x01, 64 bytes, byte 0 shown, the other 63 are 00:
   diagnostics     00
   sign-and-reset  04, 07, 06 (sent 04 07 07 06)
@@ -1027,6 +1066,7 @@ denied first: normal byte 2 in {55, 56, 4A}; normal bytes 2-3 in
   cannot send one; `--bl-scan` sends QUERY (`00`) and stops at `01`; `--bl-raw`
   passes only `00`; `--bl-read-*` and `--jump-to-app` are refused.
 - `tray`: `open-tray` and `close-tray`, which move the tray by `drutil` alone.
+- `check-gripper`: `reset --check-gripper`, whose one motion is ACCEPT.
 - `sign-and-reset`: `reset --sign-and-reset` alone, and only while the bootloader
   (`04D8:000B`) is on the bus and the normal Nimbie (`1723:0945`) is not.
 
@@ -1606,9 +1646,10 @@ Run immediately, before anything else:
 my-nimbie reset --diagnostics
 ```
 
-Then, once the ERROR LED is off (after the stop line's next, which starts with
-the look; never switch the Nimbie off while a disc may be in it), run
-`reset --diagnostics` again. Compare the two raw state
+`reset --diagnostics` sends only reads (`43 00`, `49 00`). 2.4 sends nothing
+else while ERROR is lit: what turns it off is not yet observed. If it goes off,
+run `reset --diagnostics` again at once, and record here what was done before.
+Compare the two raw state
 strings — the bit that flips between ERROR=on and ERROR=off is the ERROR LED bit.
 Record the result here.
 

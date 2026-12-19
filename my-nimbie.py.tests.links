@@ -89,3 +89,6 @@ _remount	TestTrayVerbs.test_d_the_remounts_g_writes_a_hand_marker_and_load_is_re
 cmd_close_tray	TestTrayVerbs.test_j_a_close_tray_killed_during_its_close_keeps_motion_close	scripted close-tray SIGKILLed during its 2 s tray close: motion=CLOSE kept
 _tray_move	TestTrayVerbs.test_j_a_close_tray_killed_during_its_close_keeps_motion_close	the refresh before drutil tray close
 _remount	TestToolSession.test_a_sigint_during_the_remount_close_leaves_drutil_running	remount: batch --use-loaded, bit 3 reads 1 once the tray is out
+cmd_reset	TestDryRunCommands.test_dry_check_gripper_is_refused_before_it_looks_for_a_device	--dry reset --check-gripper: refused, rc 2, no device looked for, no marker
+lock_verb	TestCheckGripperBeside.test_a_beside_a_held_probe_check_gripper_is_refused	held probe --raw: reset --check-gripper refused as beside a read-only verb, nothing written
+marker_line	TestCheckGripperBeside.test_b_beside_a_held_load_the_status_line_names_no_check_gripper	status beside a held load: the marker line names the load in flight, no check-gripper

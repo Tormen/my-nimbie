@@ -26,6 +26,7 @@ __license__ = "All rights reversed."
 # A stop: these stand above err, with stdlib imports only, since the venv
 # bootstrap calls err before the rest of the file loads.
 Letter = Literal["D", "T", "G", "M", "H", "U", "R", "N"]
+UForm = Literal["present", "absent", "bootloader"]   # U's look: the Nimbie enumerated, neither id, 04D8:000B
 LETTERS: Final[tuple[Letter, ...]] = ("D", "T", "G", "M", "H", "U", "R", "N")
 
 # Where the disc is, per letter (#N the disc's index). The next: texts come
@@ -50,17 +51,22 @@ class Place:
     for an unknown number, None for the run's current disc, which end_stopped
     fills; outside a run None prints `#?`); the run's flavor (None: `<flavor>`)
     and verb (None: `batch`); the caller's own next, a literal that replaces
-    the place table's; and, for U, ABSENT: no Nimbie is enumerated."""
+    the place table's; and, for U, ABSENT (no Nimbie is enumerated) or
+    BOOTLOADER (04D8:000B is, as err found when it recorded the stop), never
+    both."""
     letter: Letter
     nr: int | Literal["?"] | None = None
     flavor: str | None = None
     verb: str | None = None
     next: str | None = None
     absent: bool = False
+    bootloader: bool = False
 
     def __post_init__(self) -> None:
-        if self.absent and self.letter != "U":
-            raise ValueError("Place: absent is U's")
+        if (self.absent or self.bootloader) and self.letter != "U":
+            raise ValueError("Place: absent and bootloader are U's")
+        if self.absent and self.bootloader:
+            raise ValueError("Place: absent and bootloader exclude each other")
 
     def _n(self) -> str:
         return "#?" if self.nr is None or self.nr == "?" else f"#{self.nr}"
@@ -81,20 +87,41 @@ class Place:
             return _ABSENT_WHERE
         return _WHERE[self.letter].replace("#N", self._n())
 
-    def next_text(self) -> str:
-        """The line's one next: Place.next when set, else the place table's; the
-        texts of G, M, H, U and R come with the rows that build their verbs."""
+    def next_text(self, marker: Marker | Unreadable | None = None) -> str:
+        """The line's one next: Place.next when set, else the place table's.
+        MARKER (Stop.line passes the marker file's) gives M's and U's wait
+        and their look; every text that sends a person on names check-gripper
+        through CHECK_GRIPPER."""
         if self.next is not None:
             return self.next
+        n = self._n()
+        if self.letter == "G":
+            return (f"take {n} off the tray or out of the drive (`my-nimbie open-tray` first), and look at the dropper "
+                    f"and the cam wheels and take out what you see; then `my-nimbie close-tray` and {CHECK_GRIPPER}")
+        if self.letter == "M":
+            return (wait_part(marker) + look_text(marker if isinstance(marker, Marker) else None,
+                                                  f"with the tray out, `my-nimbie close-tray`; then {CHECK_GRIPPER}: "
+                                                  f"it says what it sees and what comes next"))
+        if self.letter == "H":
+            return (f"take out by hand what you see on the tray, in the dropper or the cam wheels; then, the tray "
+                    f"closed, {CHECK_GRIPPER}: it says what comes next")
+        if self.letter == "R":
+            nr = "<its number>" if self.nr is None or self.nr == "?" else str(self.nr)
+            return (f"empty the hopper; then {CHECK_GRIPPER} checks that the gripper is empty and removes the marker; "
+                    f"look that {n} lies in the lower bin (REJECT with a held disc has not been observed here); "
+                    f"refill; then `{self.command('--offset', nr)}`")
+        if self.letter == "U":
+            again = "the command again" if self.verb is None else f"`{self.command('--offset', self._m())}`"
+            form: UForm = "absent" if self.absent else "bootloader" if self.bootloader else "present"
+            return u_look(marker, form, f"; then, with a marker, {CHECK_GRIPPER}; else {again}")
         if self.letter == "D":
             return f"`{self.command('--use-loaded', '--offset', self._m())}` reads it again"
         if self.letter == "T":
             return f"`my-nimbie close-tray`, then `{self.command('--use-loaded', '--offset', self._m())}`"
-        if self.letter == "N":
-            if self.verb is None:
-                return "fix what the line names; then the command again"
-            return f"fix what the line names; then `{self.command('--offset', self._m())}`, which starts at {self._n()}"
-        return ""
+        assert self.letter == "N", self.letter
+        if self.verb is None:
+            return "fix what the line names; then the command again"
+        return f"fix what the line names; then `{self.command('--offset', self._m())}`, which starts at {self._n()}"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -109,13 +136,14 @@ class Stop:
 
     def line(self) -> str:
         """The stop line: TEXT with no place, else `stopped at <text>: <where>;
-        <evidence>; next: <next>` (evidence and next only when there are any)."""
+        <evidence>; next: <next>` (evidence and next only when there are any),
+        its next read beside the marker file as it is now."""
         if self.place is None:
             return self.text
         parts = [f"stopped at {self.text}: {self.place.where_text()}"]
         if self.evidence:
             parts.append(self.evidence)
-        nxt = self.place.next_text()
+        nxt = self.place.next_text(read_marker())
         if nxt:
             parts.append(f"next: {nxt}")
         return "; ".join(parts)
@@ -156,10 +184,16 @@ def err(code: str, text: str = "", rc: int = 1, place: Place | None = None, evid
     (no place, and only the first stop) and ends that thread silently; inside a
     run (_IN_RUN) it records and leaves the printing to end_stopped. An earlier
     off-thread record that was not RAISED by raise_recorded is named in the
-    evidence."""
+    evidence. A main-thread U that is not ABSENT records whether 04D8:000B is
+    enumerated (U's bootloader form)."""
     global _STOP
     import sys
     thread = threading.current_thread()
+    if (place is not None and place.letter == "U" and not place.absent and not place.bootloader
+            and thread is threading.main_thread()):
+        # U's bootloader form: asked here, outside the lock (it only enumerates),
+        # so every U of the main thread, stop's and raise_recorded's, carries it
+        place = dataclasses.replace(place, bootloader=bootloader_enumerated())
     with _STOP_LOCK:
         if thread is not threading.main_thread():
             if _STOP is None:
@@ -389,6 +423,7 @@ _my-nimbie() {
                 reset)
                     _arguments -s : \
                         '--diagnostics[Show device diagnostics (state, DIAG values)]' \
+                        '--check-gripper[Hopper empty, no lit ERROR: look at tray and drive, then ACCEPT (52 02) once]' \
                         '--jump-to-app[AN1388 framed Jump-to-App: refused (byte 0x01 is denied)]' \
                         '--bl-query[QUERY_DEVICE (0x00) — show bootloader info]' \
                         '--bl-scan[Send QUERY_DEVICE (0x00); stops at 0x01, the first refused byte]' \
@@ -497,9 +532,10 @@ BL_CMD_RESET_DEVICE     = 0x06
 BL_CMD_SIGN_FLASH       = 0x07
 
 # Who writes: the verbs that move (`run`), the read-only looks (`diagnostics`),
-# the bootloader recovery (`sign-and-reset`) and `open-tray` and `close-tray`,
-# which move the tray by drutil alone (`tray`); each write names its context.
-Ctx = Literal["run", "diagnostics", "sign-and-reset", "tray"]
+# the bootloader recovery (`sign-and-reset`), `open-tray` and `close-tray`,
+# which move the tray by drutil alone (`tray`), and `reset --check-gripper`,
+# whose one motion is ACCEPT (`check-gripper`); each write names its context.
+Ctx = Literal["run", "diagnostics", "sign-and-reset", "tray", "check-gripper"]
 
 
 def _normal_pkt(cmd: int, param: int) -> bytes:
@@ -518,6 +554,7 @@ _ALLOWED: Final[dict[tuple[int, Ctx], frozenset[bytes]]] = {
                                ((0x43, 0), (0x49, 0), (0x52, 1), (0x52, 2), (0x52, 3), (0x47, 1))),
     (EP_OUT, "diagnostics"): frozenset(_normal_pkt(c, p) for c, p in ((0x43, 0), (0x49, 0))),
     (EP_OUT, "tray"): frozenset({_normal_pkt(0x43, 0)}),
+    (EP_OUT, "check-gripper"): frozenset(_normal_pkt(c, p) for c, p in ((0x43, 0), (0x49, 0), (0x52, 2))),
     (BL_EP_OUT, "diagnostics"): frozenset({_boot_pkt(0x00)}),
     (BL_EP_OUT, "sign-and-reset"): frozenset(_boot_pkt(c) for c in (0x04, 0x07, 0x06)),
 }
@@ -822,18 +859,21 @@ def missing_shared_folder() -> tuple[str, str] | None:
 # Who needs the cross-user folder, by the verb as lock_verb names it: main
 # checks it before USB for both sets. The verbs that move:
 LOCK_EX_VERBS: Final = frozenset({"load", "next", "batch", "eject", "reject", "open-tray", "close-tray",
-                                  "reset --sign-and-reset"})
+                                  "reset --sign-and-reset", "reset --check-gripper"})
 # The verbs that open USB or run drutil or diskutil and move nothing:
 LOCK_SH_VERBS: Final = frozenset({"status", "reset", "probe", "unmount"})
 
 
 def lock_verb(args: argparse.Namespace) -> str:
     """ARGS' verb as LOCK_EX_VERBS and LOCK_SH_VERBS name it: an alias by its
-    verb, `reset --sign-and-reset` apart from every other `reset`."""
+    verb, `reset --sign-and-reset` and `reset --check-gripper`, which move,
+    apart from every other `reset`."""
     command: str = args.command
     verb = {"open": "open-tray", "close": "close-tray"}.get(command, command)
     if verb == "reset" and args.sign_and_reset:
         return "reset --sign-and-reset"
+    if verb == "reset" and args.check_gripper:
+        return "reset --check-gripper"
     return verb
 
 
@@ -1481,6 +1521,12 @@ def refuse_run(verb: str, r: RunRefusal) -> str:
 # then 2.4 sends nothing.
 CHECK_GRIPPER: Final = ("(hopper empty; if ERROR is lit or flashes: nothing else to send) "
                         "`my-nimbie reset --check-gripper`")
+# The one text that says to switch the Nimbie off and on: check-gripper's e5 and
+# e8, once ACCEPT showed the gripper empty or the look found the disc on the
+# front bin, with the Nimbie emptied and looked at; everywhere else a disc may
+# be in it.
+POWER_CYCLE: Final = ("with the hopper, the tray and the drive empty and the dropper and the cam wheels looked at: "
+                      "switch the Nimbie off and on, look in the lower bin, then " + CHECK_GRIPPER)
 
 # status after a run that died while placing a disc (a PLACE or HAND `from-place`
 # marker): a jammed cam ring is the case README "ERROR LED State" names
@@ -1770,7 +1816,9 @@ def marker_line(m: Marker | Unreadable, now: float, in_flight: str | None = None
     marker) prints: `marker <path>: #N since <t> at <step>` (unreadable:
     `marker <path>: unreadable (<c>)`), then "; in flight: <IN_FLIGHT>"
     beside a live run, else the ahead text while its time lies ahead of
-    the clock, else "; wait until <t>" while it is young."""
+    the clock, else "; wait until <t>" while it is young, else (a readable
+    marker) "; next: " and CHECK_GRIPPER: no hand goes into the hopper
+    beside a motion that may run."""
     if isinstance(m, Unreadable):
         line = f"marker {MARKER_FILE}: unreadable ({m.content[:60]!r})"
     else:
@@ -1782,7 +1830,9 @@ def marker_line(m: Marker | Unreadable, now: float, in_flight: str | None = None
         return f"{line}; {ahead_text(m)[0]}: {ahead_text(m)[1]}"
     if young is not None:
         return f"{line}; wait until {local_time(young)}"
-    return line
+    if isinstance(m, Unreadable):
+        return line
+    return f"{line}; next: {CHECK_GRIPPER}"
 
 
 def ahead_text(m: Marker | Unreadable) -> tuple[str, str]:
@@ -1790,6 +1840,54 @@ def ahead_text(m: Marker | Unreadable) -> tuple[str, str]:
     (a <t> would rest on the other clock)."""
     return (f"the marker's time ({local_time(marker_time(m))}) is ahead of the clock",
             "a verb that moves (`my-nimbie close-tray`) resets it")
+
+
+def wait_part(m: Marker | Unreadable | None) -> str:
+    """What M's and U's next say first about the marker M: ahead of the clock
+    its evidence alone (its next, `close-tray`, would stand before U's ERROR
+    test), young "wait until <t>", each with "; " after it; else nothing."""
+    if m is None:
+        return ""
+    now = time.time()
+    if marker_time(m) > now + AHEAD_S:
+        return f"{ahead_text(m)[0]}; "
+    young = marker_young(m, now)
+    return "" if young is None else f"wait until {local_time(young)}; "
+
+
+# U's texts after the look (u_look). A lit or flashing ERROR is a hardware
+# error 2.4 cannot clear, and a re-enumeration may run the cam-wheel homing
+# spin: ERROR is tested before any replug, and no caller's tail follows it.
+_U_BOOTLOADER: Final = ("it is in bootloader mode (04D8:000B is enumerated; README \"Bootloader Device Identity\"): "
+                        "do not touch its switch or the cable; `my-nimbie reset --sign-and-reset` (it keeps the "
+                        "marker)")
+_U_ERROR: Final = ("if ERROR is lit or flashes, it reports a hardware error (README \"ERROR LED State — Not Yet "
+                   "Readable\"): do not touch the cable; never switch it off while a disc may be in it; 2.4 cannot "
+                   "clear this: nothing else to send; nothing below applies (all four LEDs solid and "
+                   "`system_profiler SPUSBDataType` lists a device with Vendor ID 0x04d8 and Product ID 0x000b: "
+                   "bootloader mode instead: `my-nimbie reset --sign-and-reset`, then the command again (in a run: "
+                   "`my-nimbie status` names the last run: its command with the `--offset` after the result file's "
+                   "last line)). Else: ")
+_U_ABSENT: Final = ("if all four LEDs stay dark for 5 s it is off: (hopper empty) switch it on (the cam wheels may "
+                    "spin) and wait 36 s; if LINK is dark and READY is on or flashes (ERROR dark), it is on and sees "
+                    "no USB link: do not touch its switch; replug the cable at both ends, or try another cable or port "
+                    "(`system_profiler SPUSBDataType` lists what the Mac sees), and wait 36 s; else ")
+_U_REPLUG: Final = ("unplug and replug the USB cable (the cam wheels may spin) and wait 36 s; never switch the Nimbie "
+                    "off while a disc may be in it")
+
+
+def u_look(m: Marker | Unreadable | None, form: UForm, tail: str) -> str:
+    """U's text, its one owner (the stop line's next, `status`'s no-Nimbie text,
+    err 049 and 051): the wait (wait_part), the look at M (look_text: the look
+    under an incomplete marker, else the one list; an unreadable M gets the
+    list), then in the bootloader FORM its exit and TAIL, else the ERROR
+    branch and, after "Else:", the LED branches (FORM absent), the replug and
+    TAIL."""
+    if form == "bootloader":
+        rest = _U_BOOTLOADER + tail
+    else:
+        rest = _U_ERROR + (_U_ABSENT if form == "absent" else "") + _U_REPLUG + tail
+    return wait_part(m) + look_text(m if isinstance(m, Marker) else None, rest)
 
 
 def _marker_place(m: Marker | Unreadable, next: str | None = None) -> Place:
@@ -2489,6 +2587,7 @@ class BatchStatus:
                 f"started={self._ts(self.started)}",
                 f"last_update={self._ts(self.last_update)}",
                 f"mount_point={self.mount_point}",
+                "markers=yes",   # this run writes the marker before each motion: no marker, the mechanism at rest
             ]
             if self.target_dir:
                 lines.append(f"target_dir={self.target_dir}")
@@ -3096,23 +3195,6 @@ def wrap_kept(text: str, width: int, first: str, rest: str) -> list[str]:
     return [line.replace("\u00a0", " ") for line in lines]
 
 
-# U's no-Nimbie text: what a person does when no Nimbie is enumerated, before the command again
-NO_NIMBIE_TEXT: Final = ("look at the tray, the dropper, the gripper and the cam wheels and take out what you see; "
-                         "then, if ERROR is lit or flashes, it reports a hardware error (README \"ERROR LED State — "
-                         "Not Yet Readable\"): do not touch the cable; never switch it off while a disc may be in it; "
-                         "2.4 cannot clear this: nothing else to send; nothing below applies (all four LEDs solid and "
-                         "`system_profiler SPUSBDataType` lists a device with Vendor ID 0x04d8 and Product ID "
-                         "0x000b: bootloader mode instead: `my-nimbie reset --sign-and-reset`, then the command "
-                         "again (in a run: `my-nimbie status` names the last run: its command with the `--offset` "
-                         "after the result file's last line)). Else: if all four LEDs stay dark for 5 s it is "
-                         "off: (hopper empty) switch it on (the cam wheels may spin) and wait 36 s; if LINK is dark "
-                         "and READY is on or flashes (ERROR dark), it is on and sees no USB link: do not touch its "
-                         "switch; replug the cable at both ends, or try another cable or port (`system_profiler "
-                         "SPUSBDataType` lists what the Mac sees), and wait 36 s; else unplug and replug the USB "
-                         "cable (the cam wheels may spin) and wait 36 s; never switch the Nimbie off while a disc "
-                         "may be in it")
-
-
 # ---------------------------------------------------------------------------
 # Tool calls: the one place a system tool's path is decided, and a tool runs
 # ---------------------------------------------------------------------------
@@ -3509,6 +3591,16 @@ def hopper_empty() -> NoReturn:
 
 class DeviceBlocked(Exception):
     """A test reached for a USB device that is not a FakeDev."""
+
+
+def bootloader_enumerated() -> bool:
+    """Whether 04D8:000B is enumerated (usb_find, which sends nothing), for
+    U's bootloader form; a lookup that raises reads as False, logged."""
+    try:
+        return usb_find(BL_VID, BL_PID) is not None
+    except Exception as e:
+        dbg(f"bootloader_enumerated: the lookup of {BL_VID:04x}:{BL_PID:04x} failed: {type(e).__name__}: {e}")
+        return False
 
 
 def usb_find(vid: int, pid: int) -> UsbDevice | None:
@@ -5249,16 +5341,17 @@ def _tray_move(nimbie: NimbieDevice, motion: Literal["OPEN", "CLOSE"], m: Marker
                  f"written (the marker write failed: {e.strerror})")
 
 
-def _from_place(m: Marker, state: NimbieState) -> NoReturn:
-    """d1, for c2/close and c3/open under a PLACE marker past its age: the
-    marker becomes HAND `from-place` (its since kept, `motion` and `looked`
-    dropped, `unfinished=` carried; --dry writes nothing), nothing moved, M
-    for #N with d1's text (a `first-run` or `crashed` why: reader_check
-    before "; then (tray out)")."""
+def _from_place(m: Marker, state: NimbieState, seen: bool) -> NoReturn:
+    """d1, for check-gripper, c2/close and c3/open under a PLACE marker past
+    its age: the marker becomes HAND `from-place` (its since kept, `motion`
+    and `looked` dropped, `unfinished=` carried; --dry writes nothing),
+    nothing moved, M for #N with d1's text (a `first-run` or `crashed` why:
+    reader_check before "; then (tray out)"; bit 4 reading 1 with a disc
+    SEEN on the tray or in the drive: that disc taken off too)."""
     text = ("a disc may be in the dropper: look at the dropper and the cam wheels, take out by hand what you see; "
             "leave a disc on the tray or in the drive where it is" + reader_check(m)
             + "; then (tray out) `my-nimbie close-tray`, and " + CHECK_GRIPPER)
-    if state["disc_lifted"] and state["disc_in_tray"]:
+    if state["disc_lifted"] and seen:
         text += " and take that disc off the tray or out of the drive (`my-nimbie open-tray` first)"
     evidence = f"{MARKER_FILE}: {m.line()}"
     if not dry_run:
@@ -5275,17 +5368,17 @@ def _look_once(m: Marker, then: str) -> NoReturn:
     stop("157", "the marker", Place("M", m.nr, next=rest), _looked(m, head))
 
 
-def _seen_on_tray(m: Marker, state: NimbieState) -> NoReturn:
-    """c2 under the incomplete marker M with bit 3 reading 1 (as d4): G, the
-    marker HAND `seen` (a `first-run`, `replacement` or `crashed` why kept, so
-    it stays incomplete; `looked` and `motion` dropped, `unfinished=`
-    carried), nothing moved; a write that fails: M's letter, M kept."""
+def _seen_on_tray(m: Marker, seen: str, where: str = "on the tray") -> NoReturn:
+    """c2 under the incomplete marker M with bit 3 reading 1, and d4 (a disc
+    SEEN WHERE under a LIFT, REJECT or HAND marker): G, the marker HAND
+    `seen` (a `first-run`, `replacement` or `crashed` why kept, so it stays
+    incomplete; `looked` and `motion` dropped, `unfinished=` carried),
+    nothing moved; a write that fails: M's letter, M kept."""
     why: Why = m.why if m.why in ("first-run", "replacement", "crashed") else "seen"
     new = dataclasses.replace(m, step="HAND", pid=os.getpid(), why=why, looked=False, motion=None,
                               unfinished=carried(m))
     n = f"#{'?' if m.nr is None else m.nr}"
-    evidence = (f"bit 3 reads 1 with the tray out ({state['raw']}): {n} is on the tray while {MARKER_FILE} says it "
-                f"may be held ({m.line()})")
+    evidence = f"{seen}: {n} is {where} while {MARKER_FILE} says it may be held ({m.line()})"
     ok = True
     if not dry_run:
         ok, evidence = write_or_note(new, evidence)
@@ -5355,7 +5448,7 @@ def cmd_open_tray(nimbie: NimbieDevice, _config: configparser.ConfigParser, _arg
         msg("Tray is already open.")
     else:
         if m is not None and m.step == "PLACE":
-            _from_place(m, state)
+            _from_place(m, state, state["disc_in_tray"])
         if m is not None and incomplete(m) and not m.looked:
             _look_once(m, "`my-nimbie open-tray` again")
         msg("Opening tray...")
@@ -5378,10 +5471,10 @@ def cmd_close_tray(nimbie: NimbieDevice, _config: configparser.ConfigParser, _ar
         msg("Tray is already closed.")
     else:
         if m is not None and m.step == "PLACE":
-            _from_place(m, state)
+            _from_place(m, state, state["disc_in_tray"])
         if m is not None and incomplete(m):
             if state["disc_in_tray"]:
-                _seen_on_tray(m, state)
+                _seen_on_tray(m, f"bit 3 reads 1 with the tray out ({state['raw']})")
             if not m.looked:
                 _look_once(m, "`my-nimbie close-tray` again")
         msg("Closing tray...")
@@ -5391,6 +5484,204 @@ def cmd_close_tray(nimbie: NimbieDevice, _config: configparser.ConfigParser, _ar
         msg("Tray closed.")
     if m is not None and state["disc_lifted"]:
         _bit4_line(m)
+
+
+def _gripper_seen(nimbie: NimbieDevice, state: NimbieState, settle_s: float) -> tuple[NimbieState, str]:
+    """check-gripper's *seen*, from STATE (its first read): the tray out, bit
+    3; closed, bit 5 = 0 held for SETTLE_S (reads 1 s apart; bit 3 reading 1,
+    or the tray reading out, ends the wait), then `drutil status` twice 1 s
+    apart. The last state read and what was seen ("": nothing)."""
+    since: float | None = None
+    while True:
+        if state["tray_out"]:
+            return state, f"bit 3 reads 1 with the tray out ({state['raw']})" if state["disc_in_tray"] else ""
+        if state["disc_in_tray"]:
+            return state, f"bit 3 reads 1 with the tray closed ({state['raw']})"
+        now = time.monotonic()
+        since = now if since is None else since
+        if now - since >= settle_s:
+            break
+        time.sleep(1)
+        state = nimbie.read_or_stop()
+    for i in (1, 2):
+        media = drutil_media()
+        if media:
+            return state, f"`drutil status` shows {media}"
+        if i == 1:
+            time.sleep(1)
+    return state, ""
+
+
+def _gripper_place(m: Marker | None, state: NimbieState, text: str) -> tuple[Place, str]:
+    """d5's and d6's refusal, its next TEXT: M for a LIFT or REJECT marker, G
+    for HAND; with none H when bit 4 reads 1 (a HAND `#?` marker written),
+    else N. The place and the marker's part of the evidence."""
+    if m is not None:
+        return _marker_place(m, text), f"{MARKER_FILE}: {m.line()}"
+    if state["disc_lifted"]:
+        _, evidence = hand_marker(state["raw"], f"bit 4 reads 1 ({state['raw']})")
+        return Place("H", "?", next=text), evidence
+    return Place("N", next=text), "no marker"
+
+
+def _last_run() -> tuple[str | None, str | None]:
+    """STATUS_FILE's last run (`clear_stop` keeps its mode and flavor) as a
+    Place's flavor and verb: `next` or `batch`, else None (`batch`)."""
+    sf = BatchStatus.read_file()
+    mode = sf.get("mode")
+    return sf.get("flavor") or None, mode if mode in ("next", "batch") else None
+
+
+def _gripper_diag(nimbie: NimbieDevice, when: str) -> None:
+    """One DIAG (49 00), its raw reply printed."""
+    replies = nimbie.send_and_read((0x49,), "DIAGNOSTICS", timeout=3000)
+    msg(f"  DIAG {when}: {' '.join(replies) or 'no reply'}")
+
+
+def cmd_check_gripper(config: configparser.ConfigParser) -> None:
+    """`reset --check-gripper`, the marker's last exit: the decision table's
+    d- and e-rows (the age rule and the marker rules refused before USB).
+    Its device writes what `check-gripper` allows (43 00, 49 00, 52 02);
+    the recorded stop is cleared once ACCEPT was written."""
+    assert not dry_run   # cmd_reset refused it (072)
+    nimbie = _make_device(config, "check-gripper")
+    nimbie.connect()   # bootloader only: N (085); neither id: U absent with a marker (152), else 021
+    try:
+        _check_gripper(nimbie, config.getfloat("batch", "load_settle_time"),
+                       config.get("batch", "result_file", fallback=DEFAULT_RESULT_FILE))
+    finally:
+        if nimbie.moved:
+            BatchStatus.clear_stop()
+        nimbie.disconnect()
+
+
+def _check_gripper(nimbie: NimbieDevice, settle_s: float, result_file: str) -> None:
+    """check-gripper's d-rows, then d7's ACCEPT and the e-rows."""
+    state = first_state(nimbie)   # d0: a failed read U, out of shape M (none: HAND `#?`)
+    m0 = read_marker()
+    assert not isinstance(m0, Unreadable), m0   # marker_rules replaced it (104)
+    state, seen = _gripper_seen(nimbie, state, settle_s)
+    dbg(f"check-gripper: {state['raw']}; seen: {seen or 'nothing'}; marker: {m0.line() if m0 else 'none'}")
+    where = "on the tray" if state["tray_out"] else "in the drive"
+    if m0 is not None and m0.step == "PLACE":   # d1
+        _from_place(m0, state, bool(seen))
+    if seen:
+        if not state["disc_lifted"] and (m0 is None or (m0.step == "HAND" and m0.why == "from-place")):   # d2
+            nr = None if m0 is None else m0.nr
+            place = Place("T" if state["tray_out"] else "D", nr, *_last_run())
+            remove_marker()
+            msg(f"  {place.where_text()} ({seen}); next: {place.next_text()}")
+            return
+        if m0 is None:   # d3
+            ok, evidence = write_or_note(Marker(None, int(time.time()), "HAND", state["raw"], os.getpid()),
+                                         f"bit 4 reads 1 ({state['raw']}) and a disc is {where}: {seen}")
+            stop("163", "check-gripper", Place("G" if ok else "M", "?"), evidence)
+        _seen_on_tray(m0, seen, where)   # d4
+    if state["tray_out"]:   # d5
+        if m0 is not None and m0.step in ("LIFT", "REJECT"):
+            text = "`my-nimbie close-tray`, then run this again"
+        else:
+            text = ("look at the gripper and the cam wheels; a disc you see there: take it out by hand first; then "
+                    "`my-nimbie close-tray` and run this again")
+        if m0 is not None and incomplete(m0) and not m0.looked:
+            _look_once(m0, text)
+        place, evidence = _gripper_place(m0, state, text)
+        stop("164", "check-gripper", place, f"the tray is out and empty ({state['raw']}); {evidence}")
+    if state["disc_available"]:   # d6
+        place, evidence = _gripper_place(m0, state, "empty the hopper (close, then ACCEPT with discs in it is not "
+                                                    "observed here), then run this again")
+        stop("165", "check-gripper", place, f"bit 1 reads 1: discs are in the hopper ({state['raw']}); {evidence}")
+    if m0 is not None and incomplete(m0) and not m0.looked:   # d7, the look once
+        _look_once(m0, "run this again")
+    _accept(nimbie, m0, state, result_file)
+
+
+def _accept(nimbie: NimbieDevice, m0: Marker | None, state: NimbieState, result_file: str) -> None:
+    """d7's ACCEPT, under M0 (the marker before d7; none: a HAND `#?` written
+    first, without `motion`): the marker refreshed (`motion=ACCEPT`), DIAG,
+    ACCEPT (52 02, MOTION_DEADLINE_S, sent once), DROP_SETTLE_S, bit 4
+    polled (1 s) for BIT4_CLEAR_S, DIAG again; then the e-rows. A write that
+    fails: the marker's letter, the old marker kept, nothing sent."""
+    m = m0
+    if m is None:
+        m = Marker(None, int(time.time()), "HAND", state["raw"], os.getpid())
+        try:
+            write_marker(m)
+        except OSError as e:
+            stop("166", "the marker", Place("M", "?"), f"the HAND marker {MARKER_FILE} could not be written "
+                 f"({e.strerror}): ACCEPT not sent")
+    fresh = dataclasses.replace(m, since=int(time.time()), pid=os.getpid(), looked=False, motion="ACCEPT",
+                                unfinished=carried(m))
+    try:
+        write_marker(fresh)
+    except OSError as e:
+        stop("167", "the marker", _marker_place(m), f"{MARKER_FILE}: {m.line()}: ACCEPT not sent (the marker "
+             f"write failed: {e.strerror})")
+    n = f"#{'?' if m.nr is None else m.nr}"
+    dbg(f"check-gripper: ACCEPT under {fresh.line()}")
+    _gripper_diag(nimbie, "before ACCEPT")
+    packets = nimbie.motion(CMD_ACCEPT, MOTION_DEADLINE_S, "ACCEPT_DISC")   # e7: a USB error U (133)
+    msg(f"  ACCEPT (52 02): {' '.join(packets) or 'no reply'}")
+    reply = rule_r(packets)
+    if reply != AT_OK and reply != AT_DROPPER_ERR:   # e6
+        what = (f"no reply to ACCEPT_DISC within {MOTION_DEADLINE_S:.0f} s" if not packets
+                else f"ACCEPT_DISC answered {' '.join(packets)}" + ("" if reply else " (out of rule R's shape)"))
+        stop("168", "ACCEPT_DISC", Place("M", m.nr, next=Place("M", m.nr).next_text(read_marker())
+                                         + "; if this repeats: nothing else to send"),
+             f"{what}; a disc taken out by hand ends it with S03")
+    time.sleep(DROP_SETTLE_S)
+    end = time.monotonic() + BIT4_CLEAR_S
+    while True:
+        state = nimbie.read_or_stop(m.nr)   # e0
+        if not state["disc_lifted"] or time.monotonic() + 1 > end:
+            break
+        time.sleep(1)
+    _gripper_diag(nimbie, "after ACCEPT")
+    held = state["disc_lifted"]
+    dbg(f"check-gripper: ACCEPT answered {reply}, then bit 4 reads {int(held)} ({state['raw']})")
+    if held and reply == AT_OK:   # e8
+        stop("169", "ACCEPT_DISC", Place("M", m.nr, next=f"look at the front bin and the gripper; once the look found "
+                                         f"the disc on the front bin: {POWER_CYCLE}; if it repeats after that: "
+                                         f"nothing else to send"),
+             f"ACCEPT answered AT+O but bit 4 still reads 1 after {BIT4_CLEAR_S:.0f} s ({state['raw']})")
+    if held:   # e5
+        stop("170", "ACCEPT_DISC", Place("M", m.nr, next=f"{POWER_CYCLE}; if it repeats after that: nothing else "
+                                         f"to send"),
+             f"the gripper is empty but bit 4 still reads 1: ACCEPT answered AT+S03, then bit 4 read 1 for "
+             f"{BIT4_CLEAR_S:.0f} s ({state['raw']})")
+    remove_marker()
+    unknown = m0 is None or m.nr is None or m.why == "first-run"
+    if reply == AT_OK:
+        if unknown or m.why in ("lift-failed", "seen"):   # e2 (e1's HAND: a person took #N off the tray)
+            err("171", "an unknown disc went to the front bin: look at it")
+        if m.why == "from-place":   # e1
+            err("172", f"{n} was never read: it is on top of the front bin: put it back in the hopper")
+        text = f"{n} was in the gripper: it is on top of the front bin, UNVERIFIED: take it off now"   # e1
+        assert m.nr is not None
+        entry: DiscResult = {"index": m.nr, "dir_name": "", "size": 0, "elapsed": 0.0, "total_elapsed": 0.0,
+                             "rc": 0, "result": "UNVERIFIED", "fail_reason": "check-gripper: in the gripper",
+                             "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+        try:
+            append_result_line(result_file, entry)
+        except OSError as e:
+            dbg(f"check-gripper: the result line not written to {result_file}: {e.strerror}")
+            text += f" (the result line not written to {result_file}: {e.strerror})"
+        if m.step == "REJECT":
+            err("173", f"{text}; REJECT answered AT+O and did not drop it")
+        msg(f"  {text}")
+        return
+    if unknown:   # e4
+        msg("  the gripper is empty; `my-nimbie status` names the last run: go on with its command and the "
+            "`--offset` after the result file's last line")
+        return
+    if m.step == "REJECT":   # e3
+        where = f"{n} went to the lower bin: look"
+    else:
+        where = f"{n} was taken by hand, or an earlier drop put it on the front bin: look in the bins and the cam wheels"
+    assert m.nr is not None
+    run = Place("N", m.nr, *_last_run())
+    msg(f"  the gripper is empty; {where}; to read {n} again, put it on top of the hopper and "
+        f"`{run.command('--offset', str(m.nr - 1))}`; else `{run.command('--offset', str(m.nr))}`")
 
 
 def cmd_unmount(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, _args: argparse.Namespace) -> None:
@@ -5776,10 +6067,14 @@ def _bl_require(bl_dev: UsbDevice | None) -> UsbDevice:
     return dev
 
 
-def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, args: argparse.Namespace) -> None:
-    """Show the device state (normal mode) or recover it (bootloader mode)."""
+def cmd_reset(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
+    """Show the device state (normal mode) or recover it (bootloader mode);
+    `--check-gripper` is the marker's last exit (cmd_check_gripper)."""
     if dry_run:
         err("072", "reset talks to the device; it has no dry run", 2)
+    if args.check_gripper:
+        cmd_check_gripper(config)
+        return
 
     # Step 1: Detect current state
     nimbie_dev = usb_find(NIMBIE_VID, NIMBIE_PID)
@@ -6008,7 +6303,8 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
                 f"    Bootloader mode: VID={BL_VID:#06x} PID={BL_PID:#06x}\n\n"
                 f"  Possible reasons:\n"
                 f"    - Device not connected or not powered on\n"
-                f"    - macOS blocking the accessory (System Settings → Privacy & Security → Accessories)")
+                f"    - macOS blocking the accessory (System Settings → Privacy & Security → Accessories)\n"
+                f"    - {u_look(read_marker(), 'absent', '; then the command again')}")
 
         msg("=" * 60)
         msg("  NIMBIE DIAGNOSTICS — NORMAL MODE")
@@ -6060,7 +6356,7 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
                 msg("    READY: GREEN (solid) — discs available")
             else:
                 msg("    READY: GREEN (blinking) — hopper empty")
-            msg("    ERROR: OFF — no error")
+            msg("    ERROR: not readable over USB (README \"ERROR LED State — Not Yet Readable\")")
             msg("    LINK:  GREEN (solid) — USB connected")
             msg("")
 
@@ -6135,7 +6431,7 @@ def cmd_reset(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         f"  Possible reasons:\n"
         f"    - Device not connected or not powered on\n"
         f"    - macOS blocking the accessory (System Settings → Privacy & Security → Accessories)\n"
-        f"    - {NO_NIMBIE_TEXT}; then the command again")
+        f"    - {u_look(read_marker(), 'absent', '; then the command again')}")
 
 
 def cmd_probe(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, args: argparse.Namespace) -> None:
@@ -6172,12 +6468,13 @@ def cmd_probe(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
     msg("")
 
 
-def _no_nimbie(ts: str) -> None:
+def _no_nimbie(ts: str, m: Marker | Unreadable | None) -> None:
     """status's text for no Nimbie enumerated: what was looked for, then U's
-    no-Nimbie text; the caller prints its `my-nimbie status` line."""
+    text without the Nimbie (u_look) under the marker M; the caller prints its
+    `my-nimbie status` line."""
     msg(f"{ts}  no Nimbie is enumerated (neither 1723:0945 nor 04D8:000B)")
     msg("")
-    for line in wrap_kept(f"{NO_NIMBIE_TEXT}; then run:", 76, "  ", "  "):
+    for line in wrap_kept(u_look(m, "absent", "; then run:"), 76, "  ", "  "):
         msg(line)
 
 
@@ -6325,7 +6622,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
                             msg(line)
 
         else:
-            _no_nimbie(ts)
+            _no_nimbie(ts, m)
             msg(f"    my-nimbie status   — check device state and disc position")
         return
         # Don't fall through — we already queried hardware above
@@ -6420,7 +6717,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
         msg(f"  USB look skipped: {skip}")
         return
     if nimbie is None:
-        _no_nimbie(ts)
+        _no_nimbie(ts, m)
         msg("    my-nimbie status")
         return
     msg(f"{ts}  Querying Nimbie status...")
@@ -9954,7 +10251,8 @@ class TestLiveness(_HeldRun):
         marker(Marker(7, now - 300, "LIFT", "000101100", 4242, motion="LIFT"))
         rc, out = self._main(["status"])
         self.assertEqual(rc, 0, out)
-        self.assertRegex(out.splitlines()[0], rf"^marker {path}: #7 since \d{{4}}-\d\d-\d\d \d\d:\d\d:\d\d at LIFT$")
+        self.assertRegex(out.splitlines()[0], rf"^marker {path}: #7 since \d{{4}}-\d\d-\d\d \d\d:\d\d:\d\d at LIFT; "
+                                              rf"next: {re.escape(CHECK_GRIPPER)}$")
         self.assertIn("no Nimbie is enumerated", out)
         self.assertIn("switch it on", out)
         marker(Marker(8, now - 30, "PLACE", "-", 4242, motion="PLACE"))
@@ -11176,7 +11474,7 @@ class TestWriteNotResent(_EjectRun):
         self.assertEqual(dev.writes, before)
         self.assertEqual([x.strip() for x in out.getvalue().splitlines() if "ERROR" in x],
                          ["ERROR 024 [1]: stopped at GET_STATE: a USB write or read failed; "
-                          "recorded by thread status-json-collector"])
+                          f"recorded by thread status-json-collector; next: {Place('U').next_text(read_marker())}"])
 
 
 class TestLiftDiscAt_S03Recovery(_EjectRun):
@@ -12493,6 +12791,16 @@ class TestDryRunCommands(unittest.TestCase):
         self.assertIn("ERROR 072 [2]: reset talks to the device; it has no dry run", r.stderr)
         self.assertEqual(_read_lines(os.path.join(s, "blocked")), [])
 
+    def test_dry_check_gripper_is_refused_before_it_looks_for_a_device(self) -> None:
+        s = scratch()
+        r = subprocess.run([sys.executable, "-B", os.path.realpath(__file__), "--config", os.path.join(s, "conf"),
+                            "--dry", "reset", "--check-gripper"], capture_output=True, text=True, timeout=120,
+                           env=test_env(s))
+        self.assertEqual(r.returncode, 2, (r.stdout + r.stderr)[-600:])
+        self.assertIn("ERROR 072 [2]: reset talks to the device; it has no dry run", r.stderr)
+        self.assertEqual(_read_lines(os.path.join(s, "blocked")), [])
+        self.assertFalse(os.path.exists(MARKER_FILE))
+
     def test_each_command_runs_without_an_exception(self) -> None:
         s = scratch()
         for c in self.COMMANDS:
@@ -12664,7 +12972,8 @@ class TestNoStaleText(unittest.TestCase):
                             "only when its status file says paused", ", and nothing below applies",
                             "twice (a paused v2.3 batch", "do not touch its switch or the cable; 2.4 cannot clear this",
                             "(its `on_load` command)", "before every PLACE_DISC retry", "RETAINER WHEEL",
-                            "reject the disc and stop", "reject the current disc and stop", "will be REJECTED"]
+                            "reject the disc and stop", "reject the current disc and stop", "will be REJECTED",
+                            "ERROR: OFF"]
     # in any case, on word boundaries; in README only above the protocol reference,
     # which records what was done, dated
     FALSIFIED_ANY_CASE: list[str] = ["switch off", "turn off", "turning off", "power cycle if needed",
@@ -12730,7 +13039,7 @@ class TestNoPowerCycle(unittest.TestCase):
                 rc = e.code if isinstance(e.code, int) else 1
         return rc, out.getvalue()
 
-    # U's no-Nimbie look, each after "what you see": literals, not NO_NIMBIE_TEXT
+    # U's no-Nimbie look, each after "what you see": literals, not u_look's
     LOOK: Final = ("stay dark for 5 s", "(hopper empty) switch it on", "READY is on or flashes", "(ERROR dark)",
                    "if ERROR is lit or flashes, it reports a hardware error", "nothing below applies",
                    "do not touch its switch", "2.4 cannot clear this: nothing else to send",
@@ -12823,7 +13132,9 @@ class TestNoPowerCycle(unittest.TestCase):
         rc, out = self._main(["status"])
         self.assertEqual(rc, 0, out)
         self.assertIn("no Nimbie is enumerated (neither 1723:0945 nor 04D8:000B)", out)
-        self.assertIn(" ".join(NO_NIMBIE_TEXT.split()), " ".join(out.split()))
+        flat = " ".join(out.split())
+        self.assertIn(" ".join(u_look(None, "absent", "; then run:").split()), flat)
+        self.assertLess(flat.index("Else:"), flat.index("then run:"), out)
         self.assertIn("switch it on", out)
         self._assert_look(out)
         self._assert_spans_whole(out[out.index("no Nimbie is enumerated"):].splitlines())
@@ -12915,6 +13226,19 @@ class TestOneOwner(unittest.TestCase):
             own = [n for n, line in enumerate(f, 1) if line.startswith("CHECK_GRIPPER: Final")]
         span = "`my-nimbie reset --check-gripper`"
         self.assertEqual([line for line, t in self.texts() for _ in range(t.count(span))], own)
+
+    def test_c_the_power_cycle_and_the_replug_are_written_once(self) -> None:
+        """POWER_CYCLE (e5, e8) and u_look's replug are each one text: a second
+        copy of "switch it off and on" could drop the conditions before it."""
+        with open(os.path.realpath(__file__), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        for phrase, owner in (("switch the Nimbie off and on", "POWER_CYCLE: Final"),
+                              ("unplug and replug the USB cable", "_U_REPLUG: Final")):
+            own = [n for n, line in enumerate(lines, 1) if line.startswith(owner)]
+            hits = [line for line, t in self.texts() for _ in range(t.count(phrase))]
+            self.assertEqual(len(hits), 1, f"{phrase!r} at lines {hits}")
+            self.assertLessEqual(own[0], hits[0], phrase)
+            self.assertLess(hits[0], own[0] + 3, phrase)
 
 
 class TestUsbLock(unittest.TestCase):
@@ -13046,7 +13370,8 @@ class TestStop(unittest.TestCase):
         self.assertEqual(ended.exception.code, 1)
         self.assertEqual([x.strip() for x in buf.getvalue().splitlines() if "ERROR" in x],
                          ["ERROR 999 [1]: stopped at the second thread's stop: a USB write or read failed; "
-                          "recorded by thread second"])
+                          "recorded by thread second; next: "
+                          + Place("U", 13, "readdvd", "batch").next_text(read_marker())])
         self.assertEqual(BatchStatus.read_file().get("stop"), "999 U 13")
 
     def test_b_a_second_threads_stop_is_raised_before_drutil_tray(self) -> None:
@@ -13159,7 +13484,8 @@ class TestStop(unittest.TestCase):
             self.assertEqual(rc, 130, out)
             self.assertEqual(self._lines(log)[-1],
                              "ERROR 073 [130]: stopped at a signal: #1 may be in the mechanism; a marker, if any, "
-                             "is kept; no stop was recorded: a signal ended the run", out)
+                             f"is kept; no stop was recorded: a signal ended the run; next: "
+                             f"{Place('M', 1).next_text(read_marker())}", out)
             self.assertEqual(BatchStatus.read_file().get("stop"), "073 M 1", out)
 
 
@@ -14442,6 +14768,743 @@ class TestTrayVerbs(_MarkerRun):
         self.assertIsNone(read_marker())
 
 
+class GripperDev(IdleDev):
+    """An IdleDev for check-gripper (bit 5 from <scratch>/tray): DIAG (49 00)
+    answers `OK`, a counter line, `AT+O` and two empty packets; ACCEPT answers
+    ACCEPT (None: nothing), and once its last packet is read bit 4 reads 1 for
+    HELD s (0: it reads 0 at once). `accepted` is the clock time of that read."""
+
+    DIAG: Final = (0x49, 0)
+
+    def __init__(self, state: str = "000000000", accept: tuple[bytes, ...] | None = (b"OK", b"AT+S03"),
+                 held: float = 0.0) -> None:
+        super().__init__(state, fn=self._bit4)
+        self.held = held
+        self.accepted: float | None = None
+        if accept is None:
+            self.script(CMD_ACCEPT)
+        else:
+            self.script(CMD_ACCEPT, *accept[:-1], FakeRead(accept[-1], hook=self._at_accept))
+
+    def _at_accept(self) -> None:
+        self.accepted = time.monotonic()
+
+    @staticmethod
+    def _bit4(d: IdleDev, b: str) -> str:
+        assert isinstance(d, GripperDev)
+        if d.accepted is None:
+            return b
+        return b[:4] + ("1" if time.monotonic() < d.accepted + d.held else "0") + b[5:]
+
+    def write(self, endpoint: int, data: bytes | bytearray, timeout: int | None = None) -> int:
+        pkt = bytes(data)
+        if len(pkt) == 8 and (pkt[2], pkt[3]) == self.DIAG and not self.replies.get(self.DIAG):
+            self.script(self.DIAG, b"OK", b"D 0001 0002 0003", AT_OK.encode(), b"", b"")
+        return super().write(endpoint, data, timeout)
+
+
+@dataclasses.dataclass(frozen=True)
+class GripperCase:
+    """One `reset --check-gripper` in-process (TestTableDE): the device's BITS
+    with the tray TRAY, MEDIA (drutil shows a disc), MARKER, ACCEPT's reply and
+    HELD (GripperDev), RIG (one setup the fields do not name) -> RC, CODE (the
+    ERROR's; None: none), TEXT (each in the flattened output), NOT (none in
+    it), ACCEPTS (the 52 02 writes), AFTER (the marker after as a marker_view;
+    "same": unchanged) and RESULTS (the result file's lines)."""
+    cell: str
+    label: str
+    bits: str = "000000000"
+    tray: str = "in"
+    media: bool = False
+    marker: Marker | None = None
+    accept: tuple[bytes, ...] | None = (b"OK", b"AT+S03")
+    held: float = 0.0
+    rig: str = ""
+    rc: int = 0
+    code: str | None = None
+    text: tuple[str, ...] = ()
+    not_in: tuple[str, ...] = ()
+    accepts: int = 0
+    after: tuple[object, ...] | None | Literal["same"] = None
+    results: int = 0
+
+
+def _gm(nr: int | None = 7, age: int = 300, step: Step = "HAND", **kw: Any) -> Marker:
+    """A marker for #NR (None: #?), AGE s old by the FakeClock's start, of STEP, with KW."""
+    return Marker(nr, NOW - age, step, "-", 4242, **kw)
+
+
+class _GripperRun(_EjectRun):
+    """`reset --check-gripper` in-process under the test's FakeClock."""
+
+    DIAG_W: Final = "W 0000490000000000"
+    CG: Final = ["reset", "--check-gripper"]
+
+    def _cg(self, dev: FakeDev | None = None) -> tuple[int, str]:
+        return self._main(self.CG, *([] if dev is None else [dev]))
+
+    def _accepts(self) -> int:
+        return self._writes().count(self.ACCEPT_W)
+
+    @staticmethod
+    def _view() -> tuple[object, ...] | None:
+        return marker_view(read_marker())
+
+
+class TestTableDE(_GripperRun):
+    """The decision table's d- and e-rows, `reset --check-gripper`: d0 the
+    first read, d1 a PLACE marker, d2-d4 a disc seen, d5 the tray out, d6 the
+    hopper loaded, d7 ACCEPT; then e0-e8 by ACCEPT's reply and bit 4."""
+
+    PART: Final = "d"
+    CELLS: Final = ("d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "e0", "e8", "e1", "e2", "e5", "e3", "e4", "e6",
+                    "e7")
+    HAND_Q: Final[tuple[object, ...]] = (None, "HAND", None, False, None, None, None)
+    PLACE7: Final = _gm(age=130, step="PLACE", motion="PLACE")
+    LIFT7: Final = _gm(step="LIFT")
+    HAND7: Final = _gm()
+    FROM7: Final = (7, "HAND", "from-place", False, None, None, None)
+    E2: Final = "an unknown disc went to the front bin: look at it"
+    CASES: Final[tuple[GripperCase, ...]] = (
+        GripperCase("d0", "the state read fails", rig="fail-first", rc=1, code="121",
+                    text=("stopped at the state read: a USB write or read failed",)),
+        GripperCase("d0", "a malformed first read", rig="malformed-first", rc=1, code="122", after=HAND_Q),
+        GripperCase("d0", "no device under a LIFT marker", marker=LIFT7, rig="no-device", rc=1, code="152",
+                    text=("no Nimbie is enumerated", LOOK_LIST, "switch it on", "replug the cable", "wait 36 s"),
+                    after="same"),
+        GripperCase("d1", "PLACE 130 s, nothing seen", marker=PLACE7, rc=1, code="156",
+                    text=("stopped at the marker: #7 may be in the mechanism", "a disc may be in the dropper"),
+                    not_in=("and take that disc off",), after=FROM7),
+        GripperCase("d1", "PLACE, bit 4", bits="000010000", marker=PLACE7, rc=1, code="156", after=FROM7),
+        GripperCase("d1", "PLACE, bit 4 and media", bits="000010000", media=True, marker=PLACE7, rc=1, code="156",
+                    text=("and take that disc off the tray or out of the drive",), after=FROM7),
+        GripperCase("d1", "PLACE, the tray out with a disc", bits="000100000", tray="out", marker=PLACE7, rc=1,
+                    code="156", text=("a disc may be in the dropper",), after=FROM7),
+        GripperCase("d2", "HAND from-place, a disc on the open tray", bits="000100000", tray="out",
+                    marker=_gm(why="from-place"), text=("#7 on the open tray, nothing held",)),
+        GripperCase("d2", "no marker, media", media=True, text=("#? in the closed drive, not known to be read",)),
+        GripperCase("d3", "no marker, media, bit 4", bits="000010000", media=True, rc=1, code="163",
+                    text=("#? must be taken out by hand",), after=HAND_Q),
+        GripperCase("d4", "LIFT, a disc on the open tray", bits="000100000", tray="out", marker=LIFT7, rc=1,
+                    code="158", text=("#7 is on the tray while",), after=(7, "HAND", "seen", False, None, None, None)),
+        GripperCase("d4", "LIFT, media at the second read", marker=LIFT7, rig="media-second", rc=1, code="158",
+                    text=("#7 is in the drive",), after=(7, "HAND", "seen", False, None, None, None)),
+        GripperCase("d4", "first-run, media", media=True, marker=_gm(None, why="first-run", looked=True), rc=1,
+                    code="158", after=(None, "HAND", "first-run", False, None, None, None)),
+        GripperCase("d5", "an incomplete REJECT", tray="out", marker=_gm(step="REJECT", motion="REJECT"), rc=1,
+                    code="157", text=("the REJECT of #7", "may still be in the gripper"),
+                    not_in=("half lifted", "the LIFT of"),
+                    after=(7, "REJECT", None, True, "REJECT", None, None)),
+        GripperCase("d5", "LIFT reply=AT+S03", tray="out", marker=_gm(step="LIFT", reply="AT+S03"), rc=1,
+                    code="157", text=(LOOK_LIST, "`my-nimbie close-tray`, then run this again"),
+                    after=(7, "LIFT", None, True, None, None, "AT+S03")),
+        GripperCase("d5", "a complete LIFT", tray="out", marker=LIFT7, rc=1, code="164",
+                    text=("#7 may be in the mechanism", "next: `my-nimbie close-tray`, then run this again"),
+                    after="same"),
+        GripperCase("d5", "HAND", tray="out", marker=HAND7, rc=1, code="164",
+                    text=("#7 must be taken out by hand", "look at the gripper and the cam wheels"), after="same"),
+        GripperCase("d5", "no marker, bit 4", bits="000010000", tray="out", rc=1, code="164",
+                    text=("bit 4 reads 1 and nothing explains it",), after=HAND_Q),
+        GripperCase("d5", "no marker", tray="out", rc=1, code="164", text=("nothing moved, nothing in hand",)),
+        GripperCase("d6", "no marker, bit 4, the hopper loaded", bits="010010000", rc=1, code="165",
+                    text=("empty the hopper (close, then ACCEPT with discs in it is not observed here)",),
+                    after=HAND_Q),
+        GripperCase("d6", "the hopper loaded", bits="010000000", rc=1, code="165",
+                    text=("nothing moved, nothing in hand",)),
+        GripperCase("d7", "LIFT reply=AT+S03", marker=_gm(step="LIFT", reply="AT+S03"), rc=1, code="157",
+                    text=("then run this again",), after=(7, "LIFT", None, True, None, None, "AT+S03")),
+        GripperCase("d7", "first-run looked", marker=_gm(None, why="first-run", looked=True), accepts=1,
+                    text=("the gripper is empty; `my-nimbie status` names the last run",)),
+        GripperCase("d7", "LIFT, bit 4", bits="000010000", marker=LIFT7, accepts=1,
+                    text=("DIAG before ACCEPT: OK D 0001 0002 0003 AT+O", "ACCEPT (52 02): OK AT+S03",
+                          "DIAG after ACCEPT")),
+        GripperCase("e0", "the bit-4 poll's read out of shape", marker=HAND7, rig="malformed-poll", rc=1, code="122",
+                    accepts=1, after=(7, "HAND", None, False, "ACCEPT", None, None)),
+        GripperCase("e8", "AT+O, bit 4 still 1", accept=(b"OK", b"AT+O"), held=11, rc=1, code="169",
+                    text=("once the look found the disc on the front bin: " + " ".join(POWER_CYCLE.split()),),
+                    accepts=1, after=(None, "HAND", None, False, "ACCEPT", None, None)),
+        GripperCase("e1", "HAND #7, AT+O", marker=HAND7, accept=(b"OK", b"AT+O"), accepts=1, results=1,
+                    text=("#7 was in the gripper: it is on top of the front bin, UNVERIFIED: take it off now",),
+                    not_in=("taken by hand",)),
+        GripperCase("e1", "REJECT, AT+O", marker=_gm(step="REJECT"), accept=(b"OK", b"AT+O"), rc=1, code="173",
+                    accepts=1, results=1, text=("REJECT answered AT+O and did not drop it",)),
+        GripperCase("e1", "HAND lift-failed, AT+O", marker=_gm(why="lift-failed"), accept=(b"OK", b"AT+O"), rc=1,
+                    code="171", accepts=1, text=(E2,)),
+        GripperCase("e1", "HAND from-place, AT+O", marker=_gm(why="from-place"), accept=(b"OK", b"AT+O"), rc=1,
+                    code="172", accepts=1, text=("#7 was never read: it is on top of the front bin: put it back in the "
+                                                 "hopper",)),
+        GripperCase("e2", "no marker, AT+O", accept=(b"OK", b"AT+O"), rc=1, code="171", accepts=1, text=(E2,)),
+        GripperCase("e2", "HAND #?, AT+O", marker=_gm(None), accept=(b"OK", b"AT+O"), rc=1, code="171", accepts=1),
+        GripperCase("e5", "S03, bit 4 still 1", marker=HAND7, held=11, rc=1, code="170",
+                    text=("the gripper is empty but bit 4 still reads 1", " ".join(POWER_CYCLE.split())),
+                    accepts=1, after=(7, "HAND", None, False, "ACCEPT", None, None)),
+        GripperCase("e5", "S03, bit 4 still 1, no marker", held=11, rc=1, code="170", accepts=1,
+                    after=(None, "HAND", None, False, "ACCEPT", None, None)),
+        GripperCase("e3", "HAND #7, S03", marker=HAND7, accepts=1, text=("#7 was taken by hand",)),
+        GripperCase("e3", "REJECT, S03", marker=_gm(step="REJECT"), accepts=1,
+                    text=("#7 went to the lower bin: look",)),
+        GripperCase("e3", "bit 4 clears at 5 s", marker=HAND7, held=5, accepts=1, text=("#7 was taken by hand",)),
+        GripperCase("e4", "first-run, S03", marker=_gm(None, why="first-run", looked=True), accepts=1,
+                    text=("the gripper is empty; `my-nimbie status` names the last run",)),
+        GripperCase("e4", "no marker, S03", accepts=1, text=("the gripper is empty; `my-nimbie status`",)),
+        GripperCase("e6", "AT+S99", marker=HAND7, accept=(b"OK", b"AT+S99"), rc=1, code="168", accepts=1,
+                    text=("ACCEPT_DISC answered OK AT+S99", "a disc taken out by hand ends it with S03",
+                          "if this repeats: nothing else to send"),
+                    after=(7, "HAND", None, False, "ACCEPT", None, None)),
+        GripperCase("e7", "a USB error", marker=HAND7, rig="usb-error", rc=1, code="133", accepts=1,
+                    after=(7, "HAND", None, False, "ACCEPT", None, None)),
+    )
+
+    def _run_gripper(self, c: GripperCase) -> None:
+        s = new_scratch()
+        self.clock = FakeClock()
+        what = f"{c.cell} {c.label}"
+        self._tray(c.tray)
+        if c.media:
+            self._drutil(self.DRUTIL_MEDIA)
+        if c.rig == "media-second":
+            self._drutil(_FAKE_TOOLS["drutil"].replace(
+                """  *" status "*) printf""",
+                """  *" status "*) if [ -f '{S}/asked' ]; then echo 'Type: DVD-ROM'; exit 0; fi; : > '{S}/asked'; printf"""))
+        before = self._marker(c.marker) if c.marker is not None else None
+        dev = GripperDev(c.bits, c.accept, c.held)
+        if c.rig == "fail-first":
+            dev.script((CMD_GET_STATE[0], 0))
+        elif c.rig == "malformed-first":
+            dev.script((CMD_GET_STATE[0], 0), b"OK", b"{000000000}", b"{000000000}", AT_OK.encode(), b"", b"")
+        elif c.rig == "malformed-poll":
+            def queued() -> None:
+                dev.script((CMD_GET_STATE[0], 0), b"OK", b"{000000000}", b"{000000000}", AT_OK.encode(), b"", b"")
+            dev.replies.pop(CMD_ACCEPT)
+            dev.script(CMD_ACCEPT, FakeRead(b"OK"), FakeRead(b"AT+S03", hook=queued))
+        elif c.rig == "usb-error":
+            def broken() -> None:
+                raise _usb_io_error()
+            dev.replies.pop(CMD_ACCEPT)
+            dev.script(CMD_ACCEPT, FakeRead(b"OK"), FakeRead(b"", hook=broken))
+        rc, out = self._cg(None if c.rig == "no-device" else dev)
+        flat = self._flat(out)
+        self.assertEqual(rc, c.rc, f"{what}: {out}")
+        if c.code is None:
+            self.assertNotIn("ERROR", out, what)
+        else:
+            self.assertIn(f"ERROR {c.code} [{c.rc}]", out, what)
+        for x in c.text:
+            self.assertIn(x, flat, f"{what}: {out}")
+        for x in c.not_in:
+            self.assertNotIn(x, flat, f"{what}: {out}")
+        self.assertEqual(self._accepts(), c.accepts, f"{what}: {out}")
+        if c.accepts == 0:
+            self.assertEqual([w for w in self._writes() if w != TestStop.GET_STATE_W], [], f"{what}: {out}")
+        if c.after == "same":
+            self.assertEqual(self._content(), before, what)
+        else:
+            self.assertEqual(self._view(), c.after, f"{what}: {out}")
+        self.assertEqual(len(_read_lines(DEFAULT_RESULT_FILE)), c.results, what)
+        if c.results:
+            self.assertRegex(_read_lines(DEFAULT_RESULT_FILE)[-1], r"#\s+7  UNVERIFIED ", what)
+        self.assertEqual(self._tray_moves(), [], what)
+        del s
+
+    def test_a_its_cells(self) -> None:
+        ids = {c.cell for c in self.CASES}
+        self.assertLessEqual(ids, set(TABLE_CELLS))
+        self.assertEqual({i for i in ids if i[0] not in "de"}, set())
+        self.assertLessEqual(set(self.CELLS), ids)
+
+    def test_b_the_d_and_e_cells(self) -> None:
+        for c in self.CASES:
+            self._run_gripper(c)
+
+
+class TestCheckGripper(_GripperRun):
+    """`reset --check-gripper` around its cells (sequences with close-tray,
+    open-tray, --sign-and-reset and the first run; the refresh, the recorded
+    stop, the settle and drutil), and the texts it is the next of: U's
+    (u_look: the wait, the look, the ERROR branch, the bootloader form), M's,
+    G's, H's and R's, the status line's, 049's and 051's."""
+
+    def _dev(self, bits: str = "000000000", accept: tuple[bytes, ...] | None = (b"OK", b"AT+S03"),
+             held: float = 0.0) -> GripperDev:
+        return GripperDev(bits, accept, held)
+
+    def test_a_the_nexts_name_check_gripper_after_its_error_clause(self) -> None:
+        clause = "if ERROR is lit or flashes: nothing else to send"
+        texts = [Place(x, 7, "readdvd", "batch").next_text() for x in ("M", "G", "H", "R")]
+        texts += [Place("U", 7, "readdvd", "batch").next_text(_gm()),
+                  Place("U", 7, bootloader=True).next_text(_gm()), Place("U", absent=True).next_text(_gm())]
+        for t in texts:
+            self.assertIn(clause, t, t)
+            self.assertLess(t.rindex(clause), t.rindex("`my-nimbie reset --check-gripper`"), t)
+        r = Place("R", 7, "readdvd", "batch").next_text()
+        self.assertIn("`my-nimbie batch readdvd --offset 7`", r)
+        self.assertNotIn("eject go", Place("G", 7).next_text())
+
+    def test_b_m_and_u_under_an_unreadable_marker_wait_and_look_at_the_list(self) -> None:
+        with self.clock:
+            for letter in ("U", "M"):
+                t = Place(letter).next_text(Unreadable("garbage", self.clock.now - 30))
+                self.assertTrue(t.startswith(f"wait until {local_time(self.clock.now + 95)}; look at the tray, the "
+                                             f"dropper,"), t)
+                self.assertNotIn("could not be read", t)
+
+    def test_c_u_without_the_nimbie_under_an_incomplete_lift_looks_before_the_switch(self) -> None:
+        with self.clock:
+            t = Place("U", absent=True).next_text(_gm(step="LIFT", motion="LIFT"))
+            q = Place("U", absent=True).next_text(_gm(None))
+        for x in ("the LIFT of #7", "half lifted", "look at the tray"):
+            self.assertLess(t.index(x), t.index("switch it on"), t)
+        self.assertIn("stay dark for 5 s", t)
+        self.assertIn("do not touch its switch", t)
+        self.assertIn("look at the tray, the dropper", q)
+        self.assertNotIn("did not complete", q)
+
+    def test_d_u_tests_error_first_and_its_branch_has_no_tail(self) -> None:
+        with self.clock:
+            nexts = [Place("U").next_text(None), Place("U", absent=True).next_text(None),
+                     Place("U", 7, "readdvd", "batch").next_text(_gm())]
+        texts = nexts + [u_look(None, "absent", "; then the command again"), u_look(None, "absent", "; then run:")]
+        for t in texts:
+            branch = t[t.index("if ERROR is lit"):t.index("Else:")]
+            self.assertLess(t.index("if ERROR is lit or flashes"), t.index("unplug and replug"), t)
+            self.assertIn("do not touch the cable; never switch it off while a disc may be in it", branch)
+            self.assertIn("nothing below applies", branch)
+            self.assertEqual(branch.count("the command again"), 1, branch)   # the bootloader exit's
+            self.assertIn("`my-nimbie reset --sign-and-reset`, then the command again", branch)
+            self.assertNotIn("then run:", branch)
+            self.assertNotIn("check-gripper", branch)
+            self.assertEqual(branch.count("`my-nimbie status`"), branch.count("`my-nimbie status` names the last run"))
+            self.assertNotIn("`my-nimbie status`", t[t.index("Else:"):])
+        self.assertIn("check-gripper", nexts[2][nexts[2].index("Else:"):])
+        self.assertNotIn("check-gripper", nexts[2][:nexts[2].index("Else:")])
+        self.assertIn("; else `my-nimbie batch readdvd --offset 6`", nexts[2])
+
+    def test_e_the_bootloader_form(self) -> None:
+        t = Place("U", bootloader=True).next_text(_gm())
+        self.assertIn("it is in bootloader mode (04D8:000B is enumerated", t)
+        self.assertIn("`my-nimbie reset --sign-and-reset` (it keeps the marker); then, with a marker, "
+                      + CHECK_GRIPPER, t)
+        self.assertNotIn("if ERROR is lit or flashes, it reports", t)   # CHECK_GRIPPER's own clause stays
+        with self.assertRaises(ValueError):
+            Place("U", absent=True, bootloader=True)
+        with self.assertRaises(ValueError):
+            Place("M", bootloader=True)
+
+    def test_f_a_u_with_04d8_000b_enumerated_names_the_bootloader(self) -> None:
+        dev = self._dev()
+        dev.script((CMD_GET_STATE[0], 0))
+        rc, out = self._main(self.CG, dev, FakeDev(bootloader=True))
+        self.assertEqual(rc, 1, out)
+        flat = self._flat(out)
+        self.assertIn("ERROR 121 [1]: stopped at the state read: a USB write or read failed", flat)
+        self.assertIn("it is in bootloader mode (04D8:000B is enumerated", flat)
+        self.assertNotIn("if ERROR is lit or flashes, it reports", flat)
+        self.assertIn("next: look at the tray, the dropper", flat)
+        self.assertNotIn("`my-nimbie status`", flat)
+        self.assertEqual(self._writes(), [TestStop.GET_STATE_W], out)
+
+    def test_g_a_bootloader_lookup_that_raises_keeps_the_u_line(self) -> None:
+        import contextlib, io
+        from unittest import mock
+        global debug
+
+        def find(vid: int, pid: int) -> UsbDevice | None:
+            if (vid, pid) == (BL_VID, BL_PID):
+                raise usb_error()("the test's failing lookup")
+            return None
+        out = io.StringIO()
+        with mock.patch.object(sys.modules[__name__], "usb_find", find), \
+                mock.patch.object(sys.modules[__name__], "debug", True), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), self.assertRaises(Stopped):
+            stop("999", "the test's U", Place("U"), "a read failed")
+        flat = self._flat(out.getvalue())
+        self.assertIn("ERROR 999 [1]: stopped at the test's U: a USB write or read failed", flat)
+        self.assertIn("if ERROR is lit or flashes, it reports", flat)
+        self.assertIn("bootloader_enumerated: the lookup of 04d8:000b failed", flat)
+
+    def test_h_only_the_bootloader_enumerated_is_n(self) -> None:
+        self._marker(_gm(step="LIFT"))
+        rc, out = self._cg(FakeDev(bootloader=True))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 085 [1]: stopped at the device lookup: nothing moved, nothing in hand; the Nimbie is in "
+                      "bootloader mode", out)
+        self.assertIn("; next: `my-nimbie reset --sign-and-reset` first\n", out)
+        self.assertNotIn("close-tray", out)
+        self.assertEqual(self._writes(), [], out)
+
+    def test_i_a_young_place_marker_is_refused_before_usb(self) -> None:
+        for age in (30, 60):
+            new_scratch()
+            self.clock = FakeClock()
+            before = self._marker(_gm(age=age, step="PLACE", motion="PLACE"))
+            self._tray("out")
+            rc, out = self._cg(self._dev())
+            self.assertEqual(rc, 1, out)
+            self.assertIn("ERROR 101 [1]", out)
+            self.assertEqual((self._content(), self._writes()), (before, []), out)
+
+    def test_j_after_sign_and_reset_the_first_read_ends_the_reset(self) -> None:
+        rc, out = self._main(["reset", "--sign-and-reset"], FakeDev(bootloader=True))
+        self.assertEqual(rc, 0, out)
+        m = read_marker()
+        assert isinstance(m, Marker), m
+        self.assertEqual(m.motion, "RESET")
+        self.clock.now = m.since + 5
+        rc, out = self._cg(self._dev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 101 [1]", out)
+        self.clock.now = m.since + 37
+        self._tray("out")
+        start = len(self._writes())
+        rc, out = self._cg(self._dev())
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(self._writes()[start:start + 1], [TestStop.GET_STATE_W], out)
+        self.assertIn("ERROR 164 [1]", out)
+        after = read_marker()
+        assert isinstance(after, Marker), after
+        self.assertIsNone(after.motion)
+
+    def test_k_a_place_marker_becomes_from_place_then_accept_clears_it(self) -> None:
+        self._marker(_gm(age=130, step="PLACE", motion="PLACE"))
+        rc, out = self._cg(self._dev())
+        self.assertEqual((rc, self._accepts()), (1, 0), out)
+        self.assertEqual(self._view(), TestTableDE.FROM7)
+        m = read_marker()
+        assert isinstance(m, Marker)
+        self.assertEqual(m.since, NOW - 130)
+        rc, out = self._cg(self._dev())
+        self.assertEqual((rc, self._accepts()), (0, 1), out)
+        self.assertIn("#7 was taken by hand", self._flat(out))
+        self.assertIsNone(read_marker())
+
+    def test_l_a_place_disc_on_the_open_tray_then_t_as_the_result(self) -> None:
+        self._marker(_gm(age=130, step="PLACE", motion="PLACE"))
+        self._tray("out")
+        rc, out = self._cg(self._dev("000100000"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("a disc may be in the dropper", out)
+        self.assertEqual(self._view(), TestTableDE.FROM7)
+        rc, out = self._cg(self._dev("000100000"))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("#7 on the open tray, nothing held", out)
+        self.assertNotIn("ERROR", out)
+        self.assertIsNone(read_marker())
+        self.assertEqual(set(self._writes()), {TestStop.GET_STATE_W}, out)
+
+    def test_m_the_accept_marker_is_young_after_a_read_that_fails(self) -> None:
+        self._marker(_gm())
+        dev = self._dev()
+        dev.replies.pop(CMD_ACCEPT)
+
+        def broken() -> None:
+            self.clock.advance(3)
+            raise _usb_io_error()
+        dev.script(CMD_ACCEPT, FakeRead(b"OK"), FakeRead(b"", hook=broken))
+        rc, out = self._cg(dev)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 133 [1]", out)
+        m = read_marker()
+        assert isinstance(m, Marker), m
+        self.assertEqual(m.motion, "ACCEPT")
+        self.clock.now = m.since + 35
+        rc, out = self._main(["close-tray"], IdleDev("000000000"))
+        self.assertIn("ERROR 101 [1]", out)
+        self.clock.now = m.since + 37
+        rc, out = self._main(["close-tray"], IdleDev("000000000"))
+        self.assertNotIn("ERROR 101", out)
+
+    def test_n_with_no_marker_accept_is_sent_under_hand_accept(self) -> None:
+        seen: list[Marker | Unreadable | None] = []
+        dev = self._dev()
+        dev.replies.pop(CMD_ACCEPT)
+        dev.script(CMD_ACCEPT, FakeRead(b"OK", hook=lambda: seen.append(read_marker())),
+                   FakeRead(b"AT+S03", hook=dev._at_accept))   # pyright: ignore[reportPrivateUsage]
+        rc, out = self._cg(dev)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([marker_view(x) for x in seen], [(None, "HAND", None, False, "ACCEPT", None, None)])
+        self.assertIsNone(read_marker())
+
+    def test_o_close_tray_then_check_gripper_at_once(self) -> None:
+        self._marker(_gm(why="seen"))
+        self._tray("out")
+        rc, out = self._main(["close-tray"], IdleDev("000000000"))
+        self.assertEqual(rc, 0, out)
+        rc, out = self._cg(self._dev())
+        self.assertNotIn("ERROR 101", out)
+        self.assertEqual(self._accepts(), 1, out)
+
+    def test_p_the_first_run_asks_the_look_then_accepts(self) -> None:
+        os.unlink(RUN_FILE)
+        rc, out = self._cg(self._dev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 116 [1]", out)
+        self.assertEqual(self._writes(), [], out)
+        self.assertEqual(self._view(), (None, "HAND", "first-run", True, None, None, None))
+        self.assertTrue(os.path.exists(RUN_FILE))
+        rc, out = self._cg(self._dev())
+        self.assertEqual((rc, self._accepts()), (0, 1), out)
+
+    def test_q_a_refresh_that_fails_sends_nothing(self) -> None:
+        before = self._marker(_gm(step="LIFT"))
+        with self._failing("ACCEPT"):
+            rc, out = self._cg(self._dev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 167 [1]: stopped at the marker: #7 may be in the mechanism", out)
+        self.assertEqual((self._content(), self._accepts()), (before, 0))
+        os.unlink(MARKER_FILE)
+        with self._failing("ACCEPT"):
+            rc, out = self._cg(self._dev())
+        self.assertIn("ERROR 167 [1]: stopped at the marker: #? must be taken out by hand", out)
+        self.assertEqual((self._view(), self._accepts()), (TestTableDE.HAND_Q, 0))
+
+    def test_r_the_settle_and_drutil(self) -> None:
+        from unittest import mock
+        dev = self._dev()
+        base = dev.fn
+        assert base is not None
+
+        def out_at_3(d: IdleDev, b: str) -> str:
+            b = base(d, b)
+            return b[:5] + ("1" if len(d.asked) >= 3 else b[5]) + b[6:]
+        dev.fn = out_at_3
+        rc, out = self._cg(dev)
+        self.assertEqual((rc, self._accepts()), (1, 0), out)
+        self.assertIn("ERROR 164 [1]", out)
+        new_scratch()
+        self.clock = FakeClock()
+        self._drutil(self.DRUTIL_FAILS)
+        rc, out = self._cg(self._dev())
+        self.assertEqual((rc, self._accepts()), (1, 0), out)
+        self.assertIn("ERROR 127 [1]", out)
+        new_scratch()
+        self.clock = FakeClock()
+        asked: list[float] = []
+        real = drutil_media
+
+        def media() -> str:
+            asked.append(time.monotonic())
+            return real()
+        dev = self._dev()
+        with mock.patch.object(sys.modules[__name__], "drutil_media", media):
+            rc, out = self._cg(dev)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(asked), 2, out)
+        self.assertGreaterEqual(asked[0] - dev.asked[0], 5, (asked, dev.asked))
+
+    def test_s_an_unfinished_lift_asks_the_look_at_each_exit(self) -> None:
+        unfinished = _gm(step="LIFT", motion="LIFT")
+        self._marker(unfinished)
+        self._tray("out")
+        rc, out = self._cg(self._dev())
+        self.assertIn("ERROR 157 [1]", out)
+        self.assertEqual(self._view(), (7, "LIFT", None, True, "LIFT", None, None))
+        rc, out = self._main(["close-tray"], IdleDev("000000000"))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("tray close", self._tray_moves()[-1])
+        rc, out = self._cg(self._dev())
+        self.assertIn("ERROR 157 [1]", out)
+        self.assertIn("then run this again", out)
+        self.assertEqual(self._accepts(), 0, out)
+        # the same marker, the tray closed: open-tray's look, the open, close-tray's look, the close
+        new_scratch()
+        self.clock = FakeClock()
+        self._marker(unfinished)
+        for verb, code in (("open-tray", "157"), ("open-tray", None), ("close-tray", "157"), ("close-tray", None)):
+            rc, out = self._main([verb], IdleDev("000000000"))
+            self.assertEqual(rc, 0 if code is None else 1, f"{verb}: {out}")
+            if code is not None:
+                self.assertIn(f"ERROR {code} [1]", out)
+        self.assertEqual([x.split()[-1] for x in self._tray_moves()], ["eject", "close"])
+        rc, out = self._cg(self._dev())
+        self.assertIn("ERROR 157 [1]", out)
+        self.assertEqual(self._accepts(), 0, out)
+
+    def test_t_an_unfinished_lift_through_sign_and_reset(self) -> None:
+        self._marker(_gm(step="LIFT", motion="LIFT"))
+        rc, out = self._main(["reset", "--sign-and-reset"], FakeDev(bootloader=True))
+        self.assertIn("ERROR 106 [1]", out)
+        rc, out = self._main(["reset", "--sign-and-reset"], FakeDev(bootloader=True))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self._writes(), self._boot(0x04, 0x07, 0x07, 0x06), out)
+        m = read_marker()
+        assert isinstance(m, Marker), m
+        self.clock.now = m.since + 37
+        rc, out = self._cg(self._dev())
+        self.assertIn("ERROR 157 [1]", out)
+        self.assertEqual(self._accepts(), 0, out)
+
+    def test_u_the_recorded_stop_is_cleared_once_accept_was_written(self) -> None:
+        stopped = "mode=batch\nstate=stopped\npid=99999999\nflavor=readdvd\nmarkers=yes\nstop=132 M 7\n"
+        self._tray("out")
+        with open(STATUS_FILE, "w") as f:
+            f.write(stopped)
+        rc, out = self._cg(self._dev())
+        self.assertIn("ERROR 164 [1]", out)
+        self.assertIn("stop=132 M 7", "".join(_read_lines(STATUS_FILE)))
+        self._tray("in")
+        os.unlink(MARKER_FILE) if os.path.exists(MARKER_FILE) else None
+        rc, out = self._cg(self._dev())
+        self.assertEqual((rc, self._accepts()), (0, 1), out)
+        self.assertNotIn("stop=", "".join(_read_lines(STATUS_FILE)))
+        self.assertIn("markers=yes", _read_lines(STATUS_FILE))
+
+    def test_v_e3_names_the_last_runs_command(self) -> None:
+        with open(STATUS_FILE, "w") as f:
+            f.write("mode=batch\nstate=finished\npid=99999999\nflavor=readdvd\nmarkers=yes\n")
+        self._marker(_gm(step="LIFT"))
+        rc, out = self._cg(self._dev())
+        self.assertEqual(rc, 0, out)
+        flat = self._flat(out)
+        self.assertIn("put it on top of the hopper and `my-nimbie batch readdvd --offset 6`; else `my-nimbie batch "
+                      "readdvd --offset 7`", flat)
+
+    def test_w_the_status_line_names_check_gripper_only_at_rest(self) -> None:
+        tail = f"; next: {CHECK_GRIPPER}"
+        for m, has in ((_gm(step="LIFT"), True), (_gm(age=130, step="PLACE", motion="PLACE"), True),
+                       (_gm(age=-10, step="PLACE", motion="PLACE"), False),
+                       (_gm(age=30, step="PLACE", motion="PLACE"), False)):
+            new_scratch()
+            self.clock = FakeClock()
+            self._status_file("mode=batch", "state=stopped", "pid=99999999", "flavor=readdvd", "markers=yes",
+                              "stop=132 M 7")
+            self._marker(m)
+            rc, out = self._main(["status"])
+            self.assertEqual(rc, 0, out)
+            line = out.splitlines()[0]
+            self.assertEqual(line.endswith(tail), has, line)
+            self.assertEqual("hopper empty" in line, has, line)
+            if m.since > NOW:
+                self.assertIn("is ahead of the clock", line)
+            elif not has:
+                self.assertIn("wait until", line)
+
+    def test_x_the_first_run_with_the_tray_out(self) -> None:
+        os.unlink(RUN_FILE)
+        self._tray("out")
+        rc, out = self._main(["load"], self._dev())
+        self.assertIn("ERROR 116 [1]", out)
+        rc, out = self._cg(self._dev())
+        self.assertIn("ERROR 164 [1]", out)
+        self.assertIn("look at the gripper and the cam wheels; a disc you see there", self._flat(out))
+        rc, out = self._main(["close-tray"], IdleDev("000000000"))
+        self.assertEqual(rc, 0, out)
+        rc, out = self._cg(self._dev())
+        self.assertIn("ERROR 157 [1]", out)
+        self.assertIn("a v2.3 run may have stopped mid-motion", out)
+        self.assertEqual(self._accepts(), 0, out)
+        rc, out = self._cg(self._dev())
+        self.assertEqual((rc, self._accepts()), (0, 1), out)
+
+    def test_y_the_first_run_with_a_disc_on_the_open_tray(self) -> None:
+        os.unlink(RUN_FILE)
+        self._tray("out")
+        rc, out = self._main(["load"], self._dev("000100000"))
+        self.assertIn("ERROR 116 [1]", out)
+        rc, out = self._cg(self._dev("000100000"))
+        self.assertIn("ERROR 158 [1]", out)
+        self.assertEqual(self._view(), (None, "HAND", "first-run", False, None, None, None))
+        rc, out = self._main(["close-tray"], IdleDev("000000000"))
+        self.assertIn("ERROR 157 [1]", out)
+        rc, out = self._main(["close-tray"], IdleDev("000000000"))
+        self.assertEqual(rc, 0, out)
+        rc, out = self._cg(self._dev())
+        self.assertIn("ERROR 157 [1]", out)
+        self.assertEqual(self._accepts(), 0, out)
+        rc, out = self._cg(self._dev())
+        self.assertEqual((rc, self._accepts()), (0, 1), out)
+
+    def test_z_a_crashed_looked_marker_is_accepted_and_load_then_runs(self) -> None:
+        self._status_file("mode=batch", "state=running", "pid=99999999", "flavor=readdvd")
+        self._marker(_gm(None, why="crashed", looked=True))
+        rc, out = self._cg(self._dev())
+        self.assertEqual((rc, self._accepts()), (0, 1), out)
+        self.assertIsNone(read_marker())
+        rc, out = self._main(["load"], self._dev())
+        self.assertIn(self.REACHED, out)
+        self.assertIsNone(read_marker())
+
+    def test_za_049_and_the_diagnostics_led_line(self) -> None:
+        self._marker(_gm(step="LIFT", motion="LIFT"))
+        rc, out = self._main(["reset", "--diagnostics"])
+        self.assertIn("ERROR 049 [1]", out)
+        flat = self._flat(out)
+        self.assertLess(flat.index("the LIFT of #7"), flat.index("then the command again"), out)
+        self.assertLess(flat.index("look at the tray"), flat.index("then the command again"), out)
+        os.unlink(MARKER_FILE)
+        rc, out = self._main(["reset", "--diagnostics"], IdleDev("000000000"))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([x for x in out.splitlines() if x.startswith("    ERROR:")],
+                         ["    ERROR: not readable over USB (README \"ERROR LED State — Not Yet Readable\")"])
+
+    def test_zb_check_gripper_with_another_reset_action_is_a_usage_error(self) -> None:
+        rc, out = self._main(["reset", "--check-gripper", "--diagnostics"], self._dev())
+        self.assertEqual(rc, 2, out)
+        self.assertEqual(self._writes(), [], out)
+
+    def test_zc_markers_yes_in_every_status_file(self) -> None:
+        s = scratch()
+        status = BatchStatus("readdvd", os.path.join(s, "mnt"), os.path.join(s, "out"), mode="batch")
+        status.update("loading")
+        self.assertIn("markers=yes", _read_lines(STATUS_FILE))
+        BatchStatus.clear_stop()
+        self.assertIn("markers=yes", _read_lines(STATUS_FILE))
+        self._status_file(*[("pid=99999999" if x.startswith("pid=") else "state=running" if x.startswith("state=")
+                             else x) for x in _read_lines(STATUS_FILE)])
+        rc, out = self._main(["load"], self._dev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn(self.REACHED, out)
+        self.assertNotIn("ERROR 117", out)
+
+    def test_zd_u_under_an_ahead_marker_names_its_evidence_alone(self) -> None:
+        with self.clock:
+            t = Place("U").next_text(_gm(age=-10, step="LIFT", motion="LIFT"))
+        self.assertIn("is ahead of the clock", t)
+        self.assertNotIn("wait until", t)
+        self.assertNotIn("close-tray", t[:t.index("if ERROR")])
+
+    def test_zf_a_collectors_record_raised_as_u_names_the_bootloader(self) -> None:
+        import contextlib, io
+        TestStop._second_thread_stops()   # pyright: ignore[reportPrivateUsage]
+        out = io.StringIO()
+        with fake_usb(FakeDev(bootloader=True)), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
+                self.assertRaises(Stopped):
+            raise_recorded()
+        flat = self._flat(out.getvalue())
+        self.assertIn("ERROR 999 [1]: stopped at the second thread's stop: a USB write or read failed", flat)
+        self.assertIn("it is in bootloader mode (04D8:000B is enumerated", flat)
+        self.assertNotIn("if ERROR is lit or flashes, it reports", flat)
+
+    def test_ze_c0_without_the_nimbie_names_no_power_phrase(self) -> None:
+        self._marker(_gm(step="LIFT"))
+        self._tray("out")
+        rc, out = self._main(["close-tray"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 152 [1]", out)
+        self.assertIn("switch it on", out)
+        self.assertEqual(TestNoPowerCycle._any_case(out), [], out)   # pyright: ignore[reportPrivateUsage]
+
+
+class TestCheckGripperBeside(_HeldRun):
+    """check-gripper's lock (LOCK_EX) and the status line beside a live run."""
+
+    def test_a_beside_a_held_probe_check_gripper_is_refused(self) -> None:
+        self._hold("probe", "--raw", "000043000000")
+        dev = GripperDev()
+        rc, out = self._main(["reset", "--check-gripper"], dev)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("a read-only my-nimbie verb uses the device", out)
+        self.assertEqual(dev.writes, [])
+
+    def test_b_beside_a_held_load_the_status_line_names_no_check_gripper(self) -> None:
+        self._hold("load")
+        with open(MARKER_FILE, "w") as f:
+            f.write(_gm(age=130 - int(NOW - time.time()), step="PLACE", motion="PLACE").line() + "\n")
+        rc, out = self._main(["status"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("in flight: load", out.splitlines()[0])
+        self.assertNotIn("check-gripper", out.splitlines()[0])
+
+
 class TestDebugCalls(unittest.TestCase):
     """-D tells what happened: each unit that decides, stops or calls a tool logs
     through dbg or ddbg (the design's Debug list, by the row that adds to it)."""
@@ -14455,7 +15518,8 @@ class TestDebugCalls(unittest.TestCase):
                     "create_run", "marker_age", "status_command", "other_runs",
                     "NimbieDevice.motion", "NimbieDevice.load_disc",
                     "NimbieDevice.eject_accept", "NimbieDevice.eject_reject",
-                    "NimbieDevice.accept_disc", "NimbieDevice.reject_disc", "cmd_open_tray", "cmd_close_tray")
+                    "NimbieDevice.accept_disc", "NimbieDevice.reject_disc", "cmd_open_tray", "cmd_close_tray",
+                    "_check_gripper", "_accept", "bootloader_enumerated")
 
     def test_each_listed_unit_calls_dbg(self) -> None:
         import ast
@@ -15370,6 +16434,12 @@ Without flags, auto-detects the device state:
 
 Standard recovery:
   --diagnostics         Show device diagnostics (state, DIAG values, bootloader info)
+  --check-gripper       The marker's last exit, with the hopper empty and no lit
+                        or flashing ERROR: looks at the tray and the drive (bit 3,
+                        then, the tray closed and settled, drutil status twice);
+                        refuses with the tray out or discs in the hopper; then
+                        sends ACCEPT (52 02) once, between two DIAG reads, and
+                        says where the disc went and what comes next
 
 Bootloader operations (device must be in bootloader mode — LED: ERROR=RED);
 each sends only what README "Allowed packets" allows:
@@ -15389,6 +16459,9 @@ Confirmed working recovery procedure (NO power disconnect needed):
     reset_action = reset_parser.add_mutually_exclusive_group()
     reset_action.add_argument("--diagnostics", action="store_true",
                               help="show device diagnostics (state, DIAG values)")
+    reset_action.add_argument("--check-gripper", action="store_true",
+                              help="with the hopper empty and no lit ERROR: look at the tray and the drive, then "
+                                   "ACCEPT (52 02) once; says where the disc went and what comes next")
     reset_action.add_argument("--jump-to-app", action="store_true",
                               help="AN1388 framed Jump-to-App: refused, its byte 0 (0x01) is denied")
     reset_action.add_argument("--bl-query", action="store_true",
