@@ -1713,11 +1713,12 @@ def cmd_create_config(path: str | None) -> None:
 # U's no-Nimbie text: what a person does when no Nimbie is enumerated, before the command again
 NO_NIMBIE_TEXT: Final = ("look at the tray, the dropper, the gripper and the cam wheels and take out what you see; "
                          "then, if all four LEDs stay dark for 5 s it is off: (hopper empty) switch it on (the cam "
-                         "wheels may spin) and wait 36 s; if READY flashes and LINK is dark it is on and sees no USB "
-                         "link: do not touch its switch; replug the cable at both ends, or try another cable or port "
-                         "(`system_profiler SPUSBDataType` lists what the Mac sees), and wait 36 s; else unplug and "
-                         "replug the USB cable (the cam wheels may spin) and wait 36 s; never switch the Nimbie off "
-                         "while a disc may be in it")
+                         "wheels may spin) and wait 36 s; if LINK is dark and READY is on or flashes (ERROR dark), "
+                         "it is on and sees no USB link: do not touch its switch; replug the cable at both ends, or "
+                         "try another cable or port (`system_profiler SPUSBDataType` lists what the Mac sees), and "
+                         "wait 36 s; if ERROR flashes, it reports a hardware error: do not touch its switch (README "
+                         "\"ERROR LED State — Not Yet Readable\"); else unplug and replug the USB cable (the cam "
+                         "wheels may spin) and wait 36 s; never switch the Nimbie off while a disc may be in it")
 
 
 # ---------------------------------------------------------------------------
@@ -2145,11 +2146,10 @@ class NimbieDevice:
                 f"    - macOS security is blocking USB access\n"
                 f"      Check: System Settings → Privacy & Security → USB\n"
                 f"    - another program holds the interface (a my-nimbie verb, an older copy, or another\n"
-                f"      tool; `pgrep -lf my-nimbie` lists the my-nimbie ones): end it only when it is `status`\n"
-                f"      or `probe`, then the command again; a `load`, `eject`, `reject`, `next` or `batch` may\n"
-                f"      be moving a disc: wait for it to end; then look at the tray, the dropper, the gripper\n"
-                f"      and the cam wheels, take out what you see, and run `my-nimbie reset --check-gripper`\n"
-                f"      (hopper empty)")
+                f"      tool; `pgrep -lf my-nimbie` lists the my-nimbie ones): wait for it to end (a stopped\n"
+                f"      one: `kill -CONT <pid>`; a paused v2.3 run: `kill -INT <pid>` twice, as its user); then\n"
+                f"      look at the tray, the dropper, the gripper and the cam wheels, take out what you see,\n"
+                f"      and run `my-nimbie reset --check-gripper` (hopper empty)")
 
         # Drain any stale data from the IN endpoint (max 10 reads)
         ddbg("Draining stale IN endpoint data...")
@@ -8023,7 +8023,8 @@ class TestNoStaleText(unittest.TestCase):
                                             ("reset", "--exit-bootloader")]   # (verb, flag)
     FALSIFIED: list[str] = ["--usb-reset", "drops any held disc", "same-size directories are skipped",
                             "scans all command bytes", "Scan USB command space", "Scan Nimbie USB command space",
-                            "Try unplugging and reconnecting", "NVM write commit time", "finds valid app, runs it"]
+                            "Try unplugging and reconnecting", "NVM write commit time", "finds valid app, runs it",
+                            "end it only when it is", "if READY flashes and LINK is dark"]
     # in any case, on word boundaries; in README only above the protocol reference,
     # which records what was done, dated
     FALSIFIED_ANY_CASE: list[str] = ["switch off", "turn off", "turning off", "power cycle if needed",
@@ -8093,8 +8094,8 @@ class TestNoPowerCycle(unittest.TestCase):
         return rc, out.getvalue()
 
     # U's no-Nimbie look, each after "what you see": literals, not NO_NIMBIE_TEXT
-    LOOK: Final = ("stay dark for 5 s", "(hopper empty) switch it on", "READY flashes and LINK is dark",
-                   "do not touch its switch", "system_profiler SPUSBDataType")
+    LOOK: Final = ("stay dark for 5 s", "(hopper empty) switch it on", "READY is on or flashes", "(ERROR dark)",
+                   "if ERROR flashes", "do not touch its switch", "system_profiler SPUSBDataType")
 
     def _assert_look(self, out: str) -> None:
         flat = " ".join(out.split())
@@ -8137,9 +8138,10 @@ class TestNoPowerCycle(unittest.TestCase):
         self.assertIn("`pgrep -lf my-nimbie`", out)
         self.assertNotIn("unplugging", out)
         flat = " ".join(out.split())
-        self.assertIn("end it only when it is `status` or `probe`", flat, out)
-        self.assertIn("wait for it to end", flat, out)
-        self.assertNotIn("wait for it or end it", flat, out)
+        self.assertIn("wait for it to end (a stopped one: `kill -CONT <pid>`", flat, out)
+        self.assertIn("`kill -INT <pid>` twice, as its user", flat, out)
+        self.assertIn("then look at the tray", flat, out)
+        self.assertNotIn("end it", flat, out)
 
     def test_d_a_verb_in_bootloader_mode_stops_n_and_names_sign_and_reset(self) -> None:
         s = scratch()
@@ -8170,7 +8172,7 @@ class TestNoPowerCycle(unittest.TestCase):
         self.assertIn(" ".join(NO_NIMBIE_TEXT.split()), " ".join(out.split()))
         self.assertIn("switch it on", out)
         self._assert_look(out)
-        self.assertNotIn("ERROR ", out)
+        self.assertNotRegex(out, r"ERROR \d{3}")   # no ERROR line; the look names the ERROR LED
         self.assertEqual(self._any_case(out), [], out)
 
     def test_g_idle_status_whose_look_fails_names_the_error(self) -> None:
