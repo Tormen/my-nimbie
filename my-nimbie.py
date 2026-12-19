@@ -1711,10 +1711,13 @@ def cmd_create_config(path: str | None) -> None:
 
 
 # U's no-Nimbie text: what a person does when no Nimbie is enumerated, before the command again
-NO_NIMBIE_TEXT: Final = ("look at the dropper, the gripper and the cam wheels and take out what you see; then, if its "
-                         "LEDs are dark it is off: switch it on (the cam wheels may spin) and wait 36 s; else unplug "
-                         "and replug the USB cable (the cam wheels may spin) and wait 36 s; never switch the Nimbie "
-                         "off while a disc may be in it")
+NO_NIMBIE_TEXT: Final = ("look at the tray, the dropper, the gripper and the cam wheels and take out what you see; "
+                         "then, if all four LEDs stay dark for 5 s it is off: (hopper empty) switch it on (the cam "
+                         "wheels may spin) and wait 36 s; if READY flashes and LINK is dark it is on and sees no USB "
+                         "link: do not touch its switch; replug the cable at both ends, or try another cable or port "
+                         "(`system_profiler SPUSBDataType` lists what the Mac sees), and wait 36 s; else unplug and "
+                         "replug the USB cable (the cam wheels may spin) and wait 36 s; never switch the Nimbie off "
+                         "while a disc may be in it")
 
 
 # ---------------------------------------------------------------------------
@@ -2141,9 +2144,12 @@ class NimbieDevice:
                 f"    - Another program is holding the device\n"
                 f"    - macOS security is blocking USB access\n"
                 f"      Check: System Settings → Privacy & Security → USB\n"
-                f"    - another program holds the interface (a read-only my-nimbie verb such as `status` or\n"
-                f"      `probe`, an older copy, or another tool): wait for it or end it (`pgrep -lf my-nimbie`\n"
-                f"      lists the my-nimbie ones); then the command again")
+                f"    - another program holds the interface (a my-nimbie verb, an older copy, or another\n"
+                f"      tool; `pgrep -lf my-nimbie` lists the my-nimbie ones): end it only when it is `status`\n"
+                f"      or `probe`, then the command again; a `load`, `eject`, `reject`, `next` or `batch` may\n"
+                f"      be moving a disc: wait for it to end; then look at the tray, the dropper, the gripper\n"
+                f"      and the cam wheels, take out what you see, and run `my-nimbie reset --check-gripper`\n"
+                f"      (hopper empty)")
 
         # Drain any stale data from the IN endpoint (max 10 reads)
         ddbg("Draining stale IN endpoint data...")
@@ -8021,7 +8027,7 @@ class TestNoStaleText(unittest.TestCase):
     # in any case, on word boundaries; in README only above the protocol reference,
     # which records what was done, dated
     FALSIFIED_ANY_CASE: list[str] = ["switch off", "turn off", "turning off", "power cycle if needed",
-                                     "power on the nimbie"]
+                                     "power on the nimbie", "if its LEDs are dark it is off"]
     PROTOCOL_HEADING: Final = "## Nimbie NB21 USB Protocol Reference"
 
     def _readme(self) -> str:
@@ -8086,6 +8092,17 @@ class TestNoPowerCycle(unittest.TestCase):
                 rc = e.code if isinstance(e.code, int) else 1
         return rc, out.getvalue()
 
+    # U's no-Nimbie look, each after "what you see": literals, not NO_NIMBIE_TEXT
+    LOOK: Final = ("stay dark for 5 s", "(hopper empty) switch it on", "READY flashes and LINK is dark",
+                   "do not touch its switch", "system_profiler SPUSBDataType")
+
+    def _assert_look(self, out: str) -> None:
+        flat = " ".join(out.split())
+        self.assertIn("what you see", flat, out)
+        after = flat[flat.index("what you see"):]
+        for phrase in self.LOOK:
+            self.assertIn(phrase, after, out)
+
     @staticmethod
     def _any_case(text: str) -> list[str]:
         flat = " ".join(text.split())
@@ -8096,6 +8113,7 @@ class TestNoPowerCycle(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("ERROR 051 [1]", out)
         self.assertIn("wait 36 s", out)
+        self._assert_look(out)
         self.assertEqual(self._any_case(out), [], out)
 
     def test_b_status_in_bootloader_mode_names_60_s_and_no_power_cycle(self) -> None:
@@ -8118,6 +8136,10 @@ class TestNoPowerCycle(unittest.TestCase):
         self.assertIn("ERROR 022 [1]", out)
         self.assertIn("`pgrep -lf my-nimbie`", out)
         self.assertNotIn("unplugging", out)
+        flat = " ".join(out.split())
+        self.assertIn("end it only when it is `status` or `probe`", flat, out)
+        self.assertIn("wait for it to end", flat, out)
+        self.assertNotIn("wait for it or end it", flat, out)
 
     def test_d_a_verb_in_bootloader_mode_stops_n_and_names_sign_and_reset(self) -> None:
         s = scratch()
@@ -8147,6 +8169,7 @@ class TestNoPowerCycle(unittest.TestCase):
         self.assertIn("no Nimbie is enumerated (neither 1723:0945 nor 04D8:000B)", out)
         self.assertIn(" ".join(NO_NIMBIE_TEXT.split()), " ".join(out.split()))
         self.assertIn("switch it on", out)
+        self._assert_look(out)
         self.assertNotIn("ERROR ", out)
         self.assertEqual(self._any_case(out), [], out)
 
