@@ -22,3 +22,4 @@ main	TestPoison.test_a_child_reaches_no_usb_no_tool_and_no_live_state	main in te
 in_scratch	TestPoison.test_a_path_outside_the_scratch_is_refused	--config, mount_point, -t, -L outside the scratch: ERROR 071 [2]
 cmd_reset	TestResetCommand.test_without_a_device_each_reaches_its_error_not_a_traceback	reset, reset --diagnostics: AttributeError on args.usb_reset
 cmd_reset	TestDryRunCommands.test_dry_reset_is_refused_before_it_looks_for_a_device	--dry reset: refused, rc 2, no device looked for
+run_tool	TestToolSession.test_a_sigint_during_the_remount_close_leaves_drutil_running	Ctrl-C during batch --use-loaded remount: drutil tray close killed

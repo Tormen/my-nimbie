@@ -1454,7 +1454,8 @@ def run_tool(name: str, *args: str, timeout: float | None = None) -> subprocess.
     argv = [tool_path(name), *args]
     dbg(f"run_tool: {' '.join(argv)} (timeout {timeout})")
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        # its own session: a Ctrl-C to the run (its process group) never kills a tool mid-step
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, start_new_session=True)
     except (OSError, subprocess.SubprocessError) as e:
         dbg(f"run_tool: {name} raised {type(e).__name__}: {e}")
         raise
@@ -1467,7 +1468,7 @@ def start_tool(name: str, *args: str) -> subprocess.Popen[bytes]:
     (caffeinate). -D logs argv and pid."""
     argv = [tool_path(name), *args]
     dbg(f"start_tool: {' '.join(argv)}")
-    p = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    p = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     dbg(f"start_tool: {name} pid={p.pid}")
     return p
 
@@ -6847,6 +6848,23 @@ def _poison_case(_argv: list[str]) -> None:
 _CHILD_CASES["poison"] = _poison_case
 
 
+def _remount_case(_argv: list[str]) -> None:
+    """`batch --use-loaded` with a FakeDev: the disc is in the drive and not
+    mounted, so the remount opens and closes the tray."""
+    from unittest import mock
+    dev = FakeDev()
+
+    def find(vid: int, _pid: int) -> UsbDevice | None:
+        return dev if vid == NIMBIE_VID else None
+
+    sys.argv = ["my-nimbie", "--config", os.path.join(scratch(), "conf"), "batch", "--use-loaded"]
+    with mock.patch.object(sys.modules[__name__], "usb_find", find):
+        main()
+
+
+_CHILD_CASES["remount"] = _remount_case
+
+
 def _read_lines(path: str) -> list[str]:
     """PATH's lines, none when it does not exist."""
     try:
@@ -7707,6 +7725,38 @@ class TestUsbLock(unittest.TestCase):
         writes = [i for i, line in enumerate(log) if line.startswith("W ")]
         self.assertEqual(len(writes), 2, log)
         self.assertGreater(writes[1], log.index("R " + AT_TRAY_HAS.encode().hex()), log)
+
+
+class TestToolSession(unittest.TestCase):
+    """A tool runs in its own session: a SIGINT to the run's process group
+    killed drutil in the middle of batch --use-loaded's remount close."""
+
+    DRUTIL = _FAKE_TOOLS["drutil"].replace("Type: No Media Inserted", "Type: DVD-ROM").replace(
+        """*" tray close "*) echo in > '{S}/tray' ;;""",
+        """*" tray close "*) sleep 2; echo in > '{S}/tray'; echo done >> '{S}/done' ;;""")
+
+    def test_a_sigint_during_the_remount_close_leaves_drutil_running(self) -> None:
+        s = scratch()
+        self.assertIn("sleep 2", self.DRUTIL)
+        write_fake_tool(s, "drutil", self.DRUTIL)
+        child = start_child_case("remount")
+        try:
+            deadline = _real_monotonic() + 60
+            while not any("tray close" in c for c in _read_lines(os.path.join(s, "calls"))):
+                self.assertIsNone(child.poll(), "the run ended before its remount close")
+                self.assertLess(_real_monotonic(), deadline, "no tray close within 60 s")
+                _real_sleep(0.1)
+            os.killpg(child.pid, signal.SIGINT)
+            deadline = _real_monotonic() + 10
+            while not _read_lines(os.path.join(s, "done")) and _real_monotonic() < deadline:
+                _real_sleep(0.1)
+            self.assertEqual(_read_lines(os.path.join(s, "done")), ["done"])
+        finally:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.communicate(timeout=30)
 
 
 class TestRunTestsStatePaths(unittest.TestCase):
