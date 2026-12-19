@@ -68,5 +68,14 @@ live_check	TestLiveness.test_g_status_beside_a_held_load_names_the_file_by_its_o
 first_run	TestLoadDisc.test_m_beside_a_load_in_place_with_run_deleted_a_second_load_is_refused	loaded load blocked in PLACE, run deleted: a second load refused (ERROR 112), no run created
 motion	TestLoadDisc.test_n_with_real_time_and_the_collector_nothing_is_written_between_place_and_s07	loaded next beside the collector: nothing written between 52 01 and AT+S07; then ERROR 130
 load_disc	TestLoadDisc.test_o_batch_offset_12s_first_disc_stops_n_13	loaded batch --offset 12, drutil status rc 1: ERROR 127, stop=127 N 13, the next names --offset 12
-cmd_next	TestEjectLift.test_b_next_and_batch_pass_the_discs_index	drop-args next --offset 6: eject_accept 7 (read ok), eject_reject 7 (nothing written)
-cmd_batch	TestEjectLift.test_b_next_and_batch_pass_the_discs_index	drop-args batch --offset 6: eject_accept 7 (read ok), eject_reject 7 (nothing written)
+cmd_next	TestEjectLift.test_b_next_and_batch_pass_the_discs_index	drop-args next --offset 6: eject_accept 7 (read ok), eject_reject 7 (the owner's reject)
+cmd_batch	TestEjectLift.test_b_next_and_batch_pass_the_discs_index	drop-args batch --offset 6: eject_accept 7 (read ok), eject_reject 7 (the owner's reject)
+cmd_next	TestFailedRead.test_a_a_read_that_exits_2_stops_d	next with a reader exiting 2: v2.3 rejected the disc by itself
+cmd_batch	TestFailedRead.test_a_a_read_that_exits_2_stops_d	batch with a reader exiting 2: v2.3 rejected the disc by itself
+cmd_next	TestFailedRead.test_b_a_validator_cannot_hide_a_failed_read	next: on_validate `true` turned a failed read into an accept
+cmd_batch	TestFailedRead.test_b_a_validator_cannot_hide_a_failed_read	batch: on_validate `true` turned a failed read into an accept
+cmd_next	TestFailedRead.test_c_the_pause_answer_stop_stops_d	next --pause-on-err answered stop: v2.3's next had no stop
+cmd_batch	TestFailedRead.test_c_the_pause_answer_stop_stops_d	batch --pause-on-err answered stop: v2.3 rejected the disc
+cmd_batch	TestFailedRead.test_d_the_owners_reject_rejects_the_disc_then_stops_r	batch readdvd --offset 6 --pause-on-err answered reject: v2.3 went on to the next disc
+_stopped_case	TestFailedRead.test_d_the_owners_reject_rejects_the_disc_then_stops_r	the child case stopped reject-clock
+run_command	TestDryRunCommands.test_each_command_runs_without_an_exception	--dry next created its target folder, which stopped a later real run (080)

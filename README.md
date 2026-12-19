@@ -185,7 +185,7 @@ my-nimbie batch readdvd --target-dir /Volumes/ext-data/
 | `accept` | Tell a paused batch/next to accept the current disc |
 | `retry` | Tell a paused batch/next to retry the command |
 | `reject` | (also) Tell a paused batch/next to reject the current disc |
-| `stop` | Tell a paused batch/next to reject the current disc and stop |
+| `stop` | Tell a paused batch or next to stop; the disc stays in the drive |
 | `cancel` | Cancel a running batch/next (sends SIGINT to the process) |
 | `reset` | Show the device state; bootloader recovery |
 
