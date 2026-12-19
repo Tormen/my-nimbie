@@ -2279,6 +2279,9 @@ def _start_status_json_collector(nimbie: StateSource, status_json_path: str, int
 
     Collects hardware state + batch progress and appends each snapshot as a JSON
     object to status_json_path (one per line, NDJSON).  Read with: my-nimbie monitor
+    Its "hw" carries the raw state string; a snapshot whose string differs from
+    the last one written carries "changed" (bit_changes); the first is the
+    baseline, and a failed read keeps the baseline it had.
     """
     import threading
     import json
@@ -2294,22 +2297,28 @@ def _start_status_json_collector(nimbie: StateSource, status_json_path: str, int
     stop_event = threading.Event()
 
     def _collect() -> None:
+        before: str | None = None   # the raw string of the last snapshot written: the baseline
         while not stop_event.wait(interval):
             try:
                 snapshot: dict[str, object] = {}
                 snapshot["ts"] = _ts()
+                raw: str | None = None
 
                 # A failed read stops (get_state): off the main thread the stop is
                 # recorded and ends this thread (a Stopped is no Exception), and the
                 # main thread's next write or check point stops U with it.
                 try:
                     state = nimbie.get_state()
+                    raw = state["raw"]
                     snapshot["hw"] = {
                         "disc_available": state.get("disc_available"),
                         "disc_in_tray":   state.get("disc_in_tray"),
                         "disc_lifted":    state.get("disc_lifted"),
                         "tray_out":       state.get("tray_out"),
+                        "raw":            raw,
                     }
+                    if before is not None and raw != before:
+                        snapshot["changed"] = bit_changes(before, raw)
                 except Exception as e:
                     snapshot["hw"] = {"error": str(e)}
 
@@ -2327,6 +2336,8 @@ def _start_status_json_collector(nimbie: StateSource, status_json_path: str, int
 
                 with open(status_json_path, "a") as f:
                     f.write(json.dumps(snapshot) + "\n")
+                if raw is not None:
+                    before = raw
 
             except Exception as e:
                 try:
@@ -3187,8 +3198,9 @@ def generate_example_config():
     # Result log file — each disc result is appended as one line
     # result_file = """ + STATE_DIR_HELP + """/result
 
-    # Status JSON log — written continuously in -DD mode (one JSON object per line, NDJSON)
-    # Each entry contains hardware state, batch progress, and progress info
+    # Status JSON log — written by batch and next, not --dry (one JSON object per line, NDJSON)
+    # Each entry contains hardware state with the raw state string, batch progress,
+    # and progress info; "changed" names each state bit that differs from the read before
     # Read with: tail -f <status_json> | python3 -m json.tool
     # status_json = """ + STATE_DIR_HELP + """/status-log.json
 
@@ -3556,6 +3568,20 @@ def state_of(bits: str) -> NimbieState:
         "disc_lifted":     bit(STATE_BIT_DISC_LIFTED),
         "tray_out":        bit(STATE_BIT_TRAY_OUT),
     }
+
+
+# One changed position of the state string, as status-log.json records it
+# ("from" is a keyword, so the functional form).
+BitChange = TypedDict("BitChange", {"bit": int, "from": str, "to": str})
+
+
+def bit_changes(before: str, after: str) -> list[BitChange]:
+    """Every position where two GET_STATE strings differ, in order: bit N is
+    the Nth character inside the braces, from 0 (state_of's numbering); a
+    position one string lacks reads `-`. The one owner of the status
+    collector's diff: no debounce, a flip that lasts one read is one change."""
+    return [{"bit": i, "from": before[i:i + 1] or "-", "to": after[i:i + 1] or "-"}
+            for i in range(max(len(before), len(after))) if before[i:i + 1] != after[i:i + 1]]
 
 
 def hand_marker(bits: str, evidence: str, nr: int | None = None) -> tuple[Marker | Unreadable, str]:
@@ -8282,6 +8308,158 @@ class TestStatusJsonCollector(unittest.TestCase):
                 _os.unlink(path)
             except OSError:
                 pass
+
+
+IDLE_STATE: Final = "0000001xx"   # the empty machine's state string, tray closed (README, 2026-12-18)
+
+
+class _ScriptedStates:
+    """A StateSource that answers SCRIPT in turn (a state string, or an
+    Exception it raises: a failed read), then the last item again; `done` is
+    set once the script is used up."""
+
+    def __init__(self, script: list[str | Exception]) -> None:
+        self.script = list(script)
+        self.done = threading.Event()
+
+    def get_state(self) -> NimbieState:
+        if len(self.script) > 1:
+            item = self.script.pop(0)
+        else:
+            item = self.script[0]
+            self.done.set()
+        if isinstance(item, Exception):
+            raise item
+        return state_of(item)
+
+
+def _collect_script(script: list[str | Exception], path: str) -> list[dict[str, Any]]:
+    """Run the status collector over SCRIPT (_ScriptedStates) into PATH until
+    the script is used up and one more read was written; its snapshots."""
+    import json
+    source = _ScriptedStates(script)
+    t = _start_status_json_collector(source, path, interval=0.01)
+    source.done.wait(5)
+    _real_sleep(0.05)
+    t.stop_event.set()
+    t.join(timeout=5)
+    with open(path) as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+class TestBitChanges(unittest.TestCase):
+    """bit_changes, the one owner of the collector's diff: bit N is the Nth
+    character inside the braces, from 0 (the README's state-string table)."""
+
+    def test_one_bit_names_its_number_and_both_values(self) -> None:
+        self.assertEqual(bit_changes(IDLE_STATE, "0010001xx"), [{"bit": 2, "from": "0", "to": "1"}])
+
+    def test_every_changed_bit_in_order(self) -> None:
+        self.assertEqual(bit_changes(IDLE_STATE, "1000000xx"),
+                         [{"bit": 0, "from": "0", "to": "1"}, {"bit": 6, "from": "1", "to": "0"}])
+
+    def test_the_same_string_is_no_change(self) -> None:
+        self.assertEqual(bit_changes(IDLE_STATE, IDLE_STATE), [])
+
+    def test_a_position_one_string_lacks_reads_dash(self) -> None:
+        self.assertEqual(bit_changes("0000001", IDLE_STATE),
+                         [{"bit": 7, "from": "-", "to": "x"}, {"bit": 8, "from": "-", "to": "x"}])
+
+
+class TestCollectorBitChange(unittest.TestCase):
+    """The owner's case (2026-12-20): bits 0, 2 and 6 never moved without a
+    disc; when one toggles during a run, status-log.json says which bit, from
+    what to what, and in which condition (the snapshot's batch and progress)."""
+
+    def _flip(self, after: str, bit: int, was: str, now: str) -> None:
+        path = os.path.join(scratch(), "status-log.json")
+        snaps = _collect_script([IDLE_STATE, after], path)
+        self.assertEqual(snaps[0]["hw"]["raw"], IDLE_STATE)
+        self.assertNotIn("changed", snaps[0], "the first snapshot is the baseline")
+        self.assertEqual(snaps[1]["hw"]["raw"], after)
+        self.assertEqual(snaps[1]["changed"], [{"bit": bit, "from": was, "to": now}])
+        self.assertEqual([s for s in snaps[2:] if "changed" in s], [], "an unchanged string has no changed")
+
+    def test_bit_2_turning_1_is_recorded(self) -> None:
+        self._flip("0010001xx", 2, "0", "1")
+
+    def test_bit_0_turning_1_is_recorded(self) -> None:
+        self._flip("1000001xx", 0, "0", "1")
+
+    def test_bit_6_turning_0_is_recorded(self) -> None:
+        self._flip("0000000xx", 6, "1", "0")
+
+    def test_an_unchanged_string_has_no_changed(self) -> None:
+        snaps = _collect_script([IDLE_STATE, IDLE_STATE, IDLE_STATE], os.path.join(scratch(), "status-log.json"))
+        self.assertGreaterEqual(len(snaps), 3)
+        self.assertEqual([s for s in snaps if "changed" in s], [])
+        self.assertTrue(all(s["hw"]["raw"] == IDLE_STATE for s in snaps))
+
+    def test_a_flip_that_lasts_one_read_is_two_changes(self) -> None:
+        snaps = _collect_script([IDLE_STATE, "0010001xx", IDLE_STATE], os.path.join(scratch(), "status-log.json"))
+        self.assertEqual([s.get("changed") for s in snaps[:3]],
+                         [None, [{"bit": 2, "from": "0", "to": "1"}], [{"bit": 2, "from": "1", "to": "0"}]])
+
+    def test_a_failed_read_keeps_the_baseline(self) -> None:
+        snaps = _collect_script([IDLE_STATE, RuntimeError("USB error"), "0010001xx"],
+                                os.path.join(scratch(), "status-log.json"))
+        self.assertNotIn("changed", snaps[0])
+        self.assertEqual(snaps[1]["hw"], {"error": "USB error"})
+        self.assertNotIn("changed", snaps[1])
+        self.assertEqual(snaps[2]["changed"], [{"bit": 2, "from": "0", "to": "1"}],
+                         "the change is against the read before the failure")
+
+    def test_the_condition_is_in_the_changed_snapshot(self) -> None:
+        with open(STATUS_FILE, "w") as f:
+            f.write("state=reading\ncurrent=reading\ndisc_nr=7\n")
+        with open(PROGRESS_FILE, "w") as f:
+            f.write("copy 12%\n")
+        snaps = _collect_script([IDLE_STATE, "0010001xx"], os.path.join(scratch(), "status-log.json"))
+        self.assertEqual((snaps[1]["batch"]["current"], snaps[1]["progress"]), ("reading", "copy 12%"))
+
+
+class TestMonitorBitChange(unittest.TestCase):
+    """monitor prints one BIT CHANGE line per changed bit of an entry, with
+    the run's phase and progress, and none for an unchanged string."""
+
+    def _monitor(self, script: list[str | Exception]) -> list[str]:
+        """monitor's lines for the snapshots the collector writes over SCRIPT,
+        arriving while monitor follows the file."""
+        import contextlib, io
+        from unittest import mock
+        with open(STATUS_FILE, "w") as f:
+            f.write("state=reading\ncurrent=reading\ndisc_nr=7\n")
+        with open(PROGRESS_FILE, "w") as f:
+            f.write("copy 12%\n")
+        _collect_script(script, os.path.join(scratch(), "collected.json"))
+        os.remove(STATUS_FILE)   # monitor's status block stays out of its lines
+        with open(DEFAULT_STATUS_JSON, "w"):
+            pass
+        calls = 0
+
+        def sleep(_secs: float) -> None:
+            nonlocal calls
+            calls += 1
+            if calls > 1:
+                raise KeyboardInterrupt
+            with open(os.path.join(scratch(), "collected.json")) as src, open(DEFAULT_STATUS_JSON, "a") as dst:
+                dst.write(src.read())
+
+        out = io.StringIO()
+        with mock.patch("time.sleep", side_effect=sleep), contextlib.redirect_stdout(out):
+            cmd_monitor(None, configparser.ConfigParser(), argparse.Namespace())
+        return out.getvalue().splitlines()
+
+    def test_a_change_prints_one_marked_line(self) -> None:
+        changes = [ln for ln in self._monitor([IDLE_STATE, "0010001xx"]) if "BIT CHANGE bit" in ln]
+        self.assertEqual(len(changes), 1, changes)
+        self.assertRegex(changes[0], r"^\d\d:\d\d:\d\d\.\d\d  BIT CHANGE bit 2: 0 -> 1  \(\{0010001xx\}\)"
+                                     r"  reading +#7  copy 12%$")
+
+    def test_an_unchanged_string_prints_none(self) -> None:
+        lines = self._monitor([IDLE_STATE, IDLE_STATE, IDLE_STATE])
+        self.assertEqual([ln for ln in lines if "BIT CHANGE bit" in ln], [])
+        self.assertGreaterEqual(len([ln for ln in lines if "#7" in ln]), 3, "the entries themselves are shown")
 
 
 class TestMonitorCommandParser(unittest.TestCase):
@@ -16496,15 +16674,6 @@ def _fmt_status_json_line(entry: dict[str, Any]) -> str:
     Shared by cmd_monitor (live stream) and cmd_status (tail section).
     Format: HH:MM:SS.mm  T ■ A ■ L □ O □   phase      #disc   progress...
     """
-    ts_raw = entry.get("ts", "?")
-    try:
-        t_part = ts_raw.split("_")[1]
-        hhmm   = t_part[:4]
-        sec    = t_part[5:10]
-        ts_str = f"{hhmm[:2]}:{hhmm[2:]}:{sec}"
-    except Exception:
-        ts_str = ts_raw
-
     def _b(v: object) -> str:
         return "■" if v else "□"
 
@@ -16517,10 +16686,27 @@ def _fmt_status_json_line(entry: dict[str, Any]) -> str:
                   f"A {_b(hw.get('disc_available'))} "
                   f"L {_b(hw.get('disc_lifted'))} "
                   f"O {_b(hw.get('tray_out'))}")
+    return f"{_status_json_time(entry)}  {hw_str:<20}{_status_json_where(entry)}"
 
+
+def _status_json_time(entry: dict[str, Any]) -> str:
+    """A status-log.json entry's `ts` as HH:MM:SS.mm (the raw ts when it has no `_`)."""
+    ts_raw = entry.get("ts", "?")
+    try:
+        t_part = ts_raw.split("_")[1]
+        hhmm   = t_part[:4]
+        sec    = t_part[5:10]
+        return f"{hhmm[:2]}:{hhmm[2:]}:{sec}"
+    except Exception:
+        return ts_raw
+
+
+def _status_json_where(entry: dict[str, Any]) -> str:
+    """A status-log.json entry's batch phase, disc and progress, each after two
+    spaces: what the run was doing when the entry was read ("" for none)."""
     batch = entry.get("batch", {})
     if batch:
-        phase = batch.get("phase", "")
+        phase = batch.get("current") or batch.get("state", "")   # the status file's keys (_write_file)
         disc  = batch.get("disc_nr", "")
         b_str = f"{phase:<10} #{disc}" if disc else f"{phase:<10}"
     else:
@@ -16529,13 +16715,17 @@ def _fmt_status_json_line(entry: dict[str, Any]) -> str:
     prog = entry.get("progress", "").strip()
     if len(prog) > 60:
         prog = prog[:57] + "..."
+    return (f"  {b_str}" if b_str else "") + (f"  {prog}" if prog else "")
 
-    parts = [f"{ts_str}  {hw_str:<20}"]
-    if b_str:
-        parts.append(f"  {b_str}")
-    if prog:
-        parts.append(f"  {prog}")
-    return "".join(parts)
+
+def _fmt_bit_change_lines(entry: dict[str, Any]) -> list[str]:
+    """One `BIT CHANGE` line per bit a status-log.json entry's `changed` names
+    (the collector's bit_changes), with the raw string and what the run was
+    doing; none for an entry without `changed`. monitor prints them under
+    the entry's own line."""
+    raw = entry.get("hw", {}).get("raw", "?")
+    return [f"{_status_json_time(entry)}  BIT CHANGE bit {c['bit']}: {c['from']} -> {c['to']}  "
+            f"({{{raw}}}){_status_json_where(entry)}" for c in entry.get("changed", [])]
 
 
 def cmd_monitor(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, args: argparse.Namespace) -> None:
@@ -16555,6 +16745,7 @@ def cmd_monitor(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser
     msg(f"  File : {status_json}")
     msg(f"  Keys : T=tray_in  A=disc_avail  L=disc_lifted  O=tray_out   ■=yes  □=no")
     msg(f"  Cols : TIME        T A L O   PHASE #DISC   PROGRESS")
+    msg(f"  BIT CHANGE: a state bit that reads other than in the read before (README \"The status log\")")
     msg("  " + "─" * 70)
     msg("")
 
@@ -16582,9 +16773,11 @@ def cmd_monitor(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser
             msg(f"  (last {len(recent)} entries from existing log)")
             for line in recent:
                 try:
-                    msg("  " + _fmt(_json.loads(line)))
+                    entry = _json.loads(line)
                 except _json.JSONDecodeError:
-                    pass
+                    continue
+                for shown in [_fmt(entry), *_fmt_bit_change_lines(entry)]:
+                    msg("  " + shown)
             msg("  " + "─" * 70)
     except OSError:
         pass
@@ -16658,6 +16851,8 @@ def cmd_monitor(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser
                                 _prev_phase = phase
 
                             msg(_fmt(entry))
+                            for change in _fmt_bit_change_lines(entry):
+                                msg(change)
                         except _json.JSONDecodeError:
                             msg(f"  (unparseable: {line[:80]})")
                 else:
@@ -17059,6 +17254,9 @@ Logfile (when batch was started with -D/-DD or -L):
 
 Column legend:
   T=disc_in_tray  A=disc_available  L=disc_lifted  O=tray_out   ■=yes  □=no
+
+A line `BIT CHANGE bit N: A -> B` follows an entry whose raw state string
+differs from the read before it, one per bit, with the phase and progress.
 
 The status_json path can be configured in the config file under [batch] status_json.""")
 

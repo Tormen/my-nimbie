@@ -459,6 +459,38 @@ is still dropped; touch a bin only once the batch prints `*** BATCH PAUSED ***`.
 
 The marker, its exits and `reset --check-gripper` are in "Error Recovery".
 
+### The status log
+
+`batch` and `next` (not `--dry`) start the status collector, which reads `GET_STATE`
+every 0.1 s and appends one JSON line per read to `status-log.json` (the run before
+is kept as `status-log.json.OLD`). Each line holds `ts`, `hw` (the four named bits
+and `raw`, the state string between the braces), and the run's status file (`batch`)
+and `progress` line at that moment.
+
+A line whose `raw` differs from the last one written also holds `changed`, one item
+per differing position, bit N being the Nth character of `raw`, from 0 (the
+numbering of "State Bit String Format"):
+
+```
+{"ts": "2026-12-20_2314.05.123", "hw": {..., "raw": "0010001xx"},
+ "changed": [{"bit": 2, "from": "0", "to": "1"}], "batch": {..., "current": "reading"}, ...}
+```
+
+The first line of a run is the baseline and has no `changed`; a failed read (`hw`
+holds `error`) keeps the baseline it had. Nothing is debounced: a bit that flips
+for one read gives two lines with `changed`. `my-nimbie monitor` prints under such
+an entry one line per bit, with the phase and progress:
+
+```
+23:14:05.12  BIT CHANGE bit 2: 0 -> 1  ({0010001xx})  reading    #7  copy 12%
+```
+
+This is passive observation: it uses the reads the collector makes anyway and
+sends nothing more. It exists for the bits no one understands yet (0, 2, 6, 7, 8;
+see "Observations with an empty machine"): when one moves, the line says when and
+during what. Afterwards: `grep '"changed"' status-log.json` (or `.OLD`), then the
+lines around it for the condition.
+
 ---
 
 ## Error Recovery
@@ -1793,9 +1825,9 @@ Compare the two raw state
 strings — the bit that flips between ERROR=on and ERROR=off is the ERROR LED bit.
 Record the result here.
 
-**Also check:** The monitor now logs the full raw state string to the JSON log
-(`"raw": "0100001xx"`). If the ERROR LED is on while the monitor is running, the
-raw string will be captured automatically in `$DATA_BASE_DIR/<user>/my-nimbie/status-log.json`.
+**Also check:** The status collector of `batch` and `next` logs the raw state string
+(`"raw": "0100001xx"`) and each bit that changes (see "The status log"). If the ERROR
+LED lights during a run, its string is in `$DATA_BASE_DIR/<user>/my-nimbie/status-log.json`.
 
 ---
 
