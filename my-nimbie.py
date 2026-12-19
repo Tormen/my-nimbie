@@ -2233,14 +2233,15 @@ def cmd_create_config(path: str | None) -> None:
 
 # U's no-Nimbie text: what a person does when no Nimbie is enumerated, before the command again
 NO_NIMBIE_TEXT: Final = ("look at the tray, the dropper, the gripper and the cam wheels and take out what you see; "
-                         "then, if all four LEDs stay dark for 5 s it is off: (hopper empty) switch it on (the cam "
-                         "wheels may spin) and wait 36 s; if LINK is dark and READY is on or flashes (ERROR dark), "
-                         "it is on and sees no USB link: do not touch its switch; replug the cable at both ends, or "
-                         "try another cable or port (`system_profiler SPUSBDataType` lists what the Mac sees), and "
-                         "wait 36 s; if ERROR is lit or flashes, it reports a hardware error: do not touch its "
-                         "switch; 2.4 cannot clear this: nothing else to send (README \"ERROR LED State — Not Yet "
-                         "Readable\"); else unplug and replug the USB cable (the cam "
-                         "wheels may spin) and wait 36 s; never switch the Nimbie off while a disc may be in it")
+                         "then, if ERROR is lit or flashes, it reports a hardware error (README \"ERROR LED State — "
+                         "Not Yet Readable\"): do not touch its switch or the cable; 2.4 cannot clear this: nothing "
+                         "else to send, and nothing below applies. Else: if all four LEDs stay dark for 5 s it is "
+                         "off: (hopper empty) switch it on (the cam wheels may spin) and wait 36 s; if LINK is dark "
+                         "and READY is on or flashes (ERROR dark), it is on and sees no USB link: do not touch its "
+                         "switch; replug the cable at both ends, or try another cable or port (`system_profiler "
+                         "SPUSBDataType` lists what the Mac sees), and wait 36 s; else unplug and replug the USB "
+                         "cable (the cam wheels may spin) and wait 36 s; never switch the Nimbie off while a disc "
+                         "may be in it")
 
 
 # ---------------------------------------------------------------------------
@@ -2676,10 +2677,12 @@ class NimbieDevice:
                 f"    - another program holds the interface (a my-nimbie verb, an older copy, or another\n"
                 f"      tool; `pgrep -lf my-nimbie` lists the my-nimbie ones; `ps -axo pid,user,command` lists\n"
                 f"      every process): wait for it to end (a stopped one: `kill -CONT` on its pid; a v2.3 run:\n"
-                f"      `kill -INT` on its pid, as its user, and again while `ps -p` lists it (a paused v2.3\n"
-                f"      batch exits only at the second, a v2.3 next at the first)); then\n"
-                f"      look at the tray, the dropper, the gripper and the cam wheels, take out what you see,\n"
-                f"      and run `my-nimbie reset --check-gripper` (hopper empty)")
+                f"      `kill -INT` on its pid once, as its user: a running v2.3 batch finishes its disc, then\n"
+                f"      stops (wait while `ps -p` on that pid lists it); a v2.3 next exits at once; a second\n"
+                f"      `kill -INT` only when its status file says paused); then look at the tray, the dropper,\n"
+                f"      the gripper and the cam wheels, take out what you see, check that\n"
+                f"      `ps -axo pid,pgid,command` lists no reader it left, and run\n"
+                f"      `my-nimbie reset --check-gripper` (hopper empty)")
 
         # Drain any stale data from the IN endpoint (max 10 reads)
         ddbg("Draining stale IN endpoint data...")
@@ -9119,7 +9122,8 @@ class TestNoStaleText(unittest.TestCase):
                             "scans all command bytes", "Scan USB command space", "Scan Nimbie USB command space",
                             "Try unplugging and reconnecting", "NVM write commit time", "finds valid app, runs it",
                             "end it only when it is", "if READY flashes and LINK is dark",
-                            "if ERROR flashes, it reports", "a paused v2.3 run: `kill -INT <pid>` twice"]
+                            "if ERROR flashes, it reports", "a paused v2.3 run: `kill -INT <pid>` twice",
+                            "and again while `ps -p` lists it", "do not touch its switch; 2.4 cannot clear this"]
     # in any case, on word boundaries; in README only above the protocol reference,
     # which records what was done, dated
     FALSIFIED_ANY_CASE: list[str] = ["switch off", "turn off", "turning off", "power cycle if needed",
@@ -9190,7 +9194,8 @@ class TestNoPowerCycle(unittest.TestCase):
 
     # U's no-Nimbie look, each after "what you see": literals, not NO_NIMBIE_TEXT
     LOOK: Final = ("stay dark for 5 s", "(hopper empty) switch it on", "READY is on or flashes", "(ERROR dark)",
-                   "if ERROR is lit or flashes", "do not touch its switch", "2.4 cannot clear this: nothing else to send",
+                   "if ERROR is lit or flashes, it reports a hardware error", "or the cable", "nothing below applies",
+                   "do not touch its switch", "2.4 cannot clear this: nothing else to send",
                    "system_profiler SPUSBDataType")
 
     def _assert_look(self, out: str) -> None:
@@ -9199,6 +9204,7 @@ class TestNoPowerCycle(unittest.TestCase):
         after = flat[flat.index("what you see"):]
         for phrase in self.LOOK:
             self.assertIn(phrase, after, out)
+        self.assertLess(after.index("if ERROR is lit or flashes"), after.index("if all four LEDs"), out)
 
     @staticmethod
     def _any_case(text: str) -> list[str]:
@@ -9235,7 +9241,10 @@ class TestNoPowerCycle(unittest.TestCase):
         self.assertNotIn("unplugging", out)
         flat = " ".join(out.split())
         self.assertIn("wait for it to end (a stopped one: `kill -CONT` on its pid", flat, out)
-        self.assertIn("again while `ps -p` lists it", flat, out)
+        self.assertIn("once, as its user", flat, out)
+        self.assertIn("only when its status file says paused", flat, out)
+        self.assertIn("lists no reader it left", flat, out)
+        self.assertNotIn("again while", flat, out)
         self.assertIn("`ps -axo pid,user,command`", flat, out)
         self.assertIn("then look at the tray", flat, out)
         self.assertNotIn("end it", flat, out)
