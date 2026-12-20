@@ -28,9 +28,9 @@ __license__ = "All rights reversed."
 
 # A stop: these stand above err, with stdlib imports only, since the venv
 # bootstrap calls err before the rest of the file loads.
-Letter = Literal["D", "T", "G", "M", "H", "U", "R", "N"]
+Letter = Literal["D", "T", "G", "M", "H", "U", "N"]
 UForm = Literal["present", "absent", "bootloader"]   # U's look: the Nimbie enumerated, neither id, 04D8:000B
-LETTERS: Final[tuple[Letter, ...]] = ("D", "T", "G", "M", "H", "U", "R", "N")
+LETTERS: Final[tuple[Letter, ...]] = ("D", "T", "G", "M", "H", "U", "N")
 
 # Where the disc is, per letter (#N the disc's index). The next: texts come
 # with the rows that build their verbs; until then a stop line names the place.
@@ -41,7 +41,6 @@ _WHERE: Final[dict[Letter, str]] = {
     "M": "#N may be in the mechanism; a marker, if any, is kept",
     "H": "bit 4 reads 1 and nothing explains it: a disc may be in the mechanism; a HAND marker for #N is written",
     "U": "a USB write or read failed",
-    "R": "#N went to the lower bin by the owner's REJECT; the run stopped; a REJECT marker is kept",
     "N": "nothing moved, nothing in hand",
 }
 # U's where when the look found neither the Nimbie nor its bootloader (Place.absent)
@@ -115,11 +114,6 @@ class Place:
         if self.letter == "H":
             return (f"take out by hand what you see on the tray, in the dropper or the cam wheels; then, the tray "
                     f"closed, {CHECK_GRIPPER}: it says what comes next")
-        if self.letter == "R":
-            nr = "<its number>" if self.nr is None or self.nr == "?" else str(self.nr)
-            return (f"empty the hopper; then {CHECK_GRIPPER} checks that the gripper is empty and removes the marker; "
-                    f"look that {n} lies in the lower bin (REJECT with a held disc has not been observed here); "
-                    f"refill; then `{self.command('--offset', nr)}`")
         if self.letter == "U":
             again = "the command again" if self.verb is None else f"`{self.command('--offset', self._m())}`"
             form: UForm = "absent" if self.absent else "bootloader" if self.bootloader else "present"
@@ -512,6 +506,8 @@ _my-nimbie() {
                     if [[ $line[1] == batch ]]; then
                         subcmd_args+=('--max[Max discs to process]:n:')
                         subcmd_args+=('--front-bin[Pause after N discs to empty the front bin]:n:')
+                        subcmd_args+=('--lower-bin[Pause after N unreadable discs to empty the space below]:n:')
+                        subcmd_args+=('--stop-after-failures[Stop at N unreadable discs in a row]:n:')
                     fi
                     _arguments -s : $subcmd_args
                     case $state in
@@ -765,6 +761,8 @@ DEFAULT_CONFIG = {
     "batch": {
         "max_discs":       "0",
         "front_bin_capacity": "25",
+        "lower_bin_capacity": "15",
+        "stop_after_failures": "3",
         "load_settle_time": "5",
         "mount_timeout":   "60",
         "poll_interval":   "2",
@@ -2961,31 +2959,34 @@ def _wait_if_paused(status: BatchStatus) -> None:
         status.update("resuming")
 
 
-def front_bin_emptied(status: BatchStatus, count: int, next_nr: int) -> bool:
-    """The front bin is full, COUNT discs in it: say so and wait, nothing in hand,
+Bin = Literal["the front bin", "the space below the Nimbie"]   # where a batch drops a disc: read, not readable
+
+
+def bin_emptied(status: BatchStatus, name: Bin, count: int, next_nr: int) -> bool:
+    """NAME is full, COUNT discs in it: say so and wait, nothing in hand,
     until a person emptied it: `y` at the terminal, or `my-nimbie unpause` from
     another one (the wait is a pause of the run's own). False on `q`: the batch
     ends before disc #NEXT_NR."""
     if dry_run:
-        msg(f"  [DRY-RUN] Would wait until the front bin is emptied ({count} discs in it)")
+        msg(f"  [DRY-RUN] Would wait until {name} is emptied ({count} discs in it)")
         return True
     try:
         with open(PAUSE_FILE, "w") as f:
             f.write(str(os.getpid()) + "\n")
     except OSError as e:   # without the flag the wait would end at once, the bin still full
-        stop("221", "the front bin", Place("N"), f"it is full ({count} discs), and the pause file could not be "
+        stop("221", name, Place("N"), f"it is full ({count} discs), and the pause file could not be "
              f"written: {e}")
-    status.update("front bin full: empty it, then `my-nimbie unpause`")
+    status.update(f"{name.removeprefix('the ')} full: empty it, then `my-nimbie unpause`")
     try:
         with one_key_mode():   # before the question is printed: a key pressed as it appears counts
-            tell(f"\n >>> PAUSED: the front bin is full ({count} discs). Nothing is in the drive.")
-            tell("     Take the discs out of the front bin. The hopper can be refilled now too. Then:")
+            tell(f"\n >>> PAUSED: {name} is full ({count} discs). Nothing is in the drive.")
+            tell(f"     Take the discs out of {name}. The hopper can be refilled now too. Then:")
             if person_here():
-                tell(f"       y   the front bin is empty: go on with disc #{next_nr}")
+                tell(f"       y   {name} is empty: go on with disc #{next_nr}")
                 tell("       q   end the batch here")
             tell("       or, from another terminal: `my-nimbie unpause`")
             while os.path.exists(PAUSE_FILE):
-                check_point("222", Place("N"), "while the front bin was full")
+                check_point("222", Place("N"), f"while {name} was full")
                 key = key_typed(HANG_POLL_S)
                 if key == "Q":
                     tell("     The batch ends here.")
@@ -2993,7 +2994,7 @@ def front_bin_emptied(status: BatchStatus, count: int, next_nr: int) -> bool:
                 if key == "Y":
                     break
                 if key is not None:
-                    tell("     Press y (the front bin is empty) or q (end the batch).")
+                    tell(f"     Press y ({name} is empty) or q (end the batch).")
     finally:
         try:
             os.unlink(PAUSE_FILE)
@@ -3383,10 +3384,18 @@ def generate_example_config():
     # emptied it (0 = never). It counts this run's discs: start with an empty bin.
     front_bin_capacity = 25     # default: 25
 
+    # Discs the space below the Nimbie holds: a disc that cannot be read drops
+    # there. After so many the batch pauses until you have emptied it (0 = never).
+    lower_bin_capacity = 15     # default: 15
+
+    # Discs in a row that cannot be read: at so many the batch stops, the last one
+    # in the drive, as the drive may be the cause (1 = at the first, 0 = never).
+    stop_after_failures = 3     # default: 3
+
     # Seconds to wait after loading before checking if disc mounted
     load_settle_time = 5        # default: 5
 
-    # Seconds to wait for disc to mount; then the run stops, the disc stays in the drive
+    # Seconds to wait for a disc to mount; after them it counts as not readable
     mount_timeout = 60          # default: 60
 
     # Seconds between mount-point polling checks
@@ -4397,8 +4406,8 @@ class NimbieDevice:
         marker refreshed (`motion=ACCEPT`), or the REJECT marker written
         (`motion=REJECT`), then ACCEPT (52 02) or REJECT (52 03), sent once
         (motion). b7: its `OK AT+O`, DROP_SETTLE_S, then bit 4 polled (1 s)
-        reads 0 within BIT4_CLEAR_S: ACCEPT removes the marker, REJECT keeps
-        its marker without `motion`. Every other case stops M with the marker
+        reads 0 within BIT4_CLEAR_S: the disc left the gripper and the marker
+        goes. Every other case stops M with the marker
         kept: b8 (bit 4 still 1), b9 (any other reply, its `reply=` written,
         `motion` kept), b0 (a poll read out of shape; one that fails: U)."""
         m = read_marker()
@@ -4433,14 +4442,7 @@ class NimbieDevice:
                      "or still be held: look there first")
             time.sleep(1)
         dbg(f"_drop: {name} answered AT+O and bit 4 reads 0 ({state['raw']})")
-        if accept:   # b7: the disc left the gripper
-            remove_marker()
-            return
-        try:   # b7, REJECT: its marker stays, without motion
-            write_marker(dataclasses.replace(new, motion=None))
-        except OSError as e:
-            stop("147", "the marker", Place("M", m.nr), f"{MARKER_FILE}: REJECT completed, its marker not rewritten "
-                 f"({e.strerror})")
+        remove_marker()   # b7: the disc left the gripper
 
     # -- High-level operations --
 
@@ -5223,6 +5225,84 @@ def trash_dir(path: str) -> None:
         first = ((r.stderr or r.stdout).strip().splitlines() or [""])[0]
         stop("078", "the old target folder", Place("D"), f"cannot trash '{path}': rc {r.returncode}, {first}")
     dbg(f"trash_dir: {path} is in the Trash")
+
+
+def set_aside(dir_name: str) -> str:
+    """The folder of a read that failed, renamed to DIR_NAME.FAILED (.FAILED-2 and
+    so on beside earlier ones): no one takes it for a whole copy, and its disc's
+    number can be read again. Its new path, "" when there is no folder; a rename
+    that fails stops D, the disc still in the drive."""
+    if not dir_name or not os.path.isdir(dir_name):
+        return ""
+    aside, k = f"{dir_name}.FAILED", 1
+    while os.path.lexists(aside):
+        k += 1
+        aside = f"{dir_name}.FAILED-{k}"
+    try:
+        os.rename(dir_name, aside)
+    except OSError as e:
+        stop("223", "the failed read's folder", Place("D"), f"cannot rename '{dir_name}' to '{aside}': {e.strerror}")
+    dbg(f"set_aside: {dir_name} is now {aside}")
+    return aside
+
+
+READER_NOT_RUN: Final = {126: "the reader could not be run", 127: "the reader was not found",
+                         130: "the reader was interrupted"}   # the shell's exit codes
+
+
+def not_the_disc(rc: int, target_dir: str, dir_name: str, size: int) -> str:
+    """What failed the read into DIR_NAME when it was not the disc: the reader's RC
+    says it did not run, or TARGET_DIR is gone, cannot be written, or has no room
+    for the disc's SIZE (what DIR_NAME holds of it counts as room). "" when none of
+    these holds."""
+    if rc in READER_NOT_RUN:
+        return READER_NOT_RUN[rc]
+    if not target_dir:
+        return ""
+    if not os.access(target_dir, os.W_OK | os.X_OK):
+        return f"'{target_dir}' is gone or cannot be written"
+    room = shutil.disk_usage(target_dir).free + _get_dir_size(dir_name)
+    if room < size:
+        return f"'{target_dir}' has room for {_format_size(room)}, the disc holds {_format_size(size)}"
+    return ""
+
+
+def numbers(nrs: list[int]) -> str:
+    """NRS as a person reads them: `#1`, `#1 and #2`, `#1, #2 and #3`."""
+    *most, last = [f"#{n}" for n in nrs]
+    return f"{', '.join(most)} and {last}" if most else last
+
+
+def in_a_row(failed: list[int]) -> str:
+    """What a stop adds when the discs FAILED, the last one in the drive, could
+    not be read one after the other; "" for a single one."""
+    if len(failed) < 2:
+        return ""
+    return (f"; {len(failed)} discs in a row could not be read ({numbers(failed[:-1])} below the Nimbie): "
+            f"the drive may be the cause")
+
+
+def drop_unreadable(nimbie: NimbieDevice, status: BatchStatus, nr: int, why: str, rc: int, dir_name: str = "",
+                    size: int = 0, elapsed: float = 0.0) -> None:
+    """Disc #NR cannot be read (WHY): its folder set aside, the disc dropped below
+    the Nimbie and recorded FAILED. So the front bin holds only discs that were
+    read, and the batch goes on."""
+    warn(f"Disc #{nr} cannot be read: {why}")
+    msg(f"  Disc #{nr}: REJECTING (it drops below the Nimbie, the batch goes on)")
+    folder = set_aside(dir_name)
+    unmount_disc(status.mount_point)
+    total = status.get_disc_total_elapsed()
+    try:
+        nimbie.eject_reject(nr)
+    except BaseException as e:
+        st = as_stopped(e)
+        status.record_disc(nr, folder, size, elapsed, rc, "FAILED", total_elapsed=total,
+                           fail_reason=f"{why}; the drop stopped")
+        add_evidence(f"#{nr} could not be read: {why}")
+        raise st
+    status.record_reject(index=nr, dir_name=folder, source_size=size, elapsed=elapsed, rc=rc,
+                         total_elapsed=total, fail_reason=why)
+    status.at_nr = nr + 1   # #NR's result line is written
 
 
 def _get_mount_size(mount_point: str):
@@ -6102,7 +6182,7 @@ def cmd_unmount(_nimbie: NimbieDevice | None, config: configparser.ConfigParser,
 # What plain `eject` and `reject` plan: where `go` drops the disc, and what is not known
 _DROP_PLAN: Final[dict[str, str]] = {
     "eject": "the front bin, UNVERIFIED: 2.4 does not know whether it was read",
-    "reject": "the lower bin; REJECT with a held disc has not been observed here",
+    "reject": "the space below the Nimbie, UNVERIFIED: 2.4 does not know whether it was read",
 }
 
 
@@ -6167,8 +6247,7 @@ def _drop_by_hand(nimbie: NimbieDevice, config: configparser.ConfigParser, accep
     if accept:
         text = f"{n} is on top of the front bin, UNVERIFIED: take it off now"
     else:
-        text = (f"{n} should lie in the lower bin (REJECT with a held disc has not been observed here): look; "
-                f"{CHECK_GRIPPER} checks the gripper and removes the marker")
+        text = f"{n} dropped below the Nimbie (the gripper is empty), UNVERIFIED: take it out now"
     result_file = config.get("batch", "result_file", fallback=DEFAULT_RESULT_FILE)
     entry: DiscResult = {"index": "?" if nr is None else nr, "dir_name": "", "size": 0, "elapsed": 0.0,
                          "total_elapsed": 0.0, "rc": 0, "result": "UNVERIFIED",
@@ -7678,14 +7757,19 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
 
 
 def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
-    """Load, read and accept disc after disc. A read that fails stops D, the
-    disc in the drive; it is never rejected."""
+    """Load and read disc after disc: to the front bin when read, below the Nimbie
+    when not (drop_unreadable). Stops D, the disc in the drive, at
+    stop_after_failures unreadable discs in a row, at the pause answer `stop`, and
+    when something else than the disc failed (not_the_disc)."""
     global batch_status, _IN_RUN
 
     mount_point = config.get("nimbie", "mount_point")
     on_validate = config.get("commands", "on_validate")
     max_discs = args.max if args.max is not None else config.getint("batch", "max_discs")
-    bin_holds = args.front_bin if args.front_bin is not None else config.getint("batch", "front_bin_capacity")
+    front_holds = args.front_bin if args.front_bin is not None else config.getint("batch", "front_bin_capacity")
+    lower_holds = args.lower_bin if args.lower_bin is not None else config.getint("batch", "lower_bin_capacity")
+    stop_at = (args.stop_after_failures if args.stop_after_failures is not None
+               else config.getint("batch", "stop_after_failures"))
     mount_timeout = config.getfloat("batch", "mount_timeout")
     poll_interval = config.getfloat("batch", "poll_interval")
     settle_time = config.getfloat("batch", "load_settle_time")
@@ -7813,8 +7897,11 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             msg(f"  Target dir: {target_dir}")
         if max_discs > 0:
             msg(f"  Max discs:  {max_discs}")
-        if bin_holds > 0:
-            msg(f"  Front bin:  a pause after every {bin_holds} discs, to empty it; it must be empty now")
+        if front_holds > 0:
+            msg(f"  Front bin:  a pause after every {front_holds} discs, to empty it; it must be empty now")
+        if stop_at != 1:
+            below = f"; a pause after every {lower_holds}, to empty it; it must be empty now" if lower_holds > 0 else ""
+            msg(f"  Below:      a disc that cannot be read drops there{below}")
         msg(f"  Status:     {STATUS_FILE}")
         msg(f"  Live query: kill -USR1 {os.getpid()}")
 
@@ -7823,9 +7910,15 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         msg(f"  Dir naming: {preview_dir_name}  (preview for disc #1)")
 
         first_disc_use_loaded = use_loaded
-        in_bin = 0   # discs this run dropped into the front bin since it was empty
+        in_front = in_lower = 0   # discs this run dropped there since it was empty
+        failed: list[int] = []   # the discs that could not be read since the last one that was
+        loaded: LoadResult = "more"
 
         while True:
+            if loaded != "more":
+                msg("  Hopper empty. Stopping.")
+                break
+
             _wait_if_paused(status)
 
             status.disc_nr += 1
@@ -7836,10 +7929,14 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 msg(f"\n  Reached max_discs limit ({max_discs}). Stopping.")
                 break
 
-            if 0 < bin_holds <= in_bin:
-                if not front_bin_emptied(status, in_bin, index_val):
+            if 0 < front_holds <= in_front:
+                if not bin_emptied(status, "the front bin", in_front, index_val):
                     break
-                in_bin = 0
+                in_front = 0
+            if 0 < lower_holds <= in_lower:
+                if not bin_emptied(status, "the space below the Nimbie", in_lower, index_val):
+                    break
+                in_lower = 0
 
             msg(f"\n{'=' * 60}")
             msg(f"  Disc #{status.disc_nr}")
@@ -7849,7 +7946,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             status.start_disc_timer()
             if first_disc_use_loaded:
                 msg("  --use-loaded: processing disc already in drive")
-                loaded: LoadResult = "more"  # assume more in hopper
+                loaded = "more"  # assume more in hopper
                 first_disc_use_loaded = False  # only skip loading for first disc
                 # Disc may not be mounted (e.g. unmounted before crash).
                 # macOS only mounts on a physical tray insertion — open + close tray to trigger it.
@@ -7876,7 +7973,13 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
 
                 if not wait_for_mount(mount_point, mount_timeout, poll_interval):
                     check_point("188", Place("D"), "during the wait for the mount")
-                    stop("077", "the mount", Place("D"), unmounted_evidence(mount_point, mount_timeout))
+                    why = unmounted_evidence(mount_point, mount_timeout)
+                    failed.append(index_val)
+                    if 0 < stop_at <= len(failed):
+                        stop("077", "the mount", Place("D"), why + in_a_row(failed))
+                    drop_unreadable(nimbie, status, index_val, why, 1)
+                    in_lower += 1
+                    continue
 
             # Clear DVD title cache for new disc
             _dvd_title_cache.clear()
@@ -7951,11 +8054,18 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 ok, reason = _verify_disc_read(mount_point, dir_name, source_size, strict=strict)
                 if not ok:
                     warn(f"\n  *** READ VERIFICATION FAILED: {reason} ***")
-                    warn(f"  Disc #{index_val}: the read failed; it stays in the drive")
                     rc = 2
                     verify_fail_reason = reason
-            if rc != 0:   # a failed read is never rejected: the disc stays in the drive
-                stop("149", "the read", Place("D"), (verify_fail_reason or f"the reader exited {rc}") + answered)
+            if rc != 0:
+                why = verify_fail_reason or f"the reader exited {rc}"
+                trouble = not_the_disc(rc, target_dir, dir_name, source_size)
+                failed.append(index_val)
+                if answered or trouble or 0 < stop_at <= len(failed):
+                    stop("149", "the read", Place("D"),
+                         why + answered + (f"; {trouble}" if trouble else "") + in_a_row(failed))
+                drop_unreadable(nimbie, status, index_val, why, rc, dir_name, source_size, elapsed)
+                in_lower += 1
+                continue
 
             unmount_disc(mount_point)
 
@@ -7975,11 +8085,8 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             status.record_accept(index=index_val, dir_name=dir_name, source_size=source_size,
                                  elapsed=elapsed, total_elapsed=total_elapsed)
             status.at_nr = index_val + 1   # #N's result line is written
-            in_bin += 1
-
-            if loaded != "more":
-                msg("  Hopper empty. Stopping.")
-                break
+            in_front += 1
+            failed.clear()
 
         # Stop collector before summary — prevents USB calls after batch ends
         # (collector calling get_state on a disconnected device can segfault in libusb)
@@ -7998,7 +8105,9 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         msg(f"  Batch {final_state} (flavor: {flavor_label})")
         msg(f"    Processed: {len(status.disc_results)}")   # the discs whose result line this run wrote
         msg(f"    Accepted:  {status.accepted}")
-        msg(f"    Rejected:  {status.rejected}")
+        lost = [x["index"] for x in status.disc_results if x["result"] == "FAILED" and isinstance(x["index"], int)]
+        below = f", could not be read, below the Nimbie: {numbers(lost)}" if lost else ""
+        msg(textwrap.fill(f"Rejected:  {status.rejected}{below}", 100, initial_indent="    ", subsequent_indent=" " * 15))
         msg(f"    Elapsed:   {status.format_elapsed()}")
         msg(f"{'=' * 60}")
 
@@ -9560,8 +9669,9 @@ def _stopped_case(argv: list[str]) -> None:
     real drops find the disc: load_disc makes drutil show media, bit 3 reads 1
     while the tray is out, LIFT and REJECT answer `OK AT+O`, bit 4 then 0;
     `empty` returns "empty" (the hopper read empty at the first disc), and
-    `empty-after-2` returns LOADED with the disc mounted twice, its drops
-    no-ops, then "empty"; `empty-after-5` the same with five discs;
+    `empty-after-2` returns LOADED with the disc mounted twice (not disc K where
+    <scratch>/no-mount-K exists), its drops as `drop-args`'s, then "empty";
+    `empty-after-5` the same with five discs;
     ARGV[1:] follows --config."""
     import contextlib
     from unittest import mock
@@ -9595,7 +9705,8 @@ def _stopped_case(argv: list[str]) -> None:
         loads.append(len(loads) + 1)
         if argv[0] == "empty" or (argv[0] in ("empty-after-2", "empty-after-5") and len(loads) > int(argv[0][-1])):
             return "empty"
-        if argv[0] in ("empty-after-2", "empty-after-5"):   # each disc mounts: the last one's unmount removed the file
+        if argv[0] in ("empty-after-2", "empty-after-5") and not os.path.exists(
+                os.path.join(scratch(), f"no-mount-{len(loads)}")):   # each mounts: the last one's unmount removed the file
             with open(os.path.join(scratch(), "mounted"), "w") as f:
                 f.write(os.path.join(scratch(), "mnt") + "\n")
         return "last" if argv[0] == "drop-args" else LOADED
@@ -9626,8 +9737,8 @@ def _stopped_case(argv: list[str]) -> None:
         with open(os.path.join(s, "mounted"), "w") as f:
             f.write(os.path.join(s, "mnt") + "\n")
         drops = (moved, moved)
-    if argv[0] in ("empty-after-2", "empty-after-5"):   # load_disc mounts each disc; the drops are no-ops
-        drops = (moved, moved)
+    if argv[0] in ("empty-after-2", "empty-after-5"):   # load_disc mounts each disc; the drops record their number
+        drops = (recorded("eject_accept"), recorded("eject_reject"))
     if argv[0] in ("mounted", "reject-clock"):   # the disc mounts; the drops are FakeDev's
         with open(os.path.join(s, "mounted"), "w") as f:
             f.write(os.path.join(s, "mnt") + "\n")
@@ -9642,7 +9753,10 @@ def _stopped_case(argv: list[str]) -> None:
             f.write(os.path.join(s, "mnt") + "\n")
         drops = (accepts[argv[0]], moved)
     sys.argv = ["my-nimbie", "--config", os.path.join(s, "conf"), *argv[1:]]
-    with mock.patch.object(sys.modules[__name__], "usb_find", find), \
+    # the mounts here are plain folders: their size read as the disk's, for which no target has room
+    size = (mock.patch.object(sys.modules[__name__], "_get_mount_size", return_value=2)
+            if argv[0] in ("drop-args", "empty-after-2", "empty-after-5") else contextlib.nullcontext())
+    with size, mock.patch.object(sys.modules[__name__], "usb_find", find), \
             mock.patch.object(NimbieDevice, "load_disc", load), \
             mock.patch.object(NimbieDevice, "eject_accept", drops[0]), \
             mock.patch.object(NimbieDevice, "eject_reject", drops[1]), \
@@ -12513,7 +12627,7 @@ class TestTableB(_EjectRun):
                   lifts=0, drops=0, moves=("eject",)),
         EjectCase("b3", "bit 4 reads 1", lifted="000010000"),
         EjectCase("b3", "bit 4 reads 0", lifted="000000000"),
-        EjectCase("b3", "reject", reject=True, marker=(7, "REJECT", None, None, None)),
+        EjectCase("b3", "reject", reject=True),
         EjectCase("b3", "the CLOSE refresh failed", fail="CLOSE", code="142",
                   text=f"stopped at the marker: {M7}; ", drops=0, moves=("eject",),
                   marker=(7, "LIFT", None, None, None)),
@@ -12545,7 +12659,7 @@ class TestTableB(_EjectRun):
                   text="stopped at LIFT_DISC: a USB write or read failed; USB write failed (",
                   drops=0, moves=("eject",), marker=(7, "LIFT", "LIFT", None, None)),
         EjectCase("b7", "OK, two empty packets, then AT+O", drop=(b"OK", b"", b"", b"AT+O")),
-        EjectCase("b7", "reject", reject=True, lifted="000000000", marker=(7, "REJECT", None, None, None)),
+        EjectCase("b7", "reject", reject=True, lifted="000000000"),
         EjectCase("b0", "the bit-4 poll's read out of shape", rig="drop-malformed", code="122",
                   text=f"stopped at the state read: {M7}; the device answered out of shape: OK {{000000000}} "
                   "{000000000} AT+O", marker=(7, "LIFT", "ACCEPT", None, None)),
@@ -12675,7 +12789,7 @@ class TestTableB(_EjectRun):
         self._drops(dev)
         rc, out = self._eject(dev, reject=True)
         self.assertEqual(rc, 0, out)
-        self.assertEqual(self._summary(read_marker()), (7, "REJECT", None, None, None))
+        self.assertIsNone(read_marker())
         rc, out = self._main(["close-tray"], IdleDev("000000000"))
         self.assertNotIn("ERROR 101", out)
 
@@ -15220,7 +15334,8 @@ class TestMountTimeout(unittest.TestCase):
             f.write(text)
         for verb, code, nr in (("batch", "077", "#1"), ("next", "076", "#1"), ("load", "075", "#?")):
             start = len(fakedev_log(s))
-            rc, out = TestStop._child("plain", verb)   # pyright: ignore[reportPrivateUsage]
+            first = ("--stop-after-failures", "1") if verb == "batch" else ()   # a batch drops it by itself: TestUnreadable
+            rc, out = TestStop._child("plain", verb, *first)   # pyright: ignore[reportPrivateUsage]
             for move in self.MOVES:
                 self.assertNotIn(move, fakedev_log(s)[start:], f"{verb}: {out[-800:]}")
             self.assertEqual(rc, 1, f"{verb}: {out[-800:]}")
@@ -15476,6 +15591,145 @@ class TestFrontBin(unittest.TestCase):
         text = out.decode(errors="replace").replace("\r\n", "\n")
         self.assertEqual(sent, len(keys), text)
         return os.waitstatus_to_exitcode(status), text
+
+
+class TestUnreadable(unittest.TestCase):
+    """A batch drops a disc it cannot read below the Nimbie and takes the next one
+    (the owner, 2026-12-20: "unreadable disks exactly they go automatically in the
+    reject ... like this I know what is in the success bin was done successfully").
+    Until then one such disc ended the batch. The hopper holds five discs; the
+    reader writes one file, then exits 2 for the numbers in <scratch>/bad."""
+
+    READER: Final = _FAKE_TOOLS["reader"] + """[ -n "$2" ] || exit 0   # the validator
+echo x > "$2/x"
+case " $(cat '{S}/bad') " in *" $1 "*) exit 2 ;; esac
+"""
+
+    def _batch(self, bad: str, *argv: str, mode: str = "empty-after-5", reader: str = READER) -> tuple[int, str]:
+        """A batch on a fresh scratch, the discs BAD not readable: its rc and output."""
+        self._ready(bad, reader)
+        return TestStop._child(mode, "batch", *argv)   # pyright: ignore[reportPrivateUsage]
+
+    @staticmethod
+    def _ready(bad: str, reader: str = READER) -> None:
+        s = new_scratch()
+        write_fake_tool(s, "reader", reader)
+        with open(os.path.join(s, "bad"), "w") as f:
+            f.write(bad)
+        path = os.path.join(s, "conf")
+        with open(path) as f:
+            text = f.read()
+        text = re.sub(r"(?m)^(    on_load_DEFAULT = .*)$", r'\1 $DISC_NR "$DIR_NAME"', text)
+        text = re.sub(r"(?m)^    mount_timeout = .*$", "    mount_timeout = 1", text)
+        text = re.sub(r"(?m)^    load_settle_time = .*$", "    load_settle_time = 0", text)
+        with open(path, "w") as f:
+            f.write(text)
+
+    @staticmethod
+    def _drops() -> list[str]:
+        """Where each disc went, in order: `front 1`, `below 2`."""
+        path = os.path.join(scratch(), "drop-args")
+        return [x.strip().replace("eject_accept", "front").replace("eject_reject", "below")
+                for x in (_read_lines(path) if os.path.exists(path) else [])]
+
+    @staticmethod
+    def _results() -> list[tuple[str, str]]:
+        """Each disc line of the result file: its number and its word."""
+        return [(x.split("#")[1].split()[0], x.split("#")[1].split()[1])
+                for x in _read_lines(DEFAULT_RESULT_FILE) if x.strip() and not x.startswith("#")]
+
+    def test_a_an_unreadable_disc_drops_below_and_the_batch_goes_on(self) -> None:
+        rc, out = self._batch("2 4")
+        self.assertEqual(rc, 0, out[-1500:])
+        self.assertEqual(self._drops(), ["front 1", "below 2", "front 3", "below 4", "front 5"], out[-1500:])
+        self.assertEqual(self._results(), [("1", "successful"), ("2", "FAILED"), ("3", "successful"), ("4", "FAILED"),
+                                           ("5", "successful")])
+        self.assertIn("Disc #2 cannot be read: the reader exited 2\n", out)
+        self.assertIn("    Accepted:  3\n    Rejected:  2, could not be read, below the Nimbie: #2 and #4\n", out)
+        folders = sorted(os.listdir(os.path.join(scratch(), "out")))   # a failed copy is not taken for a whole one
+        self.assertEqual([x.endswith(".FAILED") for x in folders], [False, True, False, True, False], folders)
+
+    def test_b_three_in_a_row_stop_with_the_third_in_the_drive(self) -> None:
+        rc, out = self._batch("2 3 4")
+        self.assertEqual(rc, 1, out[-1500:])
+        self.assertEqual(self._drops(), ["front 1", "below 2", "below 3"], out[-1500:])
+        self.assertEqual(BatchStatus.read_file().get("stop"), "149 D 4", out[-1500:])
+        self.assertIn("ERROR 149 [1]: stopped at the read: #4 in the closed drive, not known to be read; the reader "
+                      "exited 2; 3 discs in a row could not be read (#2 and #3 below the Nimbie): the drive may be the "
+                      "cause", out)
+
+    def test_c_a_disc_read_in_between_starts_the_count_again(self) -> None:
+        rc, out = self._batch("1 2 4 5")
+        self.assertEqual((rc, self._drops()), (0, ["below 1", "below 2", "front 3", "below 4", "below 5"]), out[-1500:])
+
+    def test_d_the_key_and_the_option_set_the_number_and_0_never_stops(self) -> None:
+        for argv, drops in ((("--stop-after-failures", "1"), []), (("--stop-after-failures", "2"), ["below 1"]),
+                            (("--stop-after-failures", "0"), [f"below {k}" for k in range(1, 6)])):
+            rc, out = self._batch("1 2 3 4 5", *argv)
+            self.assertEqual((rc, self._drops()), (0 if argv[1] == "0" else 1, drops), out[-1500:])
+
+    def test_e_a_disc_that_does_not_mount_drops_below_too(self) -> None:
+        self._ready("")
+        with open(os.path.join(scratch(), "no-mount-2"), "w"):
+            pass
+        rc, out = TestStop._child("empty-after-5", "batch")   # pyright: ignore[reportPrivateUsage]
+        self.assertEqual((rc, self._drops()), (0, ["front 1", "below 2", "front 3", "front 4", "front 5"]), out[-1500:])
+        self.assertIn(f"Disc #2 cannot be read: the disc did not mount at {scratch()}/mnt within 1 s", out)
+
+    def test_f_a_target_folder_that_is_gone_drops_no_disc(self) -> None:
+        rc, out = self._batch("1", reader=self.READER.replace("echo x", "rm -r '{S}/out'; echo x"))
+        self.assertEqual((rc, self._drops()), (1, []), out[-1500:])
+        self.assertIn(f"'{scratch()}/out' is gone or cannot be written", out)
+
+    def test_g_a_target_disk_without_room_is_named_and_a_partial_copy_counts_as_room(self) -> None:
+        from unittest import mock
+        d = os.path.join(scratch(), "out", "7")
+        os.makedirs(d)
+        with open(os.path.join(d, "x"), "w") as f:
+            f.write("x" * 1000)
+        full = shutil.disk_usage(d)._replace(free=500)
+        with mock.patch.object(shutil, "disk_usage", return_value=full):
+            self.assertEqual(not_the_disc(2, os.path.dirname(d), d, 1500), "")
+            self.assertIn("has room for", not_the_disc(2, os.path.dirname(d), d, 1501))
+
+    def test_h_the_space_below_full_pauses_before_the_next_load(self) -> None:
+        self._ready("1 2 4")
+        child = start_child_case("stopped", "empty-after-5", "batch", "--lower-bin", "2")
+        try:
+            deadline = _real_monotonic() + 60
+            while "PAUSED: the space below the Nimbie is full (2 discs)" not in child_output(scratch()) \
+                    or not os.path.exists(PAUSE_FILE):
+                self.assertIsNone(child.poll(), child_output(scratch()))
+                self.assertLess(_real_monotonic(), deadline, child_output(scratch()))
+                _real_sleep(0.05)
+            self.assertEqual(self._drops(), ["below 1", "below 2"])
+            os.unlink(PAUSE_FILE)   # what `my-nimbie unpause` does
+            self.assertEqual(child.wait(timeout=60), 0, child_output(scratch()))
+        finally:
+            if child.poll() is None:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+        self.assertEqual(self._drops(), ["below 1", "below 2", "front 3", "below 4", "front 5"])
+        self.assertEqual(child_output(scratch()).count("PAUSED"), 1, child_output(scratch()))
+
+    def test_i_the_hoppers_last_disc_unreadable_ends_the_batch(self) -> None:
+        rc, out = self._batch("1", mode="drop-args")   # load_disc returns "last"
+        self.assertEqual((rc, self._drops()), (0, ["below 1"]), out[-1500:])
+        self.assertIn("Hopper empty. Stopping.", out)
+
+    def test_k_a_reader_that_did_not_run_drops_no_disc(self) -> None:
+        for rc_reader, why in READER_NOT_RUN.items():
+            rc, out = self._batch("1", reader=self.READER.replace("exit 2", f"exit {rc_reader}"))
+            self.assertEqual((rc, self._drops()), (1, []), out[-1500:])
+            self.assertIn(f"the reader exited {rc_reader}; {why}", out)
+
+    def test_j_an_earlier_failed_folder_is_kept(self) -> None:
+        d = os.path.join(scratch(), "out", "7")
+        for want in (f"{d}.FAILED", f"{d}.FAILED-2", f"{d}.FAILED-3"):
+            os.makedirs(d)
+            self.assertEqual(set_aside(d), want)
+            self.assertFalse(os.path.exists(d))
+        self.assertEqual(set_aside(d), "")   # a disc that never mounted has none
 
 
 class TestExistingTarget(unittest.TestCase):
@@ -16058,9 +16312,10 @@ class TestFailedRead(unittest.TestCase):
     """A read that fails leaves its disc in the drive: v2.3 rejected it by
     itself (a failed read to the lower bin), let `on_validate` overrule it, and
     its pause answers `stop` and `reject` rejected it too; now `reject`
-    answers no paused run (the wait goes on) and `stop` stops D."""
+    answers no paused run (the wait goes on) and `stop` stops D. A batch told to
+    stop at the first; what it does by itself: TestUnreadable."""
 
-    VERBS: Final = (("batch", "--max", "1"), ("next",))
+    VERBS: Final = (("batch", "--max", "1", "--stop-after-failures", "1"), ("next",))
     CODES: Final = {"batch": "149", "next": "148"}
     MOVES: Final = (TestStop.LIFT_W, "W " + bytes([0, 0, *CMD_REJECT, 0, 0, 0, 0]).hex())
     REJECT_W: Final = "W " + bytes([0, 0, *CMD_REJECT, 0, 0, 0, 0]).hex()
@@ -16897,7 +17152,7 @@ class TestCheckGripper(_GripperRun):
     open-tray, --sign-and-reset and the first run; the refresh, the recorded
     stop, the settle and drutil), and the texts it is the next of: U's
     (u_look: the wait, the look, the ERROR branch, the bootloader form), M's,
-    G's, H's and R's, the status line's, 049's and 051's."""
+    G's and H's, the status line's, 049's and 051's."""
 
     def _dev(self, bits: str = "000000000", accept: tuple[bytes, ...] | None = (b"OK", b"AT+S03"),
              held: float = 0.0) -> GripperDev:
@@ -16905,14 +17160,12 @@ class TestCheckGripper(_GripperRun):
 
     def test_a_the_nexts_name_check_gripper_after_its_error_clause(self) -> None:
         clause = "if ERROR is lit or flashes: nothing else to send"
-        texts = [Place(x, 7, "readdvd", "batch").next_text() for x in ("M", "G", "H", "R")]
+        texts = [Place(x, 7, "readdvd", "batch").next_text() for x in ("M", "G", "H")]
         texts += [Place("U", 7, "readdvd", "batch").next_text(_gm()),
                   Place("U", 7, bootloader=True).next_text(_gm()), Place("U", absent=True).next_text(_gm())]
         for t in texts:
             self.assertIn(clause, t, t)
             self.assertLess(t.rindex(clause), t.rindex("`my-nimbie reset --check-gripper`"), t)
-        r = Place("R", 7, "readdvd", "batch").next_text()
-        self.assertIn("`my-nimbie batch readdvd --offset 7`", r)
         self.assertNotIn("eject go", Place("G", 7).next_text())
 
     def test_b_m_and_u_under_an_unreadable_marker_wait_and_look_at_the_list(self) -> None:
@@ -17398,7 +17651,8 @@ class TestEjectGo(_EjectRun):
     PLAN: Final = {"eject": "eject: the plan, nothing moved: `my-nimbie eject go` takes #? from the drive or the "
                             "open tray to the front bin, UNVERIFIED: 2.4 does not know whether it was read",
                    "reject": "reject: the plan, nothing moved: `my-nimbie reject go` takes #? from the drive or the "
-                             "open tray to the lower bin; REJECT with a held disc has not been observed here"}
+                             "open tray to the space below the Nimbie, UNVERIFIED: 2.4 does not know whether "
+                             "it was read"}
 
     def _ready(self) -> IdleDev:
         """The disc #N in the closed drive (drutil shows media), LIFT and the drop `OK AT+O`."""
@@ -17504,14 +17758,13 @@ class TestEjectGo(_EjectRun):
         self.assertEqual(self._results(), [])
         self.assertEqual(BatchStatus.read_stop(), RecordedStop("124", "D", 7, "readdvd", "batch", ""))
 
-    def test_i_reject_go_names_the_lower_bin_and_check_gripper(self) -> None:
+    def test_i_reject_go_says_where_the_disc_lies_and_leaves_no_marker(self) -> None:
         self._stopped()
         rc, out = self._main(["reject", "go"], self._ready())
         self.assertEqual(rc, 0, out)
-        self.assertIn(f"#7 should lie in the lower bin (REJECT with a held disc has not been observed here): look; "
-                      f"{CHECK_GRIPPER} checks the gripper and removes the marker", self._flat(out))
+        self.assertIn("#7 dropped below the Nimbie (the gripper is empty), UNVERIFIED: take it out now", self._flat(out))
         self.assertRegex(self._results()[-1], r"#\s+7  UNVERIFIED .*\[reject go: lower bin\]$")
-        self.assertEqual(self._summary(read_marker()), (7, "REJECT", None, None, None))
+        self.assertIsNone(read_marker())
         self.assertEqual(self._writes().count(self.REJECT_W), 1)
 
     def test_k_d_and_t_name_eject_go(self) -> None:
@@ -18845,12 +19098,9 @@ With go: take the disc in the drive (or on the open tray) to the lower
 (reject) bin.
 
 go runs as eject go does, with REJECT for the drop, and appends a result line
-UNVERIFIED. REJECT with a held disc has not been observed here: look that the
-disc lies in the lower bin; the REJECT marker stays until reset
---check-gripper (hopper empty, no lit ERROR) checks the gripper.
+UNVERIFIED.
 
-reject answers no paused batch or next: a failed read stays in the drive
-(accept, retry or stop answer a paused run).""")
+reject answers no paused batch or next (accept, retry or stop do).""")
     _p.add_argument("go", nargs="?", choices=["go"], metavar="go", help="run the plan: the disc moves")
     _p.epilog = _GLOBAL_EPILOG
 
@@ -19162,10 +19412,14 @@ Per-disc directory naming:
                                   description="""\
 Batch-process discs from the Nimbie hopper.
 
-Loads a disc, runs the configured command and accepts the disc when it
-exits 0; any other exit stops the run with the disc in the drive (under
---pause-on-err it waits for accept, retry or stop first). Repeats
-until the hopper is empty or max_discs is reached.
+Loads a disc and runs the configured command. A disc it read (exit 0, the
+copy complete) goes to the front bin; one that does not mount or cannot be
+read drops below the Nimbie, recorded FAILED, its folder renamed to
+<folder>.FAILED (under --pause-on-err it waits for accept, retry or stop
+first). Repeats until the hopper is empty or max_discs is reached; stops,
+the disc in the drive, at stop_after_failures unreadable discs in a row, or
+when the disc is not the cause (the target folder gone, not writable or full;
+the reader not found).
 
 Flavors select which command from the config file to run:
   ripdvd      run [commands] on_load_RIP_DVD     (e.g. my-handbrake encode)
@@ -19209,6 +19463,12 @@ Progress is tracked in """ + STATE_DIR_HELP + """/status and can be queried:
     batch_parser.add_argument("--front-bin", metavar="N", type=int,
                               help="pause after every N discs until the front bin is emptied "
                               "(overrides config front_bin_capacity, 0 = never)")
+    batch_parser.add_argument("--lower-bin", metavar="N", type=int,
+                              help="pause after every N unreadable discs until the space below the Nimbie "
+                              "is emptied (overrides config lower_bin_capacity, 0 = never)")
+    batch_parser.add_argument("--stop-after-failures", metavar="N", type=int,
+                              help="stop at N unreadable discs in a row, the last one in the drive "
+                              "(overrides config stop_after_failures, 1 = at the first, 0 = never)")
     batch_parser.add_argument("--max", metavar="N", type=int,
                               help="max discs to process (overrides config max_discs, 0 = unlimited)")
     batch_parser.epilog = _GLOBAL_EPILOG

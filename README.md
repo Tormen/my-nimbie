@@ -187,11 +187,11 @@ my-nimbie batch readdvd --target-dir /Volumes/ext-data/ -L
 |---------|-------------|
 | `load` | Load the next disc from the hopper into the drive |
 | `eject [go]` | Plain: prints the plan, moves nothing. `go`: the disc in the drive (or on the open tray) to the front (accept) bin, a result line UNVERIFIED (#N from the run's recorded stop D or T, else `#?`) |
-| `reject [go]` | Plain: prints the plan, moves nothing. `go`: the disc in the drive (or on the open tray) to the lower (reject) bin, a result line UNVERIFIED; the REJECT marker stays until `reset --check-gripper` |
+| `reject [go]` | Plain: prints the plan, moves nothing. `go`: the disc in the drive (or on the open tray) to the lower (reject) bin, the space below the Nimbie, a result line UNVERIFIED |
 | `unmount` | Unmount the disc from the optical drive (no USB needed) |
 | `status` | Show device state, or batch progress if a batch is running |
 | `next <flavor>` | Process exactly one disc (same setup as batch, for testing) |
-| `batch <flavor>` | Batch mode: load, process, accept/reject, repeat until hopper empty |
+| `batch <flavor>` | Batch mode: load and read disc after disc until the hopper is empty; a disc it read goes to the front bin, one it cannot read drops below the Nimbie |
 | `accept` | Tell a paused batch/next to accept the current disc |
 | `retry` | Tell a paused batch/next to retry the command |
 | `stop` | Tell a paused batch or next to stop; the disc stays in the drive |
@@ -231,6 +231,8 @@ my-nimbie batch readdvd --target-dir /Volumes/ext-data/ -L
 | `--use-loaded` | Process a disc already in the drive (skip loading from hopper) |
 | `--max N` | Max discs to process (batch only, 0 = unlimited) |
 | `--front-bin N` | Pause after every N discs until the front bin is emptied (batch only, 0 = never; default: `front_bin_capacity`, 25) |
+| `--lower-bin N` | Pause after every N unreadable discs until the space below the Nimbie is emptied (batch only, 0 = never; default: `lower_bin_capacity`, 15) |
+| `--stop-after-failures N` | Stop at N unreadable discs in a row, the last one in the drive (batch only, 1 = at the first, 0 = never; default: `stop_after_failures`, 3) |
 
 ### Reset Options
 
@@ -344,6 +346,8 @@ Available variables in commands (`$VAR` or `${VAR}` syntax):
 [batch]
     max_discs = 0               # 0 = unlimited
     front_bin_capacity = 25     # discs the front bin holds: the batch pauses to have it emptied; 0 = never
+    lower_bin_capacity = 15     # the same for the space below the Nimbie, where unreadable discs drop
+    stop_after_failures = 3     # unreadable discs in a row at which a batch stops; 0 = never
     load_settle_time = 5        # seconds after loading before mount check
     mount_timeout = 60          # seconds to wait for disc to mount
     poll_interval = 2           # seconds between mount-point polls
@@ -436,6 +440,21 @@ it pauses with nothing in the drive, `PAUSED: the front bin is full`, until the 
 emptied: `y` at its terminal (`q` ends the batch), or `my-nimbie unpause` from another
 one. No sensor sees the bin: the count is this run's, so start with an empty bin.
 
+**Only discs that were read lie in the front bin.** A `batch` accepts a disc when the reader
+exited 0 and the copy is complete. A disc that does not mount or cannot be read drops below
+the Nimbie, and the batch takes the next one: the result file says `FAILED` with the reason,
+its incomplete folder is renamed to `<folder>.FAILED`, so its number can be read again
+(`--offset <N - 1>`), and the summary names the numbers. It pauses as above after every
+`lower_bin_capacity` of them (15; `--lower-bin N`). It stops instead, the disc in the drive:
+
+- at `stop_after_failures` unreadable discs in a row (3; `--stop-after-failures N`): then
+  the drive may be the cause;
+- when the disc is not the cause: the target folder is gone, not writable or full, or the
+  reader did not run;
+- under `--pause-on-err`, at the answer `stop`.
+
+`next` reads one disc and drops none: a failed read stays in the drive.
+
 A `batch` that ends normally (`--max` reached, the hopper empty) closes with
 `Processed: <n>`: the number of disc lines it wrote to the result file.
 
@@ -468,8 +487,7 @@ skipped: a live run <pid> (<verb>)"). `--dry` takes no lock but refuses the same
 `monitor` reads files only and holds no lock. `my-nimbie cancel` sends SIGINT to
 the run that holds `run`, when it is the invoking user's (ERROR 064 when nothing
 holds it); `accept`, `retry` and `stop` answer only a paused run that still holds
-it (ERROR 095 otherwise, no command written). `reject` answers no paused run: a
-failed read stays in the drive.
+it (ERROR 095 otherwise, no command written). `reject` answers no paused run.
 
 A reader a killed run left behind (its parent gone, its process group still
 running) refuses the next verb that moves, and `unmount`, with ERROR 097: "a reader
@@ -612,7 +630,7 @@ While the reader runs, a second Ctrl-C does not cut that short.
 
 ### Where the disc is, and what comes next
 
-A stop names one of eight places, then how to go on (the column `next:`). In a run it names the
+A stop names one of seven places, then how to go on (the column `next:`). In a run it names the
 run's command again, with `--offset <M>` (M = N - 1, so it starts at #N); `#?` is a
 disc whose number is not known. Every next that sends you to check-gripper reads,
 in full, "(hopper empty; if ERROR is lit or flashes: nothing else to send)
@@ -626,7 +644,6 @@ in full, "(hopper empty; if ERROR is lit or flashes: nothing else to send)
 | M | #N may be in the mechanism; a marker, if any, is kept | wait until the time it names while the marker is young; look at the gripper, the dropper and the cam wheels and take out what you see; with the tray out, `my-nimbie close-tray`; then check-gripper |
 | H | bit 4 reads 1 and nothing explains it; a HAND marker is written | take out by hand what you see on the tray, in the dropper or the cam wheels; then, the tray closed, check-gripper |
 | U | a USB write or read failed (or no Nimbie is enumerated) | the look first; a lit or flashing ERROR: nothing else to send; in bootloader mode `my-nimbie reset --sign-and-reset`; else the LED checks and the replug, then 36 s; then, with a marker, check-gripper, else the command again |
-| R | #N went to the lower bin by the owner's REJECT; a REJECT marker is kept | empty the hopper; check-gripper; look that #N lies in the lower bin; refill; then the run's command with `--offset <N>` |
 | N | nothing moved, nothing in hand | fix what the line names; then the command again |
 
 No text says to switch the Nimbie off while a disc may be in it; only check-gripper's
@@ -666,8 +683,8 @@ the guide below; anything else stops M, the marker kept and the tray out.
 `eject go` and `reject go` then poll bit 3 for 5 s (no disc: G, a HAND marker),
 write the LIFT marker and send LIFT. `AT+O` with bit 3 then reading 0 lifted the
 disc: the tray closes, the drop follows (ACCEPT to the front bin, REJECT to the
-lower one) and bit 4 is polled for 10 s: 0 ends it (ACCEPT removes the marker,
-REJECT keeps its own), still 1 stops M. `AT+O` with the disc still on the tray stops
+lower one) and bit 4 is polled for 10 s: 0 ends it and removes the marker, still 1
+stops M. `AT+O` with the disc still on the tray stops
 G (HAND `lift-failed`); any other reply M; a USB error U.
 
 `batch` does not start with the tray out (ERROR 159: look, then `my-nimbie
@@ -739,8 +756,8 @@ The marker `disc-in-mechanism` lives in the folder every user shares
 so one user's marker holds every user's verbs. It is one line: the disc (`#N`, or
 `#?`), its time, its step (PLACE, LIFT, REJECT or HAND, with why a HAND was
 written), the state read, the writer's pid, and `motion=` while a motion runs. A
-PLACE marker goes once the disc landed, a LIFT marker once the drop answered and bit 4 reads 0;
-REJECT and HAND markers stay until check-gripper.
+PLACE marker goes once the disc landed, a LIFT or REJECT marker once the drop answered and bit 4
+reads 0; a HAND marker stays until check-gripper.
 
 `status` prints the marker first, `marker <path>: #N since <t> at
 <step>`, followed by "; in flight: <verb> pid <P>" beside a live run, by "; wait
@@ -1248,7 +1265,9 @@ only dropped in.
 - **Reject slot:** there is no bin. The machine stands on four feet, each 4-5 cm high,
   and a rejected disc falls through the air onto the surface below. 18 discs fit, with
   about 2 cm of air left to the underside of the machine (measured by the owner,
-  2026-12-20). It can block earlier, depending on how the discs land.
+  2026-12-20). It can block earlier, depending on how the discs land: a `batch` pauses after
+  15 to have them taken out. `REJECT` with a held disc has not been filmed here yet; the v2.3
+  batch of 2026-03-29 dropped discs #215 to #217 there with it.
 - Neither place has a sensor known to the device: the reject place is air, and for the
   accept place none is known. `AT+S08` ("output bin not attached properly", the vendor
   program's text, meaning on the NB21 unknown) is the only bin-related code seen.
@@ -2157,9 +2176,10 @@ Two defenses were added to `cmd_batch()`:
    `diskutil mount /dev/<disc>` explicitly, bypassing Disk Arbitration entirely.
    This covers edge cases where caffeinate fails to start or is killed.
 
-**2.4:** the disc stays in the drive and the run stops. When it has not mounted
-within `mount_timeout`, `batch`, `next` and `load` stop with the disc in the
-closed drive (rc 1) instead of rejecting it unread, and a folder at the mount
+**Now:** when a disc has not mounted within `mount_timeout`, `next` and `load` stop with it in
+the closed drive (rc 1); a `batch` drops it below the Nimbie, recorded `FAILED`, and stops
+at the third in a row, so a Mac that no longer mounts discs costs two drops, not a stack.
+A folder at the mount
 point (a `VIDEO_TS` left there) no longer passes for a mounted disc.
 
 #### Unmount dissent (same batch run, disc #212)
