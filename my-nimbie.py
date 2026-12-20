@@ -811,6 +811,14 @@ DROP_SETTLE_S: Final = 1.0    # after a drop's AT+O, before the bit-4 poll
 BIT4_CLEAR_S: Final = 10.0    # the bit-4 poll (1 s) after a drop: bit 4 reads 0 within it
 LoadResult = Literal["more", "last", "empty"]   # load_disc: a disc landed and bit 1 reads 1 or 0; the hopper read empty
 
+
+@dataclasses.dataclass(frozen=True)
+class Loaded:
+    """What load_disc found: HOPPER, and RAW, the state whose bit 1 decided it
+    ("" where no state was read: the dry device, `--use-loaded`'s disc)."""
+    hopper: LoadResult
+    raw: str
+
 # ---------------------------------------------------------------------------
 # Batch flavors: maps CLI name → config key suffix
 # ---------------------------------------------------------------------------
@@ -4672,10 +4680,10 @@ class NimbieDevice:
         return state
 
     def load_disc(self, nr: int | None, settle_s: float, flavor: str | None = None,
-                  verb: str | None = None, run: RunLine | None = None) -> LoadResult:
-        """Place the next disc from the hopper on the tray and close it: "more"
-        or "last" by bit 1 once the disc landed, "empty" when the hopper read
-        empty (nothing sent). NR is the disc's number (None: `#?`), SETTLE_S
+                  verb: str | None = None, run: RunLine | None = None) -> Loaded:
+        """Place the next disc from the hopper on the tray and close it: Loaded
+        "more" or "last" by bit 1 once the disc landed, "empty" when the hopper
+        read empty (nothing sent), with the state that said so. NR is the disc's number (None: `#?`), SETTLE_S
         LOAD_SETTLE_S; FLAVOR, VERB and RUN name the run for a6's next. Step 1 is
         the decision table's a-rows, steps 2-6 the design's "S1.8's steps".
         A disc that hangs (AT+S00) is brought down, or seated again for one
@@ -4695,7 +4703,7 @@ class NimbieDevice:
         if not state["disc_available"]:
             dbg(f"load_disc: bit 1 reads 0 ({state['raw']}): the hopper is empty")
             self.close_tray(Place("N", nr))
-            return "empty"
+            return Loaded("empty", state["raw"])
         if interrupted:   # the close rule: the tray goes back in empty before the stop
             self.close_tray(Place("N", nr))
         check_point("175", Place("N", nr, flavor, verb, where=_HOPPER_EMPTY_WHERE, run=run), "after the open, before PLACE; the empty tray closed")
@@ -4713,7 +4721,7 @@ class NimbieDevice:
         self.close_tray(Place("T", nr))
         if hung:
             msg("  Tray closed: the discs you took out can go back into the hopper.")
-        return "more" if more else "last"
+        return Loaded("more" if more else "last", "" if landed is None else landed["raw"])
 
     def _open_tray_seen(self) -> NimbieState:
         """The state of the tray that just opened: read for BIT3_WAIT_S, as bit 3
@@ -5042,10 +5050,10 @@ class NimbieDeviceDryRun(NimbieDevice):
         self._tray_out = False
 
     def load_disc(self, nr: int | None, settle_s: float, flavor: str | None = None,
-                  verb: str | None = None, run: RunLine | None = None) -> LoadResult:
+                  verb: str | None = None, run: RunLine | None = None) -> Loaded:
         self._load_count += 1
         msg(f"  [DRY-RUN] Would load next disc from hopper (demo disc {self._load_count}/{self._max_demo_discs})")
-        return "more" if self._load_count < self._max_demo_discs else "last"
+        return Loaded("more" if self._load_count < self._max_demo_discs else "last", "")
 
     def eject_accept(self, nr: int | None) -> None:
         msg("  [DRY-RUN] Would eject disc to accept (done) bin")
@@ -5890,7 +5898,7 @@ def cmd_load(nimbie: NimbieDevice, config: configparser.ConfigParser, _args: arg
     finally:
         if nimbie.moved:   # PLACE was written: the recorded stop no longer says where a disc is
             BatchStatus.clear_stop()
-    if loaded == "empty":
+    if loaded.hopper == "empty":
         check_point("177", Place("N", where=_HOPPER_EMPTY_WHERE), "after the empty tray closed")
         hopper_empty()
     check_point("176", Place("D"), "after the load")
@@ -7801,7 +7809,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
 
         if use_loaded:
             msg("\n  --use-loaded: processing disc already in drive")
-            loaded: LoadResult = "more"  # hopper status unknown, assume more discs
+            loaded = Loaded("more", "")  # hopper status unknown, assume more discs
             if not dry_run:
                 hw = nimbie.read_or_stop()   # a failed read U, out of shape M: nothing moves
                 dbg(f"cmd_next --use-loaded: state={hw['raw']}")
@@ -7819,8 +7827,8 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
             msg("\n  Loading disc from hopper...")
             dbg("cmd_next: calling nimbie.load_disc()")
             loaded = nimbie.load_disc(status.at_nr, settle_time, status.flavor, status.mode, status.run)
-            dbg(f"cmd_next: load_disc returned {loaded}")
-            if loaded == "empty":   # next's one disc is its first
+            dbg(f"cmd_next: load_disc returned {loaded.hopper}")
+            if loaded.hopper == "empty":   # next's one disc is its first
                 check_point("179", Place("N", where=_HOPPER_EMPTY_WHERE), "after the empty tray closed")
                 hopper_empty()
 
@@ -7946,7 +7954,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
         status.at_nr = index_val + 1   # #N's result line is written
         check_point("184", Place("N"), "after the disc's result line")
 
-        if loaded == "more":
+        if loaded.hopper == "more":
             msg("  The hopper may hold more discs.")   # bit 1 read 1, or a person took some out, or --use-loaded
         else:
             msg("  Hopper is empty — that was the last disc.")
@@ -8128,10 +8136,10 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         first_disc_use_loaded = use_loaded
         in_front = in_lower = 0   # discs this run dropped there since it was empty
         failed: list[int] = []   # the discs that could not be read since the last one that was
-        loaded: LoadResult = "more"
+        loaded = Loaded("more", "")
 
         while True:
-            if loaded != "more":
+            if loaded.hopper != "more":
                 msg("  Hopper empty. Stopping.")
                 break
 
@@ -8162,7 +8170,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             status.start_disc_timer()
             if first_disc_use_loaded:
                 msg("  --use-loaded: processing disc already in drive")
-                loaded = "more"  # assume more in hopper
+                loaded = Loaded("more", "")  # assume more in hopper; no state read
                 first_disc_use_loaded = False  # only skip loading for first disc
                 # Disc may not be mounted (e.g. unmounted before crash).
                 # macOS only mounts on a physical tray insertion — open + close tray to trigger it.
@@ -8174,7 +8182,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 status.update("loading", status.disc_nr)
                 msg("  Loading disc from hopper...")
                 loaded = nimbie.load_disc(index_val, settle_time, status.flavor, status.mode, status.run)
-                if loaded == "empty":
+                if loaded.hopper == "empty":
                     if status.disc_nr == 1:   # the run's first disc: nothing was read
                         check_point("189", Place("N", where=_HOPPER_EMPTY_WHERE), "after the empty tray closed")
                         hopper_empty()
@@ -10034,7 +10042,7 @@ def _remount_case(_argv: list[str]) -> None:
 
 _CHILD_CASES["remount"] = _remount_case
 
-LOADED: Final[LoadResult] = "more"   # what a prefix test's load_disc returns: a disc on the tray
+LOADED: Final[Loaded] = Loaded("more", "")   # what a prefix test's load_disc returns: a disc on the tray
 
 # Every cell id of the decision table: each TestTable* checks its case ids against it
 TABLE_CELLS: Final = tuple("""
@@ -10084,7 +10092,7 @@ def _stopped_case(argv: list[str]) -> None:
     def find(vid: int, _pid: int) -> UsbDevice | None:
         return dev if vid == NIMBIE_VID else None
 
-    def load(*_a: object) -> LoadResult:
+    def load(*_a: object) -> Loaded:
         if argv[0] == "err":
             err("999", "the test's load_disc")
         if argv[0] == "exit130":
@@ -10095,12 +10103,12 @@ def _stopped_case(argv: list[str]) -> None:
             write_fake_tool(scratch(), "drutil", _LoadRun.DRUTIL_MEDIA)
         loads.append(len(loads) + 1)
         if argv[0] == "empty" or (argv[0] in ("empty-after-2", "empty-after-5") and len(loads) > int(argv[0][-1])):
-            return "empty"
+            return Loaded("empty", "")
         if argv[0] in ("empty-after-2", "empty-after-5") and not os.path.exists(
                 os.path.join(scratch(), f"no-mount-{len(loads)}")):   # each mounts: the last one's unmount removed the file
             with open(os.path.join(scratch(), "mounted"), "w") as f:
                 f.write(os.path.join(scratch(), "mnt") + "\n")
-        return "last" if argv[0] == "drop-args" else LOADED
+        return Loaded("last", "") if argv[0] == "drop-args" else LOADED
 
     def moved(*_a: object) -> None:
         return None
@@ -10198,7 +10206,7 @@ def _collector_blocked_case(argv: list[str]) -> None:
     def find(vid: int, _pid: int) -> UsbDevice | None:
         return dev if vid == NIMBIE_VID else None
 
-    def load(*_a: object) -> LoadResult:
+    def load(*_a: object) -> Loaded:
         n = len(dev.writes)
         dev.script((CMD_GET_STATE[0], 0), FakeRead(b"OK", block=True), FakeRead(b"{000000000}"),
                    FakeRead(AT_OK.encode()))
@@ -12326,7 +12334,7 @@ class TestLoadDisc(_LoadRun):
         with self.clock, contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             d = NimbieDevice(ctx="run")
             d.dev = dev
-            self.assertEqual(d.load_disc(7, 5), "last", out.getvalue())
+            self.assertEqual(d.load_disc(7, 5).hopper, "last", out.getvalue())
         self.assertNotIn("Load failed", out.getvalue())
         self.assertIsNone(read_marker())
         self.assertEqual(self._tray_moves()[-1], "drutil -drive 1 tray close")
@@ -12811,15 +12819,15 @@ class TestHangingDisc(_LoadRun):
             markers.append(f"{m.step} {m.motion}")
             return "R"
         from unittest import mock
-        loaded: list[LoadResult] = []
+        loaded: list[Loaded] = []
         real = NimbieDevice.load_disc
 
-        def load(d: NimbieDevice, nr: int | None, settle_s: float) -> LoadResult:
+        def load(d: NimbieDevice, nr: int | None, settle_s: float) -> Loaded:
             loaded.append(real(d, nr, settle_s))
             return loaded[-1]
         with self._keys(lambda: None, typed_r), mock.patch.object(NimbieDevice, "load_disc", load):
             rc, out = self._load(dev)
-        self.assertEqual(loaded, ["more"], "bit 1 reads 0, yet the discs taken out may go back into the hopper")
+        self.assertEqual([x.hopper for x in loaded], ["more"], "bit 1 reads 0, yet the discs taken out may go back into the hopper")
         self.assertEqual(rc, 0, out)
         self.assertEqual(self._places(), 2, out)
         self.assertEqual(markers, ["PLACE None"])
