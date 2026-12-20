@@ -825,7 +825,23 @@ disc.
   USB3.0 goes on at 23:07:53.8, 1.2 s later. READY keeps flashing.
 - ERROR was never lit in either recording.
 
-### Observations with an empty machine (2026-12-18)
+### Observations with an empty machine
+
+#### 2026-12-20 02:03  #FROM:one filmed LIFT_DISC (47 01) with the tray open and nothing in the machine
+
+The question: can the lifter free a disc that hangs tilted in the hopper after a PLACE
+that did not land? Sent through my-nimbie's own USB code, filmed at 1600x1200 with
+sound: state `{0000001xx}`, the tray opened by `drutil` (`{0000011xx}`), then one
+`LIFT_DISC`.
+
+- **The controller refuses at once:** `OK`, `AT+S00` 0.16 s after the write. A LIFT
+  that lifts a disc answers `AT+O` after about 1.2 s.
+- **Nothing moved:** no sound above the room's level at the LIFT (the tray's open and
+  close, 22 s apart, are the only sounds), no change between frames, the state stayed
+  `{0000011xx}`, and DIAG's Pick-N (187) and Release-N (177) did not change.
+- **So the lifter cannot free a tilted disc:** it does not move without a disc on the open
+  tray, and a tilted disc hangs above the tray. Inferred, not proven: the controller asks
+  the tray sensor (bit 3) before it moves.
 
 #### 2026-12-18 23:14 to 23:28  #FROM:11 filmed runs, no disc in hopper, tray or gripper
 
