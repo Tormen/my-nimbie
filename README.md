@@ -488,7 +488,8 @@ A `batch` or `next` that stops on an error ends with the summary, then its stop,
 each, and `How to go on:` with the steps numbered, or a `-` line per choice; no line is over
 100 columns unless a path or a command is. The status file then says `state=stopped` and
 `stop=<code> <place> <disc>` (`-` for no place, `?` for no disc number), and the result file's
-last line is `STOPPED <code>`. The stop line comes after the status collector's
+last line is `STOPPED <code>`. Its `cli=` (the command line as typed, shell-quoted) and
+`max_discs=` (the run's limit, 0 for none) let a later verb name the run's command again. The stop line comes after the status collector's
 last read, up to 25 s after the summary; when that read has not ended by then,
 the line says so. A run that ends normally while that read has not ended after
 25 s prints the warning "the status collector's read had not ended after 25 s;
@@ -671,15 +672,18 @@ waits as long as it takes and says so; Ctrl-C ends the wait, and with it the run
 ### Where the disc is, and what comes next
 
 A stop names one of seven places, then how to go on (the column `next:`). In a run it names the
-run's command again, with `--offset <M>` (M = N - 1, so it starts at #N); `#?` is a
-disc whose number is not known. Every next that sends you to check-gripper reads,
+run's command again as typed -- `--config`, `-t` and every other flag kept -- then `--offset <M>`
+(M = N - 1, so it starts at #N), `--max <the discs left>` when the run had a limit, and the flags
+the place needs. The limit is the run's `--max`, else the config's `max_discs`; with none left the
+next says so: "nothing more: the run's `--max 5` ended at #210" (or "`max_discs = 5` (config)").
+`#?` is a disc whose number is not known. Every next that sends you to check-gripper reads,
 in full, "(hopper empty; if ERROR is lit or flashes: nothing else to send)
 `my-nimbie reset --check-gripper`".
 
 | Place | Where | `next:` |
 |-------|-------|---------|
-| D | #N in the closed drive, not known to be read | `my-nimbie <verb> <flavor> --use-loaded --offset <M>` reads it again; or `my-nimbie reject go`: below the Nimbie, recorded UNVERIFIED |
-| T | #N on the open tray, nothing held | `my-nimbie eject go` (front bin, UNVERIFIED); or `my-nimbie close-tray`, then `... --use-loaded --offset <M>` |
+| D | #N in the closed drive, not known to be read | `my-nimbie <the run> --offset <M> --use-loaded` reads it again; or `my-nimbie reject go`: below the Nimbie, recorded UNVERIFIED |
+| T | #N on the open tray, nothing held | `my-nimbie eject go` (front bin, UNVERIFIED); or `my-nimbie close-tray`, then `my-nimbie <the run> --offset <M> --use-loaded` |
 | G | #N must be taken out by hand; a HAND marker is kept | take #N off the tray or out of the drive (`my-nimbie open-tray` first), look at the dropper and the cam wheels and take out what you see; then `my-nimbie close-tray` and check-gripper |
 | M | #N may be in the mechanism; a marker, if any, is kept | wait until the time it names while the marker is young; look at the gripper, the dropper and the cam wheels and take out what you see; with the tray out, `my-nimbie close-tray`; then check-gripper |
 | H | bit 4 reads 1 and nothing explains it; a HAND marker is written | take out by hand what you see on the tray, in the dropper or the cam wheels; then, the tray closed, check-gripper |
@@ -909,7 +913,7 @@ detect a double load.
 
 ```bash
 my-nimbie status              # Detects crashed process, shows disc location
-my-nimbie <verb> <flavor> --use-loaded --offset <M>   # Read the disc in the drive again (<M>: its number - 1)
+my-nimbie <verb> <flavor> --offset <M> --use-loaded   # Read the disc in the drive again (<M>: its number - 1)
 my-nimbie eject go            # Or: the disc to the front bin, recorded UNVERIFIED
 my-nimbie reject go           # Or: the disc to the lower bin, recorded UNVERIFIED
 ```

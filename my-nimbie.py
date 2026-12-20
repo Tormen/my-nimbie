@@ -49,6 +49,70 @@ _ABSENT_WHERE: Final = "no Nimbie is enumerated (neither 1723:0945 nor 04D8:000B
 _HOPPER_EMPTY_WHERE: Final = "the tray went out and back in empty, nothing in hand"
 
 
+# The flags a next sets itself: RunLine drops them from the typed line, with
+# the value that follows the two that take one (`--offset 205`; `--offset=205`
+# is one word). Full names only: the parsers take no abbreviation.
+_RUN_VALUED: Final = ("--offset", "--max")
+_RUN_SET: Final = ("--offset", "--max", "--use-loaded", "--force")
+
+
+@dataclasses.dataclass(frozen=True)
+class RunLine:
+    """The run's command line as typed (ARGV, `my-nimbie` first), to start it
+    again at a disc: the run began at disc FIRST and reads MAX discs (0: no
+    limit)."""
+    argv: tuple[str, ...]
+    first: int
+    max: int
+
+    def __post_init__(self) -> None:
+        if not self.argv or self.argv[0] != "my-nimbie":
+            raise ValueError(f"RunLine: not a my-nimbie command line: {self.argv!r}")
+
+    def command(self, offset: str, *flags: str) -> str | None:
+        """`<the typed line> --offset OFFSET [--max <discs left>] FLAGS`, the
+        flags a next sets dropped from the typed words; None when the run's max
+        leaves no disc after OFFSET. OFFSET may be a placeholder (`<K>`)."""
+        kept: list[str] = []
+        skip = False
+        for a in self.argv:
+            if skip:
+                skip = False
+            elif a in _RUN_VALUED:
+                skip = True
+            elif a.split("=", 1)[0] not in _RUN_SET:
+                kept.append(a)
+        limit: list[str] = []
+        if self.max > 0:
+            if not offset.isdigit():
+                limit = ["--max", "<discs left>"]
+            else:
+                left = self.max - (int(offset) + 1 - self.first)
+                if left <= 0:
+                    return None
+                limit = ["--max", str(left)]
+        return " ".join([shlex.join(kept), "--offset", offset, *limit, *flags])
+
+    def ended(self) -> str:
+        """What a next says when the run's max is used up: which limit, typed or the config's, ended it where."""
+        typed = any(a.split("=", 1)[0] == "--max" for a in self.argv)
+        limit = f"`--max {self.max}`" if typed else f"`max_discs = {self.max}` (config)"
+        return f"nothing more: the run's {limit} ended at #{self.first + self.max - 1}"
+
+    @staticmethod
+    def of_file(sf: dict[str, str]) -> RunLine | None:
+        """The run line a status file recorded; None for a file before v2.8 (no
+        `max_discs=`: its `cli` is a plain join no shell splits back) or a
+        `cli` that is no my-nimbie command line."""
+        if "max_discs" not in sf:
+            return None
+        try:
+            return RunLine(tuple(shlex.split(sf.get("cli", ""))), int(sf.get("idx_offset", "0")) + 1,
+                           int(sf["max_discs"]))
+        except ValueError:
+            return None
+
+
 @dataclasses.dataclass(frozen=True)
 class Place:
     """Where a stop leaves the disc: its letter; the disc's index (an int, "?"
@@ -57,7 +121,9 @@ class Place:
     and verb (None: `batch`); the caller's own next and where, literals that
     replace the place table's; and, for U, ABSENT (no Nimbie is enumerated) or
     BOOTLOADER (04D8:000B is, as err found when it recorded the stop), never
-    both."""
+    both. RUN, the run's own command line, is what its next types again;
+    without one (outside a run, a status file before v2.8) the next types
+    `my-nimbie <verb> <flavor>`."""
     letter: Letter
     nr: int | Literal["?"] | None = None
     flavor: str | None = None
@@ -66,6 +132,7 @@ class Place:
     absent: bool = False
     bootloader: bool = False
     where: str | None = None
+    run: RunLine | None = None
 
     def __post_init__(self) -> None:
         if (self.absent or self.bootloader) and self.letter != "U":
@@ -80,17 +147,28 @@ class Place:
         """The --offset that re-runs from this disc: its number - 1."""
         return "<its number - 1>" if self.nr is None or self.nr == "?" else str(self.nr - 1)
 
-    def command(self, offset: str, *flags: str) -> str:
-        """The verb's command line that starts again at disc OFFSET+1, FLAGS before its
-        `--offset OFFSET`, as the person types it again (OFFSET may be a placeholder: `<K>`)."""
+    def command(self, offset: str, *flags: str) -> str | None:
+        """The command line that starts again at disc OFFSET+1, as the person types it
+        again: `<the command> --offset OFFSET [--max <K>] FLAGS` (OFFSET may be a
+        placeholder: `<K>`); None when the run's max leaves no disc there."""
+        if self.run is not None:
+            return self.run.command(offset, *flags)
         # "default" is BatchStatus's name for a run started without a flavor, and no
         # flavor argparse accepts: that command is typed without one
         flavor = [] if self.flavor == "default" else [self.flavor or "<flavor>"]
-        return " ".join(["my-nimbie", self.verb or "batch", *flavor, *flags, "--offset", offset])
+        return " ".join(["my-nimbie", self.verb or "batch", *flavor, "--offset", offset, *flags])
+
+    def again(self, offset: str, *flags: str) -> str:
+        """command, backticked; or what ended the run when it leaves no disc there."""
+        line = self.command(offset, *flags)
+        if line is None:
+            assert self.run is not None, "Place.command: None only from a run's max"
+            return self.run.ended()
+        return f"`{line}`"
 
     def reread(self) -> str:
-        """The command that reads this place's disc again where it lies: `--use-loaded --offset <M>`."""
-        return self.command(self._m(), "--use-loaded")
+        """The command that reads this place's disc again where it lies: `--offset <M> --use-loaded`."""
+        return self.again(self._m(), "--use-loaded")
 
     def where_text(self) -> str:
         if self.where is not None:
@@ -116,17 +194,21 @@ class Place:
             return (f"take out by hand what you see on the tray, in the dropper or the cam wheels; then, the tray "
                     f"closed, {CHECK_GRIPPER}: it says what comes next")
         if self.letter == "U":
-            again = "the command again" if self.verb is None else f"`{self.command(self._m())}`"
+            again = "the command again" if self.verb is None and self.run is None else self.again(self._m())
             form: UForm = "absent" if self.absent else "bootloader" if self.bootloader else "present"
             return u_look(marker, form, f"; then, with a marker, {CHECK_GRIPPER}; else {again}")
         if self.letter == "D":
-            return f"`{self.reread()}` reads it again; or `my-nimbie reject go`: below the Nimbie, recorded UNVERIFIED"
+            return f"{self.reread()} reads it again; or `my-nimbie reject go`: below the Nimbie, recorded UNVERIFIED"
         if self.letter == "T":
-            return f"`my-nimbie eject go` (front bin, UNVERIFIED); or `my-nimbie close-tray`, then `{self.reread()}`"
+            return f"`my-nimbie eject go` (front bin, UNVERIFIED); or `my-nimbie close-tray`, then {self.reread()}"
         assert self.letter == "N", self.letter
-        if self.verb is None:
+        if self.verb is None and self.run is None:
             return f"{FIX_FIRST}the command again"
-        return f"{FIX_FIRST}`{self.command(self._m())}`, which starts at {self._n()}"
+        line = self.command(self._m())
+        if line is None:
+            assert self.run is not None, "Place.command: None only from a run's max"
+            return f"{FIX_FIRST}{self.run.ended()}"
+        return f"{FIX_FIRST}`{line}`, which starts at {self._n()}"
 
 
 STOP_WIDTH: Final = 100   # columns of a stop on the screen
@@ -2651,7 +2733,8 @@ class RecordedStop:
 class BatchStatus:
     """Tracks batch progress, writes status file, handles SIGUSR1."""
 
-    def __init__(self, flavor: str, mount_point: str, target_dir: str, idx_offset: int | None=None, mode: str="next", result_file: str | None=None, dry_run: bool=False) -> None:
+    def __init__(self, flavor: str, mount_point: str, target_dir: str, idx_offset: int | None=None, mode: str="next", result_file: str | None=None, dry_run: bool=False,
+                 max_discs: int = 0) -> None:
         self.flavor = flavor or "default"
         self.mount_point = mount_point
         self.target_dir = target_dir
@@ -2659,7 +2742,9 @@ class BatchStatus:
         self.mode = mode  # "next" or "batch"
         self.result_file = result_file or DEFAULT_RESULT_FILE
         self.dry_run = dry_run
-        self.cli = "my-nimbie " + " ".join(sys.argv[1:])
+        # the run as typed, the one source of every next that runs it again
+        self.run = RunLine(("my-nimbie", *sys.argv[1:]), (idx_offset or 0) + 1, max_discs)
+        self.cli = shlex.join(self.run.argv)
         self.disc_nr = 0
         self.accepted = 0
         self.rejected = 0
@@ -2834,6 +2919,7 @@ class BatchStatus:
                 f"mode={self.mode}",
                 f"pid={os.getpid()}",
                 f"cli={self.cli}",
+                f"max_discs={self.run.max}",
                 f"flavor={self.flavor}",
                 f"disc_nr={self.disc_nr}",
                 f"accepted={self.accepted}",
@@ -4586,18 +4672,18 @@ class NimbieDevice:
         return state
 
     def load_disc(self, nr: int | None, settle_s: float, flavor: str | None = None,
-                  verb: str | None = None) -> LoadResult:
+                  verb: str | None = None, run: RunLine | None = None) -> LoadResult:
         """Place the next disc from the hopper on the tray and close it: "more"
         or "last" by bit 1 once the disc landed, "empty" when the hopper read
         empty (nothing sent). NR is the disc's number (None: `#?`), SETTLE_S
-        LOAD_SETTLE_S; FLAVOR and VERB name the run for a6's next. Step 1 is
+        LOAD_SETTLE_S; FLAVOR, VERB and RUN name the run for a6's next. Step 1 is
         the decision table's a-rows, steps 2-6 the design's "S1.8's steps".
         A disc that hangs (AT+S00) is brought down, or seated again for one
         more PLACE, by the person at the terminal (_freed_by_hand); once it
         landed that is "more": the hopper may be filled again. PLACE is never
         sent again without that person's word. Every other case stops."""
-        self._load_step1(nr, settle_s, flavor, verb)
-        check_point("174", Place("N", nr, flavor, verb), "before the open")
+        self._load_step1(nr, settle_s, flavor, verb, run)
+        check_point("174", Place("N", nr, flavor, verb, run=run), "before the open")
         # 2. open, TRAY_OPEN_OK, bit 3 for BIT3_WAIT_S, then one read
         vrb("  Opening tray...")
         self.open_tray(Place("N", nr))
@@ -4612,7 +4698,7 @@ class NimbieDevice:
             return "empty"
         if interrupted:   # the close rule: the tray goes back in empty before the stop
             self.close_tray(Place("N", nr))
-        check_point("175", Place("N", nr, flavor, verb, where=_HOPPER_EMPTY_WHERE), "after the open, before PLACE; the empty tray closed")
+        check_point("175", Place("N", nr, flavor, verb, where=_HOPPER_EMPTY_WHERE, run=run), "after the open, before PLACE; the empty tray closed")
         landed = self._place(nr, state["raw"])
         hung = landed is None
         more = landed is None or landed["disc_available"]
@@ -4751,7 +4837,8 @@ class NimbieDevice:
                     tell("     Press R (retry the load) or O (the disc is on the tray).")
                 key = key_typed(HANG_POLL_S)
 
-    def _load_step1(self, nr: int | None, settle_s: float, flavor: str | None, verb: str | None) -> None:
+    def _load_step1(self, nr: int | None, settle_s: float, flavor: str | None, verb: str | None,
+                    run: RunLine | None) -> None:
         """`load` step 1, the decision table's a-rows a0 and a3-a7 (a1 and a2,
         the marker's, refused before USB): returns at a4 (closed, nothing seen,
         bit 4 = 0); every other row stops. Closed: bit 5 = 0 held for SETTLE_S
@@ -4765,7 +4852,7 @@ class NimbieDevice:
             if state["tray_out"]:
                 if state["disc_in_tray"]:   # T's next: close-tray, then this run with --use-loaded
                     stop("125", "load", Place("N", nr, next=f"`my-nimbie close-tray`, then "
-                                                         f"`{Place('T', nr, flavor, verb).reread()}`"),
+                                                         f"{Place('T', nr, flavor, verb, run=run).reread()}"),
                          f"tray out with a disc on it ({state['raw']})")
                 stop("126", "load", Place("N", nr, next="look; then `my-nimbie close-tray`"), f"tray out ({state['raw']})")
             now = time.monotonic()
@@ -4955,7 +5042,7 @@ class NimbieDeviceDryRun(NimbieDevice):
         self._tray_out = False
 
     def load_disc(self, nr: int | None, settle_s: float, flavor: str | None = None,
-                  verb: str | None = None) -> LoadResult:
+                  verb: str | None = None, run: RunLine | None = None) -> LoadResult:
         self._load_count += 1
         msg(f"  [DRY-RUN] Would load next disc from hopper (demo disc {self._load_count}/{self._max_demo_discs})")
         return "more" if self._load_count < self._max_demo_discs else "last"
@@ -5306,11 +5393,11 @@ def stop_existing_target(status: BatchStatus, nr: int, dir_name: str, size: str,
     STATUS_FILE, is #NR's at this same folder; else the hint that the number may
     repeat an earlier run's. STATUS_FILE gets the folder first, so the stop it
     records holds it."""
-    run = Place("D", nr, status.flavor, status.mode)
+    run = Place("D", nr, status.flavor, status.mode, run=status.run)
     if recorded is not None and recorded.nr == nr and recorded.disc_target_dir == dir_name:
-        nxt = f"`{run.command(str(nr - 1), '--use-loaded')} --force`: it reads #{nr} again and trashes the folder"
+        nxt = f"{run.again(str(nr - 1), '--use-loaded', '--force')}: it reads #{nr} again and trashes the folder"
     else:
-        nxt = (f"its number may repeat an earlier run's: `{run.command('<K>', '--use-loaded')}`, K the last number "
+        nxt = (f"its number may repeat an earlier run's: {run.again('<K>', '--use-loaded')}, K the last number "
                f"the result file {status.result_file} lists; add `--force` only if '{dir_name}' holds this same disc")
     status.update("target exists", disc_target_dir=dir_name)
     stop("080", "the target folder", Place("D", nr, status.flavor, status.mode, next=nxt),
@@ -6144,10 +6231,12 @@ def _gripper_place(m: Marker | None, state: NimbieState, text: str) -> tuple[Pla
 
 def _last_run(letter: Letter, nr: int | None) -> Place:
     """The Place LETTER of disc NR in STATUS_FILE's last run (`clear_stop` keeps
-    its mode and flavor): its flavor, and its verb `next` or `batch`, else None (`batch`)."""
+    its mode and flavor): its flavor, its verb `next` or `batch`, else None (`batch`),
+    and its command line as typed when the file records it."""
     sf = BatchStatus.read_file()
     mode = sf.get("mode")
-    return Place(letter, nr, sf.get("flavor") or None, mode if mode in ("next", "batch") else None)
+    return Place(letter, nr, sf.get("flavor") or None, mode if mode in ("next", "batch") else None,
+                 run=RunLine.of_file(sf))
 
 
 def _gripper_diag(nimbie: NimbieDevice, when: str) -> None:
@@ -6301,7 +6390,7 @@ def _accept(nimbie: NimbieDevice, m0: Marker | None, state: NimbieState, result_
     assert m.nr is not None
     run = _last_run("N", m.nr)
     msg(f"  the gripper is empty; {where}; to read {n} again, put it on top of the hopper and "
-        f"`{run.command(str(m.nr - 1))}`; else `{run.command(str(m.nr))}`")
+        f"{run.again(str(m.nr - 1))}; else {run.again(str(m.nr))}")
 
 
 def cmd_unmount(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, _args: argparse.Namespace) -> None:
@@ -7581,7 +7670,8 @@ def end_stopped(status: BatchStatus, collector: _CollectorThread | None, e: Base
     if p is not None:
         nr = p.nr if p.nr is not None else status.at_nr
         p = dataclasses.replace(p, nr=nr, flavor=p.flavor if p.flavor is not None else status.flavor,
-                                verb=p.verb if p.verb is not None else status.mode)
+                                verb=p.verb if p.verb is not None else status.mode,
+                                run=p.run if p.run is not None else status.run)
         rec = dataclasses.replace(rec, place=p)
     _STOP = rec  # pyright: ignore[reportConstantRedefinition]
     status.stop_line = f"{rec.code} {p.letter if p else '-'} {p.nr if p else '?'}"
@@ -7728,7 +7818,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
             status.update("loading")
             msg("\n  Loading disc from hopper...")
             dbg("cmd_next: calling nimbie.load_disc()")
-            loaded = nimbie.load_disc(status.at_nr, settle_time, status.flavor, status.mode)
+            loaded = nimbie.load_disc(status.at_nr, settle_time, status.flavor, status.mode, status.run)
             dbg(f"cmd_next: load_disc returned {loaded}")
             if loaded == "empty":   # next's one disc is its first
                 check_point("179", Place("N", where=_HOPPER_EMPTY_WHERE), "after the empty tray closed")
@@ -7953,7 +8043,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
     if not dry_run:
         _rotate_run_files(status_json=status_json)
     status = BatchStatus(flavor, mount_point, target_dir, idx_offset=effective_offset, mode="batch", result_file=result_file,
-                         dry_run=dry_run)
+                         dry_run=dry_run, max_discs=max_discs)
     status.write_result_header()
     batch_status = status
 
@@ -7995,10 +8085,10 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             pre_state = nimbie.read_or_stop()
             dbg(f"cmd_batch: the start's state {pre_state['raw']}")
             if pre_state["tray_out"]:
-                run = Place("N", status.at_nr, status.flavor, "batch")
+                run = Place("N", status.at_nr, status.flavor, "batch", run=status.run)
                 then = "look; then `my-nimbie close-tray`"
                 if pre_state["disc_in_tray"]:
-                    then += f", then `{run.command(str(status.at_nr - 1), '--use-loaded')}`"
+                    then += f", then {run.again(str(status.at_nr - 1), '--use-loaded')}"
                 stop("159", "the batch start", dataclasses.replace(run, next=then),
                      f"tray out{' with a disc on it' if pre_state['disc_in_tray'] else ''} ({pre_state['raw']})")
 
@@ -8083,7 +8173,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             else:
                 status.update("loading", status.disc_nr)
                 msg("  Loading disc from hopper...")
-                loaded = nimbie.load_disc(index_val, settle_time, status.flavor, status.mode)
+                loaded = nimbie.load_disc(index_val, settle_time, status.flavor, status.mode, status.run)
                 if loaded == "empty":
                     if status.disc_nr == 1:   # the run's first disc: nothing was read
                         check_point("189", Place("N", where=_HOPPER_EMPTY_WHERE), "after the empty tray closed")
@@ -12003,7 +12093,7 @@ class TestTableA(_EjectRun):
          "a disc is in the drive: bit 3 reads 1 with the tray closed (010100000)", None),
         ("a6/load", "tray out, a disc on it", "010100000", "out", False, None, "125",
          "stopped at load: nothing moved, nothing in hand; tray out with a disc on it (010101000); next: "
-         "`my-nimbie close-tray`, then `my-nimbie batch <flavor> --use-loaded --offset <its number - 1>`", None),
+         "`my-nimbie close-tray`, then `my-nimbie batch <flavor> --offset <its number - 1> --use-loaded`", None),
         ("a7/load", "tray out, empty", "010000000", "out", False, None, "126",
          "stopped at load: nothing moved, nothing in hand; tray out (010001000); next: look; then "
          "`my-nimbie close-tray`", None),
@@ -12913,7 +13003,7 @@ class TestHangingDisc(_LoadRun):
     def test_x_a_choice_is_a_dash_each_and_a_command_stays_whole(self) -> None:
         rec = Stop("188", "the stop request", 130, "MainThread", Place("D", 12, verb="batch"), "")
         self.assertEqual(rec.screen().splitlines()[1:], [
-            "  How to go on:", f"    - `{Place('D', 12, verb='batch').reread()}` reads it again",
+            "  How to go on:", f"    - {Place('D', 12, verb='batch').reread()} reads it again",
             "    - Or `my-nimbie reject go`: below the Nimbie, recorded UNVERIFIED"])
         self.assertEqual(split_parts("a; `b; c` (d; e); f"), ["a", "`b; c` (d; e)", "f"])
 
@@ -15281,6 +15371,60 @@ class TestUsbErrorStops(unittest.TestCase):
         self.assertEqual(_read_lines(os.path.join(s, "blocked")), self.BL_ASK)
 
 
+class TestRunLine(unittest.TestCase):
+    """A next types the run's own command line again, at another disc: in v2.6
+    every next re-typed `my-nimbie <verb> <flavor>` only, so a run's `-t`,
+    `--max` or `--config` was lost, and its `cli=` was a plain join that no
+    shell splits back."""
+
+    BATCH: Final = ("my-nimbie", "batch", "readdvd", "--offset", "205", "--max", "5")
+
+    def test_a_last_disc_of_max_says_nothing_more(self) -> None:
+        run = RunLine(self.BATCH, 206, 5)
+        self.assertEqual(run.command("209"), "my-nimbie batch readdvd --offset 209 --max 1")
+        self.assertIsNone(run.command("210"))
+        self.assertEqual(run.command("<K>", "--use-loaded"),
+                         "my-nimbie batch readdvd --offset <K> --max <discs left> --use-loaded")
+        line = Place("N", 211, "readdvd", "batch", run=run).next_text()
+        self.assertEqual(line, f"{FIX_FIRST}nothing more: the run's `--max 5` ended at #210")
+        line = Place("N", 211, "readdvd", "batch", run=RunLine(self.BATCH[:5], 206, 5)).next_text()
+        self.assertEqual(line, f"{FIX_FIRST}nothing more: the run's `max_discs = 5` (config) ended at #210")
+
+    def test_b_equals_form_is_stripped(self) -> None:
+        run = RunLine(("my-nimbie", "batch", "--max=5", "--offset=205", "-t", "/x", "--force", "--use-loaded"), 206, 5)
+        self.assertEqual(run.command("206", "--use-loaded"), "my-nimbie batch -t /x --offset 206 --max 4 --use-loaded")
+
+    def test_c_v2_6_cli_with_an_apostrophe(self) -> None:
+        sf = {"cli": "my-nimbie batch -t /Volumes/RIP/Kid's", "idx_offset": "205"}
+        self.assertIsNone(RunLine.of_file(sf))
+        self.assertIsNone(RunLine.of_file({**sf, "max_discs": "0"}))   # shlex.split's ValueError
+        argv = ("my-nimbie", "batch", "-t", "/Volumes/RIP/Kid's")
+        run = RunLine.of_file({"cli": shlex.join(argv), "idx_offset": "205", "max_discs": "0"})
+        self.assertEqual(run, RunLine(argv, 206, 0))
+        self.assertIsNone(RunLine.of_file({"cli": "sh -c x", "max_discs": "0"}))   # __post_init__'s ValueError
+
+    def test_d_v2_6_cli_with_a_space(self) -> None:
+        self.assertIsNone(RunLine.of_file({"cli": "my-nimbie batch -t /Volumes/RIP/My DVDs", "idx_offset": "205"}))
+        run = RunLine.of_file({"cli": "my-nimbie batch -t '/Volumes/RIP/My DVDs'", "max_discs": "0"})
+        assert run is not None
+        self.assertEqual(run.command("3"), "my-nimbie batch -t '/Volumes/RIP/My DVDs' --offset 3")
+
+    def test_e_next_writes_no_max(self) -> None:
+        s = new_scratch()
+        path = os.path.join(s, "conf")
+        with open(path) as f:
+            text = f.read()
+        with open(path, "w") as f:
+            f.write(re.sub(r"(?m)^    max_discs = .*$", "    max_discs = 5", text))
+        _MarkerRun._tray("out")   # pyright: ignore[reportPrivateUsage]
+        rc, out = TestTrayVerbs._scripted("000100000", "next", "readdvd", "--use-loaded")   # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc, 1, out[-1500:])
+        self.assertIn("ERROR 160 [1]", out)
+        self.assertIn(f"`{shlex.join(['my-nimbie', '--config', path, 'next', 'readdvd'])} --offset 0 --use-loaded`",
+                      out)
+        self.assertNotIn("--max", out)
+
+
 class TestStop(unittest.TestCase):
     """A stop prints last and once, with its code and place, and nothing moves
     after it: in v2.3 an err in a run printed its ERROR line and exited with no
@@ -15331,7 +15475,8 @@ class TestStop(unittest.TestCase):
         s = scratch()
         nimbie = NimbieDevice(ctx="run")
         nimbie.dev = FakeDev()
-        status = BatchStatus("readdvd", os.path.join(s, "mnt"), os.path.join(s, "out"), idx_offset=10, mode="batch")
+        with mock.patch.object(sys, "argv", ["my-nimbie", "batch", "readdvd", "--offset", "10"]):
+            status = BatchStatus("readdvd", os.path.join(s, "mnt"), os.path.join(s, "out"), idx_offset=10, mode="batch")
         status.at_nr = 13
         self._second_thread_stops()
         buf = io.StringIO()
@@ -15571,12 +15716,14 @@ class TestStop(unittest.TestCase):
         self.assertEqual(buf.getvalue(), "")
 
     def _ended(self, place: Place, at_nr: int | None = 13, flavor: str = "readdvd") -> tuple[str, str]:
-        """PLACE's stop ended by end_stopped in a batch of --offset 10 with FLAVOR
+        """PLACE's stop ended by end_stopped in `my-nimbie batch [FLAVOR] --offset 10`
         whose `at_nr` is AT_NR (None: as BatchStatus starts it); `stop=` and the line."""
         import contextlib, io
         from unittest import mock
         s = scratch()
-        status = BatchStatus(flavor, os.path.join(s, "mnt"), os.path.join(s, "out"), idx_offset=10, mode="batch")
+        typed = ["my-nimbie", "batch", *([flavor] if flavor else []), "--offset", "10"]
+        with mock.patch.object(sys, "argv", typed):
+            status = BatchStatus(flavor, os.path.join(s, "mnt"), os.path.join(s, "out"), idx_offset=10, mode="batch")
         if at_nr is not None:
             status.at_nr = at_nr
         buf = io.StringIO()
@@ -15607,10 +15754,36 @@ class TestStop(unittest.TestCase):
         _, line = self._ended(Place("N"), flavor="")
         self.assertIn("then `my-nimbie batch --offset 12`, which starts at #13", line)
         _, line = self._ended(Place("D"), flavor="")
-        self.assertIn("`my-nimbie batch --use-loaded --offset 12` reads it again", line)
+        self.assertIn("`my-nimbie batch --offset 12 --use-loaded` reads it again", line)
         with self.assertRaises(SystemExit):
             with contextlib.redirect_stderr(io.StringIO()):
                 build_parser().parse_args(["batch", "default"])
+
+    def test_u_next_keeps_the_runs_flags(self) -> None:
+        TestUnreadable._ready("1 2 3")   # the reader's $1 is the run's count: #206, #207 and #208   # pyright: ignore[reportPrivateUsage]
+        s = scratch()
+        x = os.path.join(s, "x")
+        os.makedirs(x)
+        rc, out = self._child("empty-after-5", "batch", "--offset", "205", "--max", "5", "-t", x)
+        self.assertEqual(rc, 1, out[-1500:])
+        self.assertEqual(BatchStatus.read_file().get("stop"), "149 D 208", out[-1500:])
+        typed = shlex.join(["my-nimbie", "--config", os.path.join(s, "conf"), "batch", "-t", x])
+        self.assertIn(f"next: `{typed} --offset 207 --max 3 --use-loaded` reads it again", out)
+
+    def test_v_125_next_keeps_the_runs_flags(self) -> None:
+        # 125's next is rendered when load_disc raises it, before end_stopped fills the run in
+        import contextlib, io
+        new_scratch()
+        _MarkerRun._tray("out")   # pyright: ignore[reportPrivateUsage]
+        run = RunLine(("my-nimbie", "batch", "readdvd", "-t", "/x", "--offset", "205"), 206, 0)
+        with FakeClock(), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            d = NimbieDevice(ctx="run")
+            d.dev = IdleDev("010100000")
+            with self.assertRaises(Stopped) as raised:
+                d.load_disc(207, 0, "readdvd", "batch", run)
+        line = raised.exception.stop.line()
+        self.assertEqual(raised.exception.stop.code, "125", line)
+        self.assertIn("`my-nimbie close-tray`, then `my-nimbie batch readdvd -t /x --offset 206 --use-loaded`", line)
 
     def test_m_a_places_own_next_is_the_lines_only_next(self) -> None:
         line = Stop("999", "x", 1, "MainThread", Place("D", 3, next="x"), "").line()
@@ -15853,7 +16026,8 @@ class TestBatchCount(unittest.TestCase):
             self.assertEqual(discs, [], verb)
             self.assertIn(f"ERROR 134 [1]: stopped at load: the tray went out and back in empty, nothing in hand; "
                           f"hopper empty: bit 1 read 0 with the tray open; next: fix what the line names; then "
-                          f"`my-nimbie {verb} --offset 0`, which starts at #1\n", out)
+                          f"`my-nimbie --config {os.path.join(scratch(), 'conf')} {verb} --offset 0`, which starts "
+                          "at #1\n", out)
             self.assertNotIn("nothing moved", out[out.index("ERROR 134"):], verb)
             self.assertNotIn("Processed:", out, verb)
 
@@ -16253,7 +16427,8 @@ class TestExistingTarget(unittest.TestCase):
 
     @staticmethod
     def _force_next(verb: str, nr: int) -> str:
-        return (f"`my-nimbie {verb} readdvd --use-loaded --offset {nr - 1} --force`: "
+        return (f"`my-nimbie --config {os.path.join(scratch(), 'conf')} {verb} readdvd --offset {nr - 1} "
+                "--use-loaded --force`: "
                 f"it reads #{nr} again and trashes the folder")
 
     def _owners_case(self, verb: str) -> str:
@@ -16264,7 +16439,8 @@ class TestExistingTarget(unittest.TestCase):
         rc, out = self._run(verb, "readdvd")
         self.assertEqual(rc, 1, out[-1500:])
         self.assertIn(self._stop_line(1, d) + "its number may repeat an earlier run's: "
-                      f"`my-nimbie {verb} readdvd --use-loaded --offset <K>`, K the last number the result file "
+                      f"`my-nimbie --config {os.path.join(scratch(), 'conf')} {verb} readdvd --offset <K> "
+                      "--use-loaded`, K the last number the result file "
                       f"{DEFAULT_RESULT_FILE} lists; add `--force` only if '{d}' holds this same disc", out)
         return d
 
@@ -17225,8 +17401,10 @@ class TestTrayVerbs(_MarkerRun):
     def test_a_batch_with_the_tray_out_stops_n_and_closes_nothing(self) -> None:
         for bits, text in (("000000000", "tray out (000001000); next: look; then `my-nimbie close-tray`\n"),
                            ("000100000", "tray out with a disc on it (000101000); next: look; then `my-nimbie "
-                            "close-tray`, then `my-nimbie batch readdvd --use-loaded --offset 0`")):
+                            "close-tray`, then `my-nimbie --config {conf} batch readdvd --offset 0 --max 1 "
+                            "--use-loaded`")):
             s = new_scratch()
+            text = text.replace("{conf}", os.path.join(s, "conf"))
             self._tray("out")
             rc, out = self._scripted(bits, "batch", "readdvd", "--max", "1")
             self.assertEqual(rc, 1, out[-1500:])
@@ -17248,8 +17426,8 @@ class TestTrayVerbs(_MarkerRun):
         self.assertEqual(rc, 1, out[-1500:])
         self.assertIn("ERROR 160 [1]: stopped at --use-loaded: #1 on the open tray, nothing held; bit 3 and bit 5 "
                       "read 1 (000101000): the disc is on the open tray; next: `my-nimbie eject go` (front bin, "
-                      "UNVERIFIED); or `my-nimbie close-tray`, then `my-nimbie next readdvd --use-loaded --offset 0`",
-                      out)
+                      f"UNVERIFIED); or `my-nimbie close-tray`, then `my-nimbie --config {os.path.join(s, 'conf')} "
+                      "next readdvd --offset 0 --use-loaded`", out)
         self.assertEqual([x for x in calls(s) if " tray " in x], [], out[-1500:])
 
     def test_d_the_remounts_g_writes_a_hand_marker_and_load_is_refused(self) -> None:
@@ -18297,11 +18475,11 @@ class TestEjectGo(_EjectRun):
 
     def test_k_d_names_reject_go_and_t_eject_go(self) -> None:
         self.assertEqual(Place("D", 7, "readdvd", "next").next_text(),
-                         "`my-nimbie next readdvd --use-loaded --offset 6` reads it again; or `my-nimbie reject go`: "
+                         "`my-nimbie next readdvd --offset 6 --use-loaded` reads it again; or `my-nimbie reject go`: "
                          "below the Nimbie, recorded UNVERIFIED")
         self.assertEqual(Place("T", 7, "readdvd", "next").next_text(),
                          "`my-nimbie eject go` (front bin, UNVERIFIED); or `my-nimbie close-tray`, then "
-                         "`my-nimbie next readdvd --use-loaded --offset 6`")
+                         "`my-nimbie next readdvd --offset 6 --use-loaded`")
 
     def test_j_no_text_names_plain_reject(self) -> None:
         import inspect
