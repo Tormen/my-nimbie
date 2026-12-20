@@ -594,9 +594,9 @@ command on a machine: "Upgrading from 2.3".
 
 ### Ctrl-C and other signals
 
-Ctrl-C finishes the motion in progress, then stops (rc 130); its line can come up
-to 125 s late, during PLACE's USB read; run under nohup or tmux. This holds for SIGINT,
-SIGTERM and SIGHUP in every verb that moves (a SIGHUP ignored at the start, as under
+Ctrl-C finishes the motion in progress, then stops (rc 130); its line (a `WARNING`,
+not an `ERROR`) can come up to 125 s late, during PLACE's USB read; run under nohup
+or tmux. This holds for SIGINT, SIGTERM and SIGHUP in every verb that moves (a SIGHUP ignored at the start, as under
 nohup, stays ignored; on a SIGHUP the output goes on into the log file of `-L`, else
 nowhere); the run writes `stop requested: finishing <what>` at once and stops at
 its next check point: before its first motion and after its last, between the
@@ -607,7 +607,7 @@ Ctrl-C (or `my-nimbie cancel`, which sends SIGINT to the run) during a read
 ends the reader and leaves the disc in the closed drive: the reader runs in its
 own session, so the signal reaches only the run, which sends SIGTERM to the
 reader's process group, and SIGKILL 10 s later if any of it still runs. The run
-then stops with `ERROR 079 [130]: stopped at the read`; the disc is not rejected.
+then stops with `WARNING 079 [130]: stopped at the read`; the disc is not rejected.
 While the reader runs, a second Ctrl-C does not cut that short.
 
 ### Where the disc is, and what comes next
@@ -701,7 +701,7 @@ With a person at the terminal (stdin is one, the run in its foreground) `load`, 
 
 After either the discs taken out can go back into the hopper. PLACE is never repeated without
 `R`, and a key pressed before the question is dropped. A tray that closes under the hanging disc
-stops M with ERROR 218, Ctrl-C with ERROR 219 (rc 130), the marker kept.
+stops M with ERROR 218, Ctrl-C with WARNING 219 (rc 130), the marker kept.
 
 **The next start asks.** Under the marker a hang left, `load`, `next` and `batch` at a terminal
 look first: with no disc on the tray, in the drive (`drutil status`) or in the gripper they

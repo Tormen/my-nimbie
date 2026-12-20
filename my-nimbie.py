@@ -130,11 +130,12 @@ class Place:
             return f"`my-nimbie eject go` (front bin, UNVERIFIED); or `my-nimbie close-tray`, then `{self.reread()}`"
         assert self.letter == "N", self.letter
         if self.verb is None:
-            return "fix what the line names; then the command again"
-        return f"fix what the line names; then `{self.command('--offset', self._m())}`, which starts at {self._n()}"
+            return f"{FIX_FIRST}the command again"
+        return f"{FIX_FIRST}`{self.command('--offset', self._m())}`, which starts at {self._n()}"
 
 
 STOP_WIDTH: Final = 100   # columns of a stop on the screen
+FIX_FIRST: Final = "fix what the line names; then "   # N's next opens with it; a stop asked for names no fault
 
 
 def wrap_kept(text: str, width: int, first: str, rest: str) -> list[str]:
@@ -190,6 +191,19 @@ class Stop:
     place: Place | None
     evidence: str
 
+    def word(self) -> str:
+        """What the stop is called: WARNING for one a signal asked for (Ctrl-C,
+        `my-nimbie cancel`: rc 130), ERROR for every other."""
+        return "WARNING" if self.rc == 130 else "ERROR"
+
+    def next_text(self) -> str:
+        """The place's next beside the marker file as it is now; a stop asked
+        for leaves nothing to fix first."""
+        if self.place is None:
+            return ""
+        text = self.place.next_text(read_marker())
+        return text.removeprefix(FIX_FIRST) if self.rc == 130 else text
+
     def line(self) -> str:
         """The stop line: TEXT with no place, else `stopped at <text>: <where>;
         <evidence>; next: <next>` (evidence and next only when there are any),
@@ -199,18 +213,18 @@ class Stop:
         parts = [f"stopped at {self.text}: {self.place.where_text()}"]
         if self.evidence:
             parts.append(self.evidence)
-        nxt = self.place.next_text(read_marker())
+        nxt = self.next_text()
         if nxt:
             parts.append(f"next: {nxt}")
         return "; ".join(parts)
 
     def screen(self) -> str:
         """The stop as a person reads it, no line over STOP_WIDTH columns:
-        `ERROR <code> [<rc>]: stopped at <text>: <where>`, what is known below
+        `ERROR <code> [<rc>]: stopped at <text>: <where>` (word), what is known below
         it, a dash each, then the next: numbered steps, or a dash each when it
         offers a choice (a part opens with "or "). With no place: TEXT, its own
         lines kept."""
-        head = f"ERROR {self.code} [{self.rc}]: "
+        head = f"{self.word()} {self.code} [{self.rc}]: "
         if self.place is None:
             first, *rest = self.text.split("\n")
             lines = wrap_kept(head + first, STOP_WIDTH, "  ", "    ")
@@ -222,7 +236,7 @@ class Stop:
         lines = wrap_kept(f"{head}stopped at {self.text}: {where}", STOP_WIDTH, "  ", "    ")
         for part in known + split_parts(self.evidence):
             lines += wrap_kept(part, STOP_WIDTH, "    - ", "      ")
-        lines += next_lines(self.place.next_text(read_marker()))
+        lines += next_lines(self.next_text())
         return "\n".join(lines)
 
 
@@ -259,7 +273,7 @@ _SKIP_DISCONNECT = False           # a status collector may still read: main clo
 def err(code: str, text: str = "", rc: int = 1, place: Place | None = None, evidence: str = "", *,
         raised: bool = False) -> NoReturn:
     """The one error exit: records the stop in _STOP, then `ERROR <code> [<rc>]:
-    <line>` on stderr and raises Stopped (exit rc). The code is unique per call,
+    <line>` (WARNING for rc 130, Stop.word) on stderr and raises Stopped (exit rc). The code is unique per call,
     so grepping it lands on the line that failed. Off the main thread it records
     (no place, and only the first stop) and ends that thread silently; inside a
     run (_IN_RUN) it records and leaves the printing to end_stopped. An earlier
@@ -9416,7 +9430,7 @@ def stop_checked(rec: Stop) -> str:
     lost = [x for x in words(rec.line()) - words(screen) if x not in ("next:", "then")]
     if wide or lost:
         return f"  STOP {rec.code} PRINTED WRONG: too wide {wide}, words lost {lost}"
-    return f"  ERROR {rec.code} [{rec.rc}]: {rec.line()}"
+    return f"  {rec.word()} {rec.code} [{rec.rc}]: {rec.line()}"
 
 
 def run_child_case(name: str, argv: list[str]) -> NoReturn:
@@ -12139,7 +12153,7 @@ class TestHangingDisc(_LoadRun):
             rc, out = self._load(dev)
         flat = self._flat(out)
         self.assertEqual(rc, 130, out)
-        self.assertIn("ERROR 219 [130]: stopped at the stop request: #? may be in the mechanism", flat)
+        self.assertIn("WARNING 219 [130]: stopped at the stop request: #? may be in the mechanism", flat)
         self.assertIn("never push, the disc would fall into the machine", flat)
         self.assertNotIn("Traceback", out)
         self.assertIsInstance(read_marker(), Marker)
@@ -12367,7 +12381,7 @@ class TestHangingDisc(_LoadRun):
         with self._keys(lambda: os.kill(os.getpid(), signal.SIGINT)):
             rc, out = self._load(self._seated())
         self.assertEqual(rc, 130, out)
-        self.assertIn("ERROR 220 [130]", out)
+        self.assertIn("WARNING 220 [130]", out)
         self.assertEqual(self._content(), line)
         self.assertEqual(self._places(), 0, out)
 
@@ -12417,7 +12431,7 @@ class TestHangingDisc(_LoadRun):
         rec = Stop("219", "the stop request", 130, "MainThread", Place("M", 372, next=HANG_NEXT),
                    "INTERRUPTED: SIGINT while the disc hung in the hopper")
         lines = rec.screen().splitlines()
-        self.assertEqual(lines[:5], ["  ERROR 219 [130]: stopped at the stop request: #372 may be in the mechanism",
+        self.assertEqual(lines[:5], ["  WARNING 219 [130]: stopped at the stop request: #372 may be in the mechanism",
                                      "    - a marker, if any, is kept",
                                      "    - INTERRUPTED: SIGINT while the disc hung in the hopper",
                                      "  How to go on:",
@@ -12426,6 +12440,21 @@ class TestHangingDisc(_LoadRun):
         self.assertEqual([x[4:6] for x in lines if re.match(r"    [0-9]\.", x)], ["1.", "2.", "3.", "4."], lines)
         self.assertLessEqual(max(len(x) for x in lines), 100, lines)
         self.assertNotIn("PRINTED WRONG", stop_checked(rec))
+
+    def test_y_a_stop_asked_for_is_a_warning_with_nothing_to_fix(self) -> None:
+        # the owner's Ctrl-C of 2026-12-20 15:58:38 ended as `ERROR 175 [130]`, its first step "Fix what the line names"
+        place = Place("N", 378, "readdvd", "batch")
+        rec = Stop("175", "the stop request", 130, "MainThread", place,
+                   "INTERRUPTED: SIGINT after the open, before PLACE; the empty tray closed")
+        self.assertEqual(rec.screen().splitlines(), [
+            "  WARNING 175 [130]: stopped at the stop request: nothing moved, nothing in hand",
+            "    - INTERRUPTED: SIGINT after the open, before PLACE",
+            "    - the empty tray closed",
+            "  How to go on:",
+            "    - `my-nimbie batch readdvd --offset 377`, which starts at #378"])
+        failed = dataclasses.replace(rec, rc=1).screen().splitlines()   # a stop nobody asked for
+        self.assertTrue(failed[0].startswith("  ERROR 175 [1]: "), failed)
+        self.assertEqual(failed[4], "    1. Fix what the line names", failed)
 
     def test_x_a_choice_is_a_dash_each_and_a_command_stays_whole(self) -> None:
         rec = Stop("188", "the stop request", 130, "MainThread", Place("D", 12, verb="batch"), "")
@@ -14894,7 +14923,7 @@ class TestStop(unittest.TestCase):
             rc, out = self._child("exit130", "-L", log, verb)
             self.assertEqual(rc, 130, out)
             self.assertEqual(self._lines(log)[-1],
-                             "ERROR 073 [130]: stopped at a signal: #1 may be in the mechanism; a marker, if any, "
+                             "WARNING 073 [130]: stopped at a signal: #1 may be in the mechanism; a marker, if any, "
                              f"is kept; no stop was recorded: a signal ended the run; next: "
                              f"{Place('M', 1).next_text(read_marker())}", out)
             self.assertEqual(BatchStatus.read_file().get("stop"), "073 M 1", out)
@@ -15374,7 +15403,7 @@ class TestFrontBin(unittest.TestCase):
         self._until_full(child, 1)
         os.kill(child.pid, signal.SIGINT)
         self.assertEqual(child.wait(timeout=30), 130, child_output(scratch()))
-        self.assertIn("ERROR 222 [130]: stopped at the stop request: nothing moved, nothing in hand",
+        self.assertIn("WARNING 222 [130]: stopped at the stop request: nothing moved, nothing in hand",
                       child_output(scratch()))
         self.assertFalse(os.path.exists(PAUSE_FILE), "the next batch would pause at its start")
 
@@ -15775,7 +15804,7 @@ class TestReaderInterrupt(unittest.TestCase):
             for w in self.MOVES:
                 self.assertNotIn(w, fakedev_log(s)[log0:], f"{verb}: {out[-1500:]}")
             self.assertEqual(rc, 130, f"{verb}: {out[-1500:]}")
-            self.assertIn("ERROR 079 [130]: stopped at the read: #1 in the closed drive, not known to be read; "
+            self.assertIn("WARNING 079 [130]: stopped at the read: #1 in the closed drive, not known to be read; "
                           "INTERRUPTED: a signal ended the reader (rc 143)", out)
             self.assertTrue(_read_lines(DEFAULT_RESULT_FILE)[-1].endswith("  STOPPED 079"), out[-1500:])
 
@@ -15786,7 +15815,7 @@ class TestReaderInterrupt(unittest.TestCase):
         rc, out = self._run(("-L", log, "batch", "--max", "1"), reader, 1)
         lines = [x for x in _read_lines(log) if x.strip()]
         self.assertEqual(rc, 130, out[-1500:])
-        self.assertTrue(lines and lines[-1].strip().startswith("ERROR 079 [130]: stopped at the read"), lines[-5:])
+        self.assertTrue(lines and lines[-1].strip().startswith("WARNING 079 [130]: stopped at the read"), lines[-5:])
         self.assertNotIn("Traceback", "\n".join(lines))
 
     def test_b_two_signals_leave_no_reader_behind(self) -> None:
@@ -15890,7 +15919,7 @@ class TestStopRequest(_LoadRun):
         self.assertEqual(rc, 130, out)
         self._finished_the_landing()
         self.assertIn("stop requested: finishing PLACE_DISC", out)
-        self.assertIn("ERROR 176 [130]: stopped at the stop request: #? in the closed drive, not known to be read; "
+        self.assertIn("WARNING 176 [130]: stopped at the stop request: #? in the closed drive, not known to be read; "
                       "INTERRUPTED: SIGINT after the load", out)
 
     def test_b_batch_two_signals_finish_place_then_stop_d(self) -> None:
@@ -15900,7 +15929,7 @@ class TestStopRequest(_LoadRun):
         self.assertEqual(rc, 130, out)
         self._finished_the_landing()
         self.assertEqual(out.count("stop requested"), 1, out)
-        self.assertIn("ERROR 188 [130]: stopped at the stop request: #1 in the closed drive, not known to be read; "
+        self.assertIn("WARNING 188 [130]: stopped at the stop request: #1 in the closed drive, not known to be read; "
                       "INTERRUPTED: SIGINT during the wait for the mount", out)
         self.assertIn("stop=188 D 1", _read_lines(STATUS_FILE))
 
@@ -15919,7 +15948,7 @@ class TestStopRequest(_LoadRun):
         out = child_output(scratch())
         lines = _read_lines(log)
         self.assertEqual(rc, 130, out)
-        self.assertTrue(any(x.strip().startswith("ERROR 176 [130]: stopped at the stop request") for x in lines),
+        self.assertTrue(any(x.strip().startswith("WARNING 176 [130]: stopped at the stop request") for x in lines),
                         lines[-5:])
         self.assertTrue(any("stop requested: finishing PLACE_DISC" in x for x in lines), lines[-5:])
         self.assertNotIn("ERROR 176", out)   # the terminal hung up: nothing after the SIGHUP goes there
@@ -15980,7 +16009,7 @@ class TestStopRequest(_LoadRun):
         child = self._stopped("plain", "batch", "--max", "1")
         rc, out = self._paused(child, lambda: "paused" in BatchStatus.read_file().get("state", ""))
         self.assertEqual(rc, 130, out)
-        self.assertIn("ERROR 187 [130]: stopped at the stop request: nothing moved, nothing in hand; "
+        self.assertIn("WARNING 187 [130]: stopped at the stop request: nothing moved, nothing in hand; "
                       "INTERRUPTED: SIGINT while paused before the next load", out)
 
     def test_h_a_next_paused_on_error_stops_d_at_one_signal(self) -> None:
@@ -15988,7 +16017,7 @@ class TestStopRequest(_LoadRun):
         child = self._stopped("mounted", "next", "--pause-on-err")
         rc, out = self._paused(child, lambda: "PAUSED" in BatchStatus.read_file().get("state", ""))
         self.assertEqual(rc, 130, out)
-        self.assertIn("ERROR 185 [130]: stopped at the stop request: #1 in the closed drive, not known to be read; "
+        self.assertIn("WARNING 185 [130]: stopped at the stop request: #1 in the closed drive, not known to be read; "
                       "INTERRUPTED: SIGINT while paused on the failed read", out)
 
     def test_i_sign_and_reset_finishes_06_then_stops(self) -> None:
@@ -16001,7 +16030,7 @@ class TestStopRequest(_LoadRun):
                 child.wait()
         out = child_output(scratch())
         self.assertEqual((rc, self._writes()), (130, [self._boot(c)[0] for c in (0x04, 0x07, 0x07, 0x06)]), out)
-        self.assertIn("ERROR 204 [130]: stopped at the stop request: nothing moved, nothing in hand; "
+        self.assertIn("WARNING 204 [130]: stopped at the stop request: nothing moved, nothing in hand; "
                       "INTERRUPTED: SIGINT after RESET_DEVICE; next: wait a few seconds, then `my-nimbie status`; "
                       "send nothing else", out)
 
@@ -16021,7 +16050,7 @@ class TestStopRequest(_LoadRun):
         with mock.patch.object(os, "write", write):
             rc, out = self._load(dev)
         self.assertEqual(rc, 130, out)
-        self.assertIn("ERROR 176 [130]: stopped at the stop request", out)
+        self.assertIn("WARNING 176 [130]: stopped at the stop request", out)
         self.assertNotIn("Traceback", out)
 
 
