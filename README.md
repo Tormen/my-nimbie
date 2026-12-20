@@ -531,7 +531,10 @@ every 0.1 s and appends one JSON line per read to `status-log.json`, or the file
 `monitor` read the same file, from its end. Each line holds `ts` (when the read
 returned), `hw` (the four named bits and `raw`, the state string between the braces),
 `batch` (the status file's `state`, `current` and `disc_nr`) and the `progress` line
-at that moment.
+at that moment. A `monitor` left running across runs follows the new run: when the
+file it reads was renamed to `.OLD` (or cut shorter), it says
+`new run: <file> was rotated to .OLD; reading the new one from its start` and goes on
+in the new file.
 
 A line whose `raw` differs from the last one written also holds `changed`, one item
 per differing position, bit N being the Nth character of `raw`, from 0 (the

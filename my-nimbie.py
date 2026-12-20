@@ -411,7 +411,7 @@ import tty
 from array import array
 from collections.abc import Callable, Generator, Iterable, Iterator
 from types import FrameType
-from typing import Any, Final, Literal, NoReturn, Protocol, TypedDict, TypeVar, cast
+from typing import Any, Final, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeVar, cast
 
 def test_mode() -> str:
     """The scratch folder of the test that runs this process, "" outside the
@@ -2444,6 +2444,18 @@ def _status_log_tail(path: str, n: int) -> list[str]:
     except FileNotFoundError:
         return []
     return data.decode("utf-8", "replace").splitlines()[-n:] if n > 0 else []
+
+
+def _status_log_rotated(path: str, f: TextIO) -> bool:
+    """True when F, open on the status log at PATH, no longer reads the file
+    there: a new run's collector renamed it to .OLD and began a new one (another
+    inode), or the file was cut below F's position. False while PATH is missing:
+    the new file is about to come."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return False
+    return st.st_ino != os.fstat(f.fileno()).st_ino or st.st_size < f.tell()
 
 
 class _CollectorThread(threading.Thread):
@@ -9182,10 +9194,11 @@ class TestMonitorBitChange(unittest.TestCase):
     """monitor prints one BIT CHANGE line per changed bit of an entry, with
     the run's phase and progress, and none for an unchanged string."""
 
-    def _monitor(self, script: list[str | Exception], path: str | None = None) -> list[str]:
+    def _monitor(self, script: list[str | Exception], path: str | None = None, rotate: bool = False) -> list[str]:
         """monitor's lines for the snapshots the collector writes over SCRIPT,
         arriving while monitor follows the file: DEFAULT_STATUS_JSON, or PATH
-        as the config's [batch] status_json."""
+        as the config's [batch] status_json. ROTATE: they arrive in a new file,
+        the one monitor followed renamed to .OLD, as a new run's collector does."""
         import contextlib, io
         from unittest import mock
         config = configparser.ConfigParser()
@@ -9207,6 +9220,8 @@ class TestMonitorBitChange(unittest.TestCase):
             calls += 1
             if calls > 1:
                 raise KeyboardInterrupt
+            if rotate:
+                os.rename(log, log + ".OLD")
             with open(os.path.join(scratch(), "collected.json")) as src, open(log, "a") as dst:
                 dst.write(src.read())
 
@@ -9220,6 +9235,13 @@ class TestMonitorBitChange(unittest.TestCase):
         if os.path.exists(DEFAULT_STATUS_JSON):
             os.remove(DEFAULT_STATUS_JSON)
         lines = self._monitor([IDLE_STATE, "0010001xx"], os.path.join(scratch(), "elsewhere.json"))
+        self.assertEqual(len([ln for ln in lines if "BIT CHANGE bit 2" in ln]), 1, lines)
+
+    def test_c_follows_a_rotation(self) -> None:
+        # v2.6 read the renamed .OLD for ever, and printed nothing of the new run
+        lines = self._monitor([IDLE_STATE, "0010001xx"], rotate=True)
+        said = [ln for ln in lines if "new run:" in ln]
+        self.assertEqual(said, [f"  new run: {DEFAULT_STATUS_JSON} was rotated to .OLD; reading the new one from its start"])
         self.assertEqual(len([ln for ln in lines if "BIT CHANGE bit 2" in ln]), 1, lines)
 
     def test_a_change_prints_one_marked_line(self) -> None:
@@ -18820,41 +18842,54 @@ def cmd_monitor(_nimbie: NimbieDevice | None, config: configparser.ConfigParser,
     _prev_phase = None
     _prev_disc_nr = None
     _print_status_block()   # show current status before live stream begins
+    _f = open(status_json)
     try:
-        with open(status_json) as _f:
-            _f.seek(0, 2)  # seek to end
-            while True:
-                line = _f.readline()
-                if line:
-                    line = line.strip()
-                    if line:
-                        try:
-                            entry = _json.loads(line)
-                            batch = entry.get("batch", {})
-                            phase = batch.get("phase", "") if batch else ""
-                            disc_nr = batch.get("disc_nr") if batch else None
-
-                            # Print status block when disc_nr changes (new disc started)
-                            if disc_nr is not None and disc_nr != _prev_disc_nr:
-                                if _prev_disc_nr is not None:
-                                    _print_status_block()
-                                _prev_disc_nr = disc_nr
-
-                            # Print blank separator when phase changes within same disc
-                            if phase and phase != _prev_phase:
-                                if _prev_phase is not None and disc_nr == _prev_disc_nr:
-                                    msg("")
-                                _prev_phase = phase
-
-                            msg(_fmt(entry))
-                            for change in _fmt_bit_change_lines(entry):
-                                msg(change)
-                        except _json.JSONDecodeError:
-                            msg(f"  (unparseable: {line[:80]})")
-                else:
+        _f.seek(0, 2)  # seek to end
+        while True:
+            line = _f.readline()
+            if not line and _status_log_rotated(status_json, _f):
+                try:
+                    _new = open(status_json)
+                except FileNotFoundError:   # between the rotation and the new file: wait
                     _time.sleep(0.1)
+                    continue
+                _f.close()
+                _f = _new
+                msg(f"  new run: {status_json} was rotated to .OLD; reading the new one from its start")
+                _print_status_block()
+                continue
+            if line:
+                line = line.strip()
+                if line:
+                    try:
+                        entry = _json.loads(line)
+                        batch = entry.get("batch", {})
+                        phase = batch.get("phase", "") if batch else ""
+                        disc_nr = batch.get("disc_nr") if batch else None
+
+                        # Print status block when disc_nr changes (new disc started)
+                        if disc_nr is not None and disc_nr != _prev_disc_nr:
+                            if _prev_disc_nr is not None:
+                                _print_status_block()
+                            _prev_disc_nr = disc_nr
+
+                        # Print blank separator when phase changes within same disc
+                        if phase and phase != _prev_phase:
+                            if _prev_phase is not None and disc_nr == _prev_disc_nr:
+                                msg("")
+                            _prev_phase = phase
+
+                        msg(_fmt(entry))
+                        for change in _fmt_bit_change_lines(entry):
+                            msg(change)
+                    except _json.JSONDecodeError:
+                        msg(f"  (unparseable: {line[:80]})")
+            else:
+                _time.sleep(0.1)
     except (KeyboardInterrupt, SystemExit):
         pass
+    finally:
+        _f.close()
 
     msg("")
     msg("  Monitor stopped.")
