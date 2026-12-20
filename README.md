@@ -1116,6 +1116,22 @@ The disc of run 7 (Maxell M1-369), put back flat and turned by about half.
   closed the bits read `{0000001xx}`, as in an empty machine: only the marker tells.
 - **After this run** the owner took the book out and raised both front feet by 2 to 3 mm.
 
+#### 2026-12-20 11:44  #FROM:the owner, looking at the discs of runs 1 to 8
+
+- **The discs that keep hanging have a rough outer rim** (the edge itself is uneven). The
+  owner's question: does the Nimbie's mechanism cause it, so that every retry makes it
+  worse? Not settled.
+- **Today's loads per disc, in order** (first PLACE of each load): M1-370 hung, hung,
+  landed; M1-371 hung, landed; M1-369 hung, hung; the Intenso landed at its only load.
+- **For it:** the three Maxells account for all five hangs; the cam wheels carry the disc by
+  its rim and turn it 13° to 180° before the drop, so a rough spot can catch there.
+- **Open:** two of the three landed after hanging, so a rough rim does not always hang; and
+  the rim may have come rough from the disc's maker. After run 7 the owner saw no scratches.
+- **What settles it:** the rims of Maxells from the same batch that were never in a Nimbie
+  (rough too: the maker; smooth: the Nimbie), and a smooth spare disc loaded several times
+  with its rim looked at before and after.
+- **Until then** a disc that hung is not loaded again: it is read in a drive by hand.
+
 ### Output bins (owner's report, 2026-12-19 and 2026-12-20)
 
 - **Success (accept) slot:** in front of the machine. The owner places a DVD spindle lid
