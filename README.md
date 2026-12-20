@@ -880,27 +880,37 @@ Packets are `00 00 CMD PARAM 00 00 00 00`; video times are good to about 0.5 s.
 - Bits 0, 2 and 6 never changed (bit 6 always 1). The device stayed on USB throughout
   and ERROR never lit.
 
-#### 2026-12-20 00:27 and 01:10  #FROM:2 filmed v2.4 runs, one Maxell DVD-R each, the same disc both times (PLACE did not land)
+#### 2026-12-20 00:27 to 01:43  #FROM:4 filmed v2.4 one-disc runs: a Maxell DVD+R three times, an Intenso DVD-R once
 
-- **Both runs:** tray out (`{0100011xx}`), then `PLACE_DISC` (`52 01`) answered `OK`, then
-  `AT+S00` after 11.8 s and 11.6 s; `AT+S00` had never been seen after a PLACE before.
-  The disc never reached the tray: `drutil status` read "No Media Inserted" and bit 3
-  stayed 0. ERROR stayed dark; Supply-N rose by 1 per PLACE (209, 210, 211), Supply-E,
-  Pulley-E, Pick-N and Release-N did not change.
-- **The video:** the cam wheels turned the disc in the hopper (about 180° in the first
-  run, about 100° in the second). At about 8 s the disc dropped on one side only and
-  stayed tilted in the hopper. The owner found it under the white cam wheels: in the
-  first run under the two on the LED side, in the second under one front wheel only,
-  held by the rest. Freed by hand both times, lifting the low edge from above.
-- **The state after the reply:** first run `{0000011xx}`: bit 1 read "hopper empty" with
-  the tilted disc still in the hopper. Second run `{1100011xx}`: bit 1 still 1, and
-  **bit 0 read 1**, for the first time in any run, on that one read only (later reads
-  0). What bit 0 means is unknown.
-- **`ACCEPT` afterwards** with the hopper empty answered `AT+S03` both times: the gripper
+| run | disc | PLACE reply | landed |
+|---|---|---|---|
+| 00:27 | Maxell M67 | `OK`, `AT+S00` after 11.8 s | no: tilted in the hopper |
+| 01:10 | Maxell M67 | `OK`, `AT+S00` after 11.6 s | no: tilted in the hopper |
+| 01:24 | Intenso | `OK`, `AT+S07` after 11.5 s | yes, read 4.0 GB, accepted |
+| 01:43 | Maxell M67, taken out and put back before | `OK`, `AT+S07` after 11.5 s | yes |
+
+- **The software was the same in every run:** the same packets in the same order, at the
+  same times to the millisecond (tray out 10.720 s before PLACE, state `{0100011xx}`,
+  34 state reads before the reply). `AT+S00` after a PLACE had never been seen before.
+  The landing is not decided by the disc alone: the same Maxell failed twice and landed.
+- **The video:** the cam wheels turn the disc in the hopper in every run, the landed ones
+  too (about 70° to 180°). About 6 to 8 s into PLACE a landing disc drops evenly (a gap
+  opens all round its rim); a failing one drops on one side only and stays tilted, held
+  under one or two of the three white cam wheels (owner's look). Freed by hand both
+  times, lifting the low edge from above; ERROR stayed dark, the drive read "No Media
+  Inserted", bit 3 stayed 0, Supply-N rose by 1 per PLACE, Supply-E and Pulley-E did not.
+- **The hopper sensor (bit 1) sees how a disc sits, not only whether one is there:** after
+  the first failure it read 0 with the tilted disc still in the hopper, and before the
+  last run it read 0 with the Maxell lying flat in view of the camera, then 1 once the
+  owner took it out and put it back.
+- **Bit 0** read 1 once right after the second failure (`{1100011xx}`, the disc hanging
+  tilted) and for 4 s with the hopper empty while the owner was marking the wheels with a
+  pen (`{1000001xx}`, once `{1100001xx}`); never otherwise. Inference, not proven: a
+  second hopper sensor that sees something above or out of the normal disc position.
+- **The cam wheels** cannot be turned by hand (owner); they move only in a PLACE cycle.
+  Marked with a dot each, they stood at the same angle before and after the 01:43 PLACE.
+- **`ACCEPT` after each failure**, with the hopper empty, answered `AT+S03`: the gripper
   was empty.
-- Inference, not proven: the disc was not held in all three cam wheels' threads, so
-  they let it go unevenly. Whether the disc (warp, rim) or the loading caused it, two
-  runs with one disc cannot tell; a different disc is the next test.
 
 ### Output bins (owner's report, 2026-12-19 and 2026-12-20)
 
@@ -983,7 +993,7 @@ All status responses are ASCII strings prefixed with `"AT+"`:
 | Code | Meaning |
 |------|---------|
 | `AT+O` | Operation accepted / success (generic OK) |
-| `AT+S00` | No disc on the tray: after LIFT, nothing to lift; after PLACE, the disc did not land (2026-12-20, two runs) |
+| `AT+S00` | No disc on the tray: after LIFT, nothing to lift; after PLACE, the disc did not land (it hung tilted in the hopper, 2026-12-20) |
 | `AT+S01` | Error when drive picks up disc (multi-drive EXE context; meaning on NB21 unknown) |
 | `AT+S03` | Dropper/mechanism error (disc already lifted, or mechanism stuck) |
 | `AT+S07` | Disc successfully placed on tray |
