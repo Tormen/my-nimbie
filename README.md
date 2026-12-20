@@ -1033,24 +1033,26 @@ typically 9 characters long inside the braces.
 
 | Bit Position | Name | Description | Confirmed |
 |-------------|------|-------------|-----------|
-| 0 | (unknown) | Purpose unknown | No |
-| 1 | `disc_available` | `1` when discs are in the input hopper, `0` when empty | Yes |
-| 2 | (unknown) | Purpose unknown | No |
-| 3 | `disc_in_tray` | `1` when a disc is sitting on the ejected (open) tray | Yes |
-| 4 | `disc_lifted` | `1` when a disc is held by the gripper mechanism | Yes |
+| 0 | (unknown) | Read `1` only with something above or out of place in the hopper: after a PLACE that did not land (2026-12-20 01:10) and while the owner's hand was in the hopper (01:33:40 to 01:33:44). Inferred, not proven: a second hopper sensor | No |
+| 1 | `disc_available` | `1` when the hopper sensor sees a disc. It depends on how the disc sits: a Maxell visibly in the hopper read `0` until it was taken out and put back (2026-12-20 01:42) | Yes |
+| 2 | (unknown) | Never `1` in 1 803 reads (the tool's log, 2026-12-18 to 2026-12-20) | No |
+| 3 | `disc_in_tray` | `1` when a disc is on the open tray. While the tray opens it reads `1` about 0.7 s before bit 5 does (2026-12-20 01:33:46 and 02:02:57): the sensor sees the disc slide out before the tray is fully out | Yes |
+| 4 | `disc_lifted` | `1` when a disc is held by the gripper mechanism. One read 0.5 s after a tray close started, the tray still out, showed `0`, the next `1` with the tray in (2026-12-20 02:03:22); the disc stayed held | Yes |
 | 5 | `tray_out` | `1` when the drive tray is ejected/open, `0` when closed | Yes |
-| 6 | (unknown) | Often `1` when device is idle | No |
-| 7-8 | (unknown) | Usually `x` (literal character, not binary) | No |
+| 6 | (unknown) | Always `1` in the same 1 803 reads | No |
+| 7-8 | (unknown) | Always `x` (literal character, not binary) | No |
 
-**State string examples:**
+**State string examples** (all read on this machine):
 
-| State | Bits | Meaning |
-|-------|------|---------|
-| `{000000100}` | Idle, no discs | Hopper empty, tray closed, nothing happening |
-| `{010000100}` | Ready | Discs in hopper, tray closed |
-| `{010001100}` | Tray open, discs available | Tray ejected, discs in hopper |
-| `{000101100}` | Disc on open tray | Disc placed, tray still open |
-| `{000010100}` | Disc lifted | Gripper holding a disc |
+| State | Meaning |
+|-------|---------|
+| `{0000001xx}` | Nothing in the machine, tray closed |
+| `{0100001xx}` | A disc in the hopper, tray closed |
+| `{0100011xx}` | A disc in the hopper, tray out (before PLACE) |
+| `{0001011xx}` | A disc on the open tray, hopper empty (after a PLACE that landed) |
+| `{0000011xx}` | Tray out, nothing on it, hopper sensor empty (also after a PLACE that did not land: the disc hangs tilted in the hopper) |
+| `{0000111xx}` | A disc lifted, tray out |
+| `{0000101xx}` | A disc lifted, tray closed (before ACCEPT or REJECT) |
 
 **Critical limitation:** The Nimbie state bits **cannot detect a disc inside a closed
 drive**. When the tray is closed with a disc loaded, `disc_in_tray` reads `0`. This
