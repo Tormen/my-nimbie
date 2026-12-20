@@ -9194,12 +9194,14 @@ class TestMonitorBitChange(unittest.TestCase):
     """monitor prints one BIT CHANGE line per changed bit of an entry, with
     the run's phase and progress, and none for an unchanged string."""
 
-    def _monitor(self, script: list[str | Exception], path: str | None = None, rotate: bool = False) -> list[str]:
+    def _monitor(self, script: list[str | Exception], path: str | None = None, rotate: bool = False,
+                 currents: tuple[str, ...] = ()) -> list[str]:
         """monitor's lines for the snapshots the collector writes over SCRIPT,
         arriving while monitor follows the file: DEFAULT_STATUS_JSON, or PATH
         as the config's [batch] status_json. ROTATE: they arrive in a new file,
-        the one monitor followed renamed to .OLD, as a new run's collector does."""
-        import contextlib, io
+        the one monitor followed renamed to .OLD, as a new run's collector does.
+        CURRENTS: the status file's `current` at each snapshot, in turn."""
+        import contextlib, io, json
         from unittest import mock
         config = configparser.ConfigParser()
         if path is not None:
@@ -9209,7 +9211,15 @@ class TestMonitorBitChange(unittest.TestCase):
             f.write("state=reading\ncurrent=reading\ndisc_nr=7\n")
         with open(PROGRESS_FILE, "w") as f:
             f.write("copy 12%\n")
-        _collect_script(script, os.path.join(scratch(), "collected.json"))
+        collected = os.path.join(scratch(), "collected.json")
+        _collect_script(script, collected)
+        if currents:
+            with open(collected) as f:
+                entries = [json.loads(ln) for ln in f if ln.strip()]
+            for entry, current in zip(entries, currents):
+                entry["batch"]["current"] = current
+            with open(collected, "w") as f:
+                f.writelines(json.dumps(e) + "\n" for e in entries)
         os.remove(STATUS_FILE)   # monitor's status block stays out of its lines
         with open(log, "w"):
             pass
@@ -9243,6 +9253,13 @@ class TestMonitorBitChange(unittest.TestCase):
         said = [ln for ln in lines if "new run:" in ln]
         self.assertEqual(said, [f"  new run: {DEFAULT_STATUS_JSON} was rotated to .OLD; reading the new one from its start"])
         self.assertEqual(len([ln for ln in lines if "BIT CHANGE bit 2" in ln]), 1, lines)
+
+    def test_d_blank_line_between_phases(self) -> None:
+        # v2.6 read the batch's `phase`, which no status file writes: never a blank line
+        lines = self._monitor([IDLE_STATE, IDLE_STATE], currents=("loading", "reading"))
+        at = next(i for i, ln in enumerate(lines) if "loading    #7" in ln)
+        self.assertEqual(lines[at + 1], "", lines)
+        self.assertIn("reading    #7", lines[at + 2])
 
     def test_a_change_prints_one_marked_line(self) -> None:
         changes = [ln for ln in self._monitor([IDLE_STATE, "0010001xx"]) if "BIT CHANGE bit" in ln]
@@ -18726,12 +18743,19 @@ def _status_json_time(entry: dict[str, Any]) -> str:
         return ts_raw
 
 
+def _status_json_phase(entry: dict[str, Any]) -> str:
+    """A status-log.json entry's batch phase: the status file's `current`, else
+    its `state` (_write_file's keys); "" for an entry without a batch."""
+    batch: dict[str, Any] = entry.get("batch") or {}
+    return str(batch.get("current") or batch.get("state", ""))
+
+
 def _status_json_where(entry: dict[str, Any]) -> str:
     """A status-log.json entry's batch phase, disc and progress, each after two
     spaces: what the run was doing when the entry was read ("" for none)."""
     batch = entry.get("batch", {})
     if batch:
-        phase = batch.get("current") or batch.get("state", "")   # the status file's keys (_write_file)
+        phase = _status_json_phase(entry)
         disc  = batch.get("disc_nr", "")
         b_str = f"{phase:<10} #{disc}" if disc else f"{phase:<10}"
     else:
@@ -18864,7 +18888,7 @@ def cmd_monitor(_nimbie: NimbieDevice | None, config: configparser.ConfigParser,
                     try:
                         entry = _json.loads(line)
                         batch = entry.get("batch", {})
-                        phase = batch.get("phase", "") if batch else ""
+                        phase = _status_json_phase(entry)
                         disc_nr = batch.get("disc_nr") if batch else None
 
                         # Print status block when disc_nr changes (new disc started)
