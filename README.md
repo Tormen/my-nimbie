@@ -898,6 +898,29 @@ disc.
 
 ### Observations with an empty machine
 
+#### Per safe command: what moves when (hopper, tray and gripper empty)
+
+Summary of the filmed runs below. Nothing in the loader moves for any of them; the
+tray moves only when the tool opens it through `drutil`. Times are seconds after the
+`SEND`, from the packet logs `,archive/hardware-runs-2026-12-18.local/e*_*.out` (run
+`eN`, wall clock 23:14 to 23:28 of 2026-12-18); the LED timeline of each run is the
+`== LEDs` block of its `eN.ana.txt`, beside the motion and sound blocks.
+
+| Command | Reply, and when | What moves | LEDs | Run |
+|---------|-----------------|------------|------|-----|
+| `43 00` GET_STATE | `OK` +0.38 s, state +0.54 s, `AT+O` +0.57 s | nothing | READY dark while the reply waits, relit within 0.1 s of the read | e1, e7 |
+| `49 00` DIAGNOSTICS | `OK` +0.38 s, 8 name/value pairs, `AT+O` +0.93 s (e7) | nothing; counters unchanged (Supply-N 208, Pick-N 183, Release-N 173) | as GET_STATE | e7, e11 |
+| `4a 00` COUNTERS | `AT+E09` +0.38 s | nothing | as GET_STATE | e7 |
+| `47 01` LIFT_DISC | `AT+S10` tray closed, `AT+S00` tray open, +0.4 s (e1); 0.16 s in the 02:03 run | nothing | as GET_STATE | e1, lift |
+| `52 01` PLACE_DISC | `AT+S14` (hopper empty), tray open or closed; read 8 s after the send, so the reply time is not measured | nothing | READY dark from the send for about 7 s, then blinks again (e8's LED block); the reply waits unread | e8 |
+| `52 02` ACCEPT | `AT+S03` +0.4 s | nothing | READY blinks as idle | e10 |
+| `52 03` REJECT | `AT+S03` +0.4 s | nothing | READY blinks as idle | e10 |
+
+Not filmed with nothing in the machine: `47 99` (moved something when scanned on
+2026-03-30), `52 90` (`AT+S14`) and `52 99` (`AT+S03`), all from the scan table above
+("Hidden Commands"), and `3f 00`. They need a filmed run on macado; `47 99` moves the
+cam wheels, so it is the owner's call.
+
 #### 2026-12-20 02:03  #FROM:one filmed LIFT_DISC (47 01) with the tray open and nothing in the machine
 
 The question: can the lifter free a disc that hangs tilted in the hopper after a PLACE
