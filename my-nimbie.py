@@ -4106,11 +4106,25 @@ def drutil_media() -> str:
     stop("127", "drutil status", Place("N"), f"drutil status failed: {why}")
 
 
-def hopper_empty() -> NoReturn:
+# Bit 1 is the hopper's only evidence, and a disc lying flat in the hopper reads 0 as an empty one does
+FLAT_TOO: Final = "a disc lying flat reads 0 too: look"
+
+
+def landed_last(nr: int, raw: str) -> str:
+    """The line after #NR, the disc bit 1 calls the hopper's last; RAW is the
+    state that said so, "" from the dry device, which reads none: no bit named."""
+    if not raw:
+        return f"  #{nr}: [DRY-RUN] the demo hopper is empty after #{nr}"
+    return f"  #{nr}: bit 1 reads 0 ({raw}) after #{nr} landed: the hopper looks empty; {FLAT_TOO}"
+
+
+def hopper_empty(raw: str) -> NoReturn:
     """`load_disc`'s "empty" at a run's first disc or a hand `load`: N, rc 1
-    (later in a batch the run ends, rc 0). The tray went out and back in
-    empty, so the line says so in place of N's "nothing moved"."""
-    stop("134", "load", Place("N", where=_HOPPER_EMPTY_WHERE), "hopper empty: bit 1 read 0 with the tray open")
+    (later in a batch the run ends, rc 0); RAW is the state that said so. The
+    tray went out and back in empty, so the line says so in place of N's
+    "nothing moved"."""
+    stop("134", "load", Place("N", where=_HOPPER_EMPTY_WHERE),
+         f"bit 1 reads 0 ({raw}) with the tray out: the hopper looks empty; {FLAT_TOO}")
 
 
 class DeviceBlocked(Exception):
@@ -4701,7 +4715,7 @@ class NimbieDevice:
         if state["disc_in_tray"]:
             on_tray(state, "after the open")
         if not state["disc_available"]:
-            dbg(f"load_disc: bit 1 reads 0 ({state['raw']}): the hopper is empty")
+            dbg(f"load_disc: bit 1 reads 0 ({state['raw']}): the hopper looks empty")
             self.close_tray(Place("N", nr))
             return Loaded("empty", state["raw"])
         if interrupted:   # the close rule: the tray goes back in empty before the stop
@@ -5900,7 +5914,7 @@ def cmd_load(nimbie: NimbieDevice, config: configparser.ConfigParser, _args: arg
             BatchStatus.clear_stop()
     if loaded.hopper == "empty":
         check_point("177", Place("N", where=_HOPPER_EMPTY_WHERE), "after the empty tray closed")
-        hopper_empty()
+        hopper_empty(loaded.raw)
     check_point("176", Place("D"), "after the load")
 
     if not dry_run:
@@ -7830,7 +7844,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
             dbg(f"cmd_next: load_disc returned {loaded.hopper}")
             if loaded.hopper == "empty":   # next's one disc is its first
                 check_point("179", Place("N", where=_HOPPER_EMPTY_WHERE), "after the empty tray closed")
-                hopper_empty()
+                hopper_empty(loaded.raw)
 
         if not dry_run:
             if not mounted(mount_point):
@@ -7957,7 +7971,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
         if loaded.hopper == "more":
             msg("  The hopper may hold more discs.")   # bit 1 read 1, or a person took some out, or --use-loaded
         else:
-            msg("  Hopper is empty — that was the last disc.")
+            msg(landed_last(index_val, loaded.raw))
 
         joined = stop_collector(_collector_thread)
         raise_recorded()   # a collector's record after the last check point is the run's stop (U)
@@ -8142,11 +8156,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
 
         while True:
             if loaded.hopper != "more":   # "last": the disc just read was the hopper's last by bit 1
-                if dry_run:
-                    msg(f"  #{index_val}: [DRY-RUN] the demo hopper is empty after #{index_val}")
-                else:
-                    msg(f"  #{index_val}: bit 1 reads 0 ({loaded.raw}) after #{index_val} landed: the hopper looks "
-                        "empty; a disc lying flat reads 0 too: look")
+                msg(landed_last(index_val, loaded.raw))
                 why = "the hopper looks empty"
                 break
 
@@ -8195,9 +8205,9 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 if loaded.hopper == "empty":
                     if status.disc_nr == 1:   # the run's first disc: nothing was read
                         check_point("189", Place("N", where=_HOPPER_EMPTY_WHERE), "after the empty tray closed")
-                        hopper_empty()
+                        hopper_empty(loaded.raw)
                     msg(f"  at #{index_val}: bit 1 reads 0 ({loaded.raw}) with the tray out: the hopper looks empty, "
-                        "no disc placed; a disc lying flat reads 0 too: look")
+                        f"no disc placed; {FLAT_TOO}")
                     why = "the hopper looks empty"
                     break
 
@@ -16063,11 +16073,21 @@ class TestBatchCount(unittest.TestCase):
             self.assertEqual(rc, 1, f"{verb}: {out[-800:]}")
             self.assertEqual(discs, [], verb)
             self.assertIn(f"ERROR 134 [1]: stopped at load: the tray went out and back in empty, nothing in hand; "
-                          f"hopper empty: bit 1 read 0 with the tray open; next: fix what the line names; then "
+                          f"bit 1 reads 0 (0000011xx) with the tray out: the hopper looks empty; a disc lying flat "
+                          f"reads 0 too: look; next: fix what the line names; then "
                           f"`my-nimbie --config {os.path.join(scratch(), 'conf')} {verb} --offset 0`, which starts "
                           "at #1\n", out)
             self.assertNotIn("nothing moved", out[out.index("ERROR 134"):], verb)
             self.assertNotIn("Processed:", out, verb)
+
+    def test_g_next_names_bit_1_after_its_last_disc(self) -> None:
+        # v2.6: "Hopper is empty — that was the last disc." from bit 1 alone, which a disc lying flat reads too
+        rc, out, discs = self._batch("drop-args", "next", "--offset", "6")
+        self.assertEqual(rc, 0, out[-800:])
+        self.assertEqual(len(discs), 1, discs)
+        self.assertIn("\n  #7: bit 1 reads 0 (0001011xx) after #7 landed: the hopper looks empty; a disc lying flat "
+                      "reads 0 too: look\n", out)
+        self.assertNotIn("Hopper is empty", out)
 
     def test_d_the_owners_dry_batch_with_max_1_says_1(self) -> None:
         s = scratch()

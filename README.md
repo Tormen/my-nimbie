@@ -495,7 +495,8 @@ hopper reads 0 too, so the line before it names the raw bits and says to look:
 When the load for the next disc finds bit 1 at 0 with the tray out, no disc is
 placed and the line reads `at #209: bit 1 reads 0 (0000011xx) with the tray out:
 the hopper looks empty, no disc placed; ...`. Under `--dry` it reads `#3: [DRY-RUN]
-the demo hopper is empty after #3`.
+the demo hopper is empty after #3`. `next` ends with the same `#208: ... landed` line
+when bit 1 reads 0 after its disc.
 
 A `batch` or `next` that stops on an error ends with the summary, then its stop, last:
 `ERROR <code> [<rc>]: stopped at <what>: <where the disc is>`, what is known, a `-` line
@@ -737,7 +738,8 @@ or `drutil status` shows media: `load` and check-gripper ask it once bit 5 has h
 `load` then opens the tray and polls bit 3 for 5 s (a disc on it: T; bit 4: H).
 With the hopper empty it closes the tray and stops N (ERROR 134, its line naming the
 motion in place of N's where: "stopped at load: the tray went out and back in
-empty, nothing in hand"; later in a batch the run ends, rc 0). Else it writes the
+empty, nothing in hand; bit 1 reads 0 (0000011xx) with the tray out: the hopper looks
+empty; a disc lying flat reads 0 too: look"; later in a batch the run ends, rc 0). Else it writes the
 PLACE marker and sends PLACE once (again only at a person's `R`, below), reading its reply for up to 125 s: `AT+S07`
 (no disc left in the hopper) or `AT+O` (more above it) with the disc on the tray
 removes the marker and closes the tray; `AT+S00` with a person at the terminal starts
