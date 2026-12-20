@@ -648,8 +648,8 @@ With the hopper empty it closes the tray and stops N (ERROR 134, its line naming
 motion in place of N's where: "stopped at load: the tray went out and back in
 empty, nothing in hand"; later in a batch the run ends, rc 0). Else it writes the
 PLACE marker and sends PLACE once, never again, reading its reply for up to 125 s: `AT+S07` with the disc on the tray
-removes the marker and closes the tray; anything else stops M, the marker kept and
-the tray out.
+removes the marker and closes the tray; `AT+S00` with a person at the terminal starts
+the guide below; anything else stops M, the marker kept and the tray out.
 
 `eject go` and `reject go` then poll bit 3 for 5 s (no disc: G, a HAND marker),
 write the LIFT marker and send LIFT. `AT+O` with bit 3 then reading 0 lifted the
@@ -665,6 +665,28 @@ with bit 4 reading 0 and media, and closes only once bit 3 shows the disc on the
 open tray (else G, ERROR 162, a HAND marker).
 
 `open-tray`, `close-tray` and `reset --check-gripper` decide by the marker (below).
+
+### A disc that hangs in the hopper
+
+`AT+S00` to PLACE means the disc did not reach the tray: every time this was filmed, it
+hung on a cam wheel or on the black ring below the wheels. What brings it down:
+
+1. Take out every other disc above it.
+2. **Tray out:** ease the disc's stuck side towards the middle, off the wheel or the
+   ring, then down, until the disc drops flat onto the tray.
+3. **Tray closed** (it closes by itself within minutes): never push, the disc would fall
+   into the machine. Lift it out from above.
+
+With a person at the terminal (stdin is one, the run in its foreground) `load`, `next` and
+`batch` print these steps on stderr and read the state twice a second. Once bit 3 shows the disc on
+the tray they ask for Return, as no sensor shows whether it lies flat or where the hands
+are; Return closes the tray and the run goes on with that disc. The discs taken out can
+then go back into the hopper. A tray that closes under the hanging disc stops M with
+ERROR 218, Ctrl-C with ERROR 219 (rc 130), the marker kept. PLACE is never repeated.
+
+With nobody there (a batch under `nohup` or `&`, a script) the run stops with ERROR 132, whose
+next names the same steps. `status` under that marker says "A disc may hang in the
+hopper, above the OPEN (or CLOSED) tray": the bits read as in an empty machine.
 
 ### The close rule
 
@@ -1115,6 +1137,22 @@ The disc of run 7 (Maxell M1-369), put back flat and turned by about half.
   one at 11:39 with the tray closed, and it fell through into the machine. With the tray
   closed the bits read `{0000001xx}`, as in an empty machine: only the marker tells.
 - **After this run** the owner took the book out and raised both front feet by 2 to 3 mm.
+
+#### 2026-12-20 11:57 to 12:02  #FROM:run 9, one filmed disc (v2.6 `load`, no read), both front feet raised by 2 to 3 mm; evidence in `,archive/hardware-runs-2026-12-20.local/`
+
+Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
+
+- **PLACE:** `OK`, `AT+S00` after 11.4 s, then `{0000011xx}`. The disc hung on the left wheel.
+- **Raising the front did not move the side it hangs on:** left in the five hangs with the
+  left feet not raised, right in the one with them raised (run 8).
+- **Where it hung:** rim 865 px (902 in the hopper), its centre 36 px, about 5 mm, left of
+  where it lay in the hopper.
+- **The owner nudged it down with the tray open,** about 2 min after PLACE: it lay flat on
+  the tray, the bits read `{0001011xx}`. `reset --check-gripper` twice removed the marker
+  and sent nothing.
+- **`eject go` 6 s after `close-tray`** said the drive shows no disc (ERROR 136): `drutil
+  status` still read No Media. 40 s later the same command ejected the disc.
+- **Next** (the owner): the front feet go back down, and rims are looked at before a disc goes in.
 
 #### 2026-12-20 11:44  #FROM:the owner, looking at the discs of runs 1 to 8
 
