@@ -119,7 +119,7 @@ class Place:
             form: UForm = "absent" if self.absent else "bootloader" if self.bootloader else "present"
             return u_look(marker, form, f"; then, with a marker, {CHECK_GRIPPER}; else {again}")
         if self.letter == "D":
-            return f"`{self.reread()}` reads it again; or `my-nimbie eject go`: front bin, recorded UNVERIFIED"
+            return f"`{self.reread()}` reads it again; or `my-nimbie reject go`: below the Nimbie, recorded UNVERIFIED"
         if self.letter == "T":
             return f"`my-nimbie eject go` (front bin, UNVERIFIED); or `my-nimbie close-tray`, then `{self.reread()}`"
         assert self.letter == "N", self.letter
@@ -12675,7 +12675,7 @@ class TestHangingDisc(_LoadRun):
         rec = Stop("188", "the stop request", 130, "MainThread", Place("D", 12, verb="batch"), "")
         self.assertEqual(rec.screen().splitlines()[1:], [
             "  How to go on:", f"    - `{Place('D', 12, verb='batch').reread()}` reads it again",
-            "    - Or `my-nimbie eject go`: front bin, recorded UNVERIFIED"])
+            "    - Or `my-nimbie reject go`: below the Nimbie, recorded UNVERIFIED"])
         self.assertEqual(split_parts("a; `b; c` (d; e); f"), ["a", "`b; c` (d; e)", "f"])
 
 
@@ -17942,10 +17942,10 @@ class TestEjectGo(_EjectRun):
         self.assertIsNone(read_marker())
         self.assertEqual(self._writes().count(self.REJECT_W), 1)
 
-    def test_k_d_and_t_name_eject_go(self) -> None:
+    def test_k_d_names_reject_go_and_t_eject_go(self) -> None:
         self.assertEqual(Place("D", 7, "readdvd", "next").next_text(),
-                         "`my-nimbie next readdvd --use-loaded --offset 6` reads it again; or `my-nimbie eject go`: "
-                         "front bin, recorded UNVERIFIED")
+                         "`my-nimbie next readdvd --use-loaded --offset 6` reads it again; or `my-nimbie reject go`: "
+                         "below the Nimbie, recorded UNVERIFIED")
         self.assertEqual(Place("T", 7, "readdvd", "next").next_text(),
                          "`my-nimbie eject go` (front bin, UNVERIFIED); or `my-nimbie close-tray`, then "
                          "`my-nimbie next readdvd --use-loaded --offset 6`")

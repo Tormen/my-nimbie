@@ -656,7 +656,7 @@ in full, "(hopper empty; if ERROR is lit or flashes: nothing else to send)
 
 | Place | Where | `next:` |
 |-------|-------|---------|
-| D | #N in the closed drive, not known to be read | `my-nimbie <verb> <flavor> --use-loaded --offset <M>` reads it again; or `my-nimbie eject go`: front bin, recorded UNVERIFIED |
+| D | #N in the closed drive, not known to be read | `my-nimbie <verb> <flavor> --use-loaded --offset <M>` reads it again; or `my-nimbie reject go`: below the Nimbie, recorded UNVERIFIED |
 | T | #N on the open tray, nothing held | `my-nimbie eject go` (front bin, UNVERIFIED); or `my-nimbie close-tray`, then `... --use-loaded --offset <M>` |
 | G | #N must be taken out by hand; a HAND marker is kept | take #N off the tray or out of the drive (`my-nimbie open-tray` first), look at the dropper and the cam wheels and take out what you see; then `my-nimbie close-tray` and check-gripper |
 | M | #N may be in the mechanism; a marker, if any, is kept | wait until the time it names while the marker is young; look at the gripper, the dropper and the cam wheels and take out what you see; with the tray out, `my-nimbie close-tray`; then check-gripper |
