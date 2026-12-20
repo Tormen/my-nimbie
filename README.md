@@ -896,35 +896,60 @@ Packets are `00 00 CMD PARAM 00 00 00 00`; video times are good to about 0.5 s.
 - Bits 0, 2 and 6 never changed (bit 6 always 1). The device stayed on USB throughout
   and ERROR never lit.
 
-#### 2026-12-20 00:27 to 01:43  #FROM:4 filmed v2.4 one-disc runs: a Maxell DVD+R three times, an Intenso DVD-R once
+#### 2026-12-20 00:27 to 01:58  #FROM:6 filmed one-disc runs (v2.4; runs 5 and 6 with the v2.5 source, filmed at 1600x1200 with sound); evidence in `,archive/hardware-runs-2026-12-20.local/`
 
 | run | disc | PLACE reply | landed |
 |---|---|---|---|
-| 00:27 | Maxell M67 | `OK`, `AT+S00` after 11.8 s | no: tilted in the hopper |
-| 01:10 | Maxell M67 | `OK`, `AT+S00` after 11.6 s | no: tilted in the hopper |
+| 00:27 | Maxell M1-370 | `OK`, `AT+S00` after 11.8 s | no: tilted in the hopper |
+| 01:10 | Maxell M1-370 | `OK`, `AT+S00` after 11.6 s | no: tilted in the hopper |
 | 01:24 | Intenso | `OK`, `AT+S07` after 11.5 s | yes, read 4.0 GB, accepted |
-| 01:43 | Maxell M67, taken out and put back before | `OK`, `AT+S07` after 11.5 s | yes |
+| 01:43 | Maxell M1-370, taken out and put back before | `OK`, `AT+S07` after 11.5 s | yes, read 3.0 GB, accepted |
+| 01:50 | Maxell M1-371 | `OK`, `AT+S00` after 11.4 s | no: tilted in the hopper |
+| 01:58 | Maxell M1-371, freed and put back about 100° turned | `OK`, `AT+S07` after 11.6 s | yes, read 2.9 GB, accepted |
 
 - **The software was the same in every run:** the same packets in the same order, at the
-  same times to the millisecond (tray out 10.720 s before PLACE, state `{0100011xx}`,
-  34 state reads before the reply). `AT+S00` after a PLACE had never been seen before.
-  The landing is not decided by the disc alone: the same Maxell failed twice and landed.
-- **The video:** the cam wheels turn the disc in the hopper in every run, the landed ones
-  too (about 70° to 180°). About 6 to 8 s into PLACE a landing disc drops evenly (a gap
-  opens all round its rim); a failing one drops on one side only and stays tilted, held
-  under one or two of the three white cam wheels (owner's look). Freed by hand both
-  times, lifting the low edge from above; ERROR stayed dark, the drive read "No Media
-  Inserted", bit 3 stayed 0, Supply-N rose by 1 per PLACE, Supply-E and Pulley-E did not.
+  same times to the millisecond (runs 1 to 3 compared packet by packet: tray out 10.720 s
+  before PLACE, state `{0100011xx}`, 34 state reads before the reply). The landing is not
+  decided by the disc alone: both Maxells failed and landed.
+- **What a PLACE does** (runs 5 and 6, from the sound; t = seconds after PLACE's write,
+  when the motor starts): motor on 0 to 2.5 s with a tick at 2.0 s and a knock at 2.1 to
+  2.5 s; a short burst 2.6 to 3.0 s that turns the disc back about 5°; two clicks at 3.5
+  and 3.7 s; motor on again 4.3 s to 9.7 s, with a second knock at 7.8 to 8.3 s when the
+  disc drops; the reply 1.65 s after the motor stops. Every step came within 0.05 s of
+  the same time in both runs. The cam wheels turn the disc 13° to 180° before the drop.
+- **The failed run parts from the landed one at the first knock**, 5.5 s before the drop:
+  in run 5 the disc moved 2.3 mm sideways toward the left wheel in the camera's view and
+  did not get smaller in the image; in run 6 it moved at most 0.9 mm and got about 1 %
+  smaller (inferred: it stepped down about 2 mm, evenly); in run 3, 0.8 mm. Run 5's disc
+  stayed off-centre until the drop.
+- **How it ends:** in every failure on film (run 5's video, the stills of runs 1 and 2)
+  the side under the two right wheels drops and the disc hangs on the left wheel, its rim
+  over that wheel's dot; a landing disc drops evenly, with a gap all round.
+- **The sound differs too** (one run of each): run 5's first knock was louder (peak
+  −3.5 dBFS against −6.5) and 0.22 s earlier, its drop knock weaker (−7.6 against −3.1);
+  run 6 had two low thumps at 3.9 and 4.07 s that run 5 lacked, with nothing moving in
+  the top view.
+- **Nothing seen before PLACE predicts the result:** the bits read `{0100011xx}` in every
+  run, the disc lay in the same place seen from above (the gap at its right rim 13.3 px
+  against 13.6 px at 1600x1200), and the wheel dots stood at the same angle before every
+  run. How far the disc turns and when it drops do not predict it either.
+- **Inferred, not proven:** when the wheels take the disc over at the first knock, it ends
+  up off-centre toward the left wheel, sits deeper on that wheel's ledge and shallower on
+  the two right ones, so those let go first. Both discs that were put back after a
+  failure landed (runs 4 and 6): that fits a disc property that depends on how the disc
+  is turned (a warp, a burr at the rim, uneven thickness), but nothing here shows one.
+- **After a failure** the bits read `{0000011xx}`: bit 1 went from 1 to 0, bit 3 stayed
+  0. The tilted disc is out of the hopper sensor's view and not on the tray.
 - **The hopper sensor (bit 1) sees how a disc sits, not only whether one is there:** after
-  the first failure it read 0 with the tilted disc still in the hopper, and before the
-  last run it read 0 with the Maxell lying flat in view of the camera, then 1 once the
-  owner took it out and put it back.
+  the first failure it read 0 with the tilted disc still in the hopper, and before run 4
+  it read 0 with the Maxell lying flat in view of the camera, then 1 once the owner took
+  it out and put it back.
 - **Bit 0** read 1 once right after the second failure (`{1100011xx}`, the disc hanging
   tilted) and for 4 s with the hopper empty while the owner was marking the wheels with a
   pen (`{1000001xx}`, once `{1100001xx}`); never otherwise. Inference, not proven: a
   second hopper sensor that sees something above or out of the normal disc position.
 - **The cam wheels** cannot be turned by hand (owner); they move only in a PLACE cycle.
-  Marked with a dot each, they stood at the same angle before and after the 01:43 PLACE.
+  Marked with a dot each, they stood at the same angle before and after every PLACE.
 - **`ACCEPT` after each failure**, with the hopper empty, answered `AT+S03`: the gripper
   was empty.
 
