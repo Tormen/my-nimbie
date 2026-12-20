@@ -1130,7 +1130,8 @@ The disc of run 7 (Maxell M1-369), put back flat and turned by about half.
 - **What settles it:** the rims of Maxells from the same batch that were never in a Nimbie
   (rough too: the maker; smooth: the Nimbie), and a smooth spare disc loaded several times
   with its rim looked at before and after.
-- **Until then** a disc that hung is not loaded again: it is read in a drive by hand.
+- **A disc that blocked goes in again only alone and with a person there** (the owner,
+  2026-12-20), who nudges it down when it does not fall by itself, with the tray seen open.
 
 ### Output bins (owner's report, 2026-12-19 and 2026-12-20)
 
