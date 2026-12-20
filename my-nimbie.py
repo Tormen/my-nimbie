@@ -2819,7 +2819,7 @@ class BatchStatus:
             "",
             "--- my-nimbie batch status ---",
             f"  Flavor:      {self.flavor}",
-            f"  Running:     disc #{self.disc_nr} ({self.current})",
+            f"  Running:     disc {disc_label(self.disc_nr, self.idx_offset)}: {self.current}",
             f"  Accepted:    {self.accepted}",
             f"  Rejected:    {self.rejected}",
             f"  Started:     {self._ts(self.started)}",
@@ -3608,8 +3608,11 @@ OFFSET_HELP: Final = ("offset added to the disc number for {INDEX} (default: 0):
                       "E.g. --offset 209 → first disc is 210, then 211, ...")
 
 
-def build_dir_name(config: configparser.ConfigParser, disc_nr: int, mount_point: str, flavor: str | None, cli_naming: CliNaming) -> str:
+def build_dir_name(config: configparser.ConfigParser, disc_nr: int, mount_point: str | None, flavor: str | None,
+                   cli_naming: CliNaming) -> str:
     """Build the per-disc subdirectory name from [naming] config + CLI overrides.
+    MOUNT_POINT None: no disc is mounted yet, so what only the disc can tell is
+    "<DVD or CD>" and "<DVD title>": a preview, never a folder to create.
 
     cli_naming is a dict with optional keys: prefix, name, postfix, idx_offset, idx_padding.
     """
@@ -3653,6 +3656,8 @@ def build_dir_name(config: configparser.ConfigParser, disc_nr: int, mount_point:
     if needs_media_type or needs_dvd_title:
         if dry_run:
             media_type = "DVD"
+        elif mount_point is None:
+            media_type = "<DVD or CD>"
         else:
             media_type = detect_media_type(mount_point)
 
@@ -3660,6 +3665,8 @@ def build_dir_name(config: configparser.ConfigParser, disc_nr: int, mount_point:
     if needs_dvd_title:
         if dry_run:
             dvd_title = "DISC_TITLE"
+        elif mount_point is None:
+            dvd_title = "<DVD title>"
         elif mount_point in _dvd_title_cache:
             dvd_title = _dvd_title_cache[mount_point]
         else:
@@ -5243,6 +5250,18 @@ def trash_dir(path: str) -> None:
         first = ((r.stderr or r.stdout).strip().splitlines() or [""])[0]
         stop("078", "the old target folder", Place("D"), f"cannot trash '{path}': rc {r.returncode}, {first}")
     dbg(f"trash_dir: {path} is in the Trash")
+
+
+def disc_label(run_nr: str | int, offset: str | int | None) -> str:
+    """The disc a run or its status names: `#384 (7 of this run)`: its number, as
+    its folder and result line carry it, then its place in the run when that is
+    another one. RUN_NR is that place, OFFSET the run's --offset (the status file
+    gives both as text; a place it does not know stays as it is)."""
+    try:
+        nr = int(run_nr) + int(offset or 0)
+    except ValueError:
+        return f"#{run_nr}"
+    return f"#{nr}" + (f" ({run_nr} of this run)" if nr != int(run_nr) else "")
 
 
 def set_aside(dir_name: str) -> str:
@@ -7119,19 +7138,11 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
         # Process died — show crash info, query hardware, and clean up if safe
         mode_label = "my-nimbie batch" if is_batch else "my-nimbie next"
         disc_nr = sf.get('disc_nr', '?')
-        idx_offset = sf.get('idx_offset')
-        index_str = ""
-        if idx_offset is not None:
-            try:
-                index_str = f", index {int(disc_nr) + int(idx_offset)}"
-            except (ValueError, TypeError):
-                pass
-
         cli_str = sf.get('cli', '?')
         msg(f"{ts}  CRASHED — process died during '{sf.get('state', '?')}'")
         msg(f"  Command:     {cli_str}")
         msg(f"  PID:         {sf.get('pid', '?')}")
-        msg(f"  Disc:        #{disc_nr}{index_str}")
+        msg(f"  Disc:        {disc_label(disc_nr, sf.get('idx_offset'))}")
         if sf.get("target_dir"):
             msg(f"  Target dir:  {sf['target_dir']}")
         if sf.get("disc_target_dir"):
@@ -7198,14 +7209,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
 
         # Build "Running:" line with disc number, index, state, and elapsed
         disc_nr = sf.get('disc_nr', '?')
-        idx_offset = sf.get('idx_offset')
-        running_parts = [f"disc #{disc_nr}"]
-        if idx_offset is not None:
-            try:
-                index_val = int(disc_nr) + int(idx_offset)
-                running_parts[0] = f"disc #{disc_nr}, index {index_val}"
-            except (ValueError, TypeError):
-                pass
+        running_parts = [f"disc {disc_label(disc_nr, sf.get('idx_offset'))}"]
         started_str = sf.get("started")
         if started_str:
             try:
@@ -7925,8 +7929,8 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         msg(f"  Live query: kill -USR1 {os.getpid()}")
 
         # Show naming preview
-        preview_dir_name = build_dir_name(config, 1, mount_point, flavor, cli_naming)
-        msg(f"  Dir naming: {preview_dir_name}  (preview for disc #1)")
+        preview_dir_name = build_dir_name(config, 1, mount_point if mounted(mount_point) else None, flavor, cli_naming)
+        msg(f"  Dir naming: {preview_dir_name}  (preview for disc #{1 + (effective_offset or 0)})")
 
         first_disc_use_loaded = use_loaded
         in_front = in_lower = 0   # discs this run dropped there since it was empty
@@ -7958,7 +7962,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 in_lower = 0
 
             msg(f"\n{'=' * 60}")
-            msg(f"  Disc #{status.disc_nr}")
+            msg(f"  Disc {disc_label(status.disc_nr, effective_offset)}")
             msg(f"{'=' * 60}")
 
             # Load — skip if --use-loaded and first disc
@@ -8044,7 +8048,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             answered = ""
             while rc != 0 and (args.pause_on_err or is_pause_cmd):
                 msg(f"\n  COMMAND FAILED (exit code {rc}) — disc kept in drive (--pause-on-err)")
-                msg(f"  Disc #{status.disc_nr} is still mounted at: {mount_point}")
+                msg(f"  Disc #{index_val} is still mounted at: {mount_point}")
                 msg(f"  Output directory: {dir_name}")
                 msg(f"\n  Waiting for command from another terminal:")
                 msg(f"    my-nimbie retry    — re-run the command")
@@ -8091,7 +8095,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             total_elapsed = status.get_disc_total_elapsed()
             cmd_time = BatchStatus.fmt_elapsed(elapsed)
             total_time = BatchStatus.fmt_elapsed(total_elapsed)
-            msg(f"  Disc #{status.disc_nr}: ACCEPTING (command succeeded, "
+            msg(f"  Disc #{index_val}: ACCEPTING (command succeeded, "
                 f"{_format_size(source_size)}, cmd={cmd_time}, total={total_time})")
             try:
                 nimbie.eject_accept(index_val)
@@ -15476,6 +15480,17 @@ class TestBatchCount(unittest.TestCase):
         self.assertIn("    Processed: 2\n", out)
         self.assertIn("    Accepted:  2\n", out)
 
+    def test_e_every_line_names_the_disc_by_its_number(self) -> None:
+        # run 16, 2026-12-20: disc 378's lines said "Disc #1", its folder before it was loaded "378 - CD"
+        rc, out, discs = self._batch("empty-after-2", "batch", "--offset", "377")
+        self.assertEqual(rc, 0, out[-800:])
+        self.assertEqual(re.findall(r"(?m)^  Disc (#.*?)(?:: ACC.*)?$", out),
+                         ["#378 (1 of this run)", "#378", "#379 (2 of this run)", "#379", "#380 (3 of this run)"], out)
+        self.assertIn("  Dir naming: 378 - <DVD or CD>  (preview for disc #378)\n", out)
+        self.assertEqual([x.split("#")[1].split()[0] for x in discs], ["378", "379"])
+        self.assertEqual([disc_label("7", "377"), disc_label(7, 0), disc_label("7", None), disc_label("?", "377")],
+                         ["#384 (7 of this run)", "#7", "#7", "#?"])
+
     def test_c_an_empty_hopper_at_the_first_disc_stops_134_and_names_the_trays_motion(self) -> None:
         for verb in ("batch", "next"):
             rc, out, discs = self._batch("empty", verb)
@@ -18509,11 +18524,6 @@ def cmd_monitor(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser
         if not sf:
             return
         disc_nr   = sf.get("disc_nr", "?")
-        idx_offset = sf.get("idx_offset") or 0
-        try:
-            index_val = f"index {int(disc_nr) + int(idx_offset)}"
-        except (ValueError, TypeError):
-            index_val = ""
         state     = sf.get("current") or sf.get("state", "?")
         accepted  = sf.get("accepted", 0)
         rejected  = sf.get("rejected", 0)
@@ -18521,7 +18531,7 @@ def cmd_monitor(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser
         disc_tgt  = sf.get("disc_target_dir", "")
 
         msg(f"  {'─' * 70}")
-        msg(f"  BATCH STATUS  disc #{disc_nr}" + (f"  ({index_val})" if index_val else "")
+        msg(f"  BATCH STATUS  disc {disc_label(disc_nr, sf.get('idx_offset'))}"
             + f"   phase={state}"
             + f"   ✓ accepted={accepted}  ✗ rejected={rejected}")
         if cli:
