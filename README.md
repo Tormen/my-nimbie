@@ -649,7 +649,8 @@ or `drutil status` shows media: `load` and check-gripper ask it once bit 5 has h
 With the hopper empty it closes the tray and stops N (ERROR 134, its line naming the
 motion in place of N's where: "stopped at load: the tray went out and back in
 empty, nothing in hand"; later in a batch the run ends, rc 0). Else it writes the
-PLACE marker and sends PLACE once (again only at a person's `R`, below), reading its reply for up to 125 s: `AT+S07` with the disc on the tray
+PLACE marker and sends PLACE once (again only at a person's `R`, below), reading its reply for up to 125 s: `AT+S07`
+(no disc left in the hopper) or `AT+O` (more above it) with the disc on the tray
 removes the marker and closes the tray; `AT+S00` with a person at the terminal starts
 the guide below; anything else stops M, the marker kept and the tray out.
 
@@ -1170,6 +1171,17 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
   status` still read No Media. 40 s later the same command ejected the disc.
 - **Next** (the owner): the front feet go back down, and rims are looked at before a disc goes in.
 
+#### 2026-12-20 15:24  #FROM:run 14, a filmed `batch readdvd` with 18 discs (M1-373 to M1-390) in the hopper; evidence in `,archive/hardware-runs-2026-12-20.local/`
+
+- **PLACE answers `AT+O` when the disc lands and more are left in the hopper:** M1-373, after
+  11.6 s, then `{1101011xx}` (bit 3: a disc on the tray). The owner heard it fall; the film has
+  one loud knock about 3 s before the reply, and the stack stays flat.
+- **Each of the 5 `AT+S07` of this day** came with the last disc, `{0001011xx}` after it. So
+  `AT+S07` seems to say "placed, the hopper is empty now" (inferred). The vendor's program takes
+  both replies as landed.
+- **my-nimbie up to then took `AT+O` for a hang** (ERROR 132): no batch of more than one disc
+  could pass its first load. Fixed: both replies count, if bit 3 then reads 1 and bit 4 reads 0.
+
 #### 2026-12-20 15:15 to 15:22  #FROM:run 13, a filmed `batch readdvd` of M1-372 alone (v2.7 plus R / O and the question at the start); evidence in `,archive/hardware-runs-2026-12-20.local/`
 
 - **M1-372 hung again, alone in the hopper and pressed into place three times:** PLACE answered
@@ -1266,7 +1278,7 @@ known command uses more than 2.
 | `0x47` | `0x01` | `LIFT_DISC` | Lift disc from open tray with gripper | `"AT+O"` / `"AT+S00"` / `"AT+S03"` |
 | `0x49` | `0x00` | `DIAGNOSTICS` | Read internal timers and counters | `"OK"`, name/value pairs, `"AT+O"` |
 | `0x4A` | `0x00` | `COUNTERS` | Read pick/release counters | name/value pairs or `"AT+E09"` |
-| `0x52` | `0x01` | `PLACE_DISC` | Drop disc from hopper onto open tray | `"OK"`, then `"AT+S07"` |
+| `0x52` | `0x01` | `PLACE_DISC` | Drop disc from hopper onto open tray | `"OK"`, then `"AT+S07"` (the last disc) or `"AT+O"` (more in the hopper) |
 | `0x52` | `0x02` | `ACCEPT` | Drop lifted disc into accept (done) pile | `"AT+O"` |
 | `0x52` | `0x03` | `REJECT` | Drop lifted disc into reject pile | `"AT+O"` |
 
@@ -1302,7 +1314,7 @@ All status responses are ASCII strings prefixed with `"AT+"`:
 | `AT+S00` | No disc on the tray: after LIFT, nothing to lift; after PLACE, the disc did not land (it hung tilted in the hopper, or lay on the black ring below the wheels, 2026-12-20) |
 | `AT+S01` | Error when drive picks up disc (tested only by BSUtility's dual-drive thread; meaning on NB21 unknown) |
 | `AT+S03` | Dropper/mechanism error (disc already lifted, or mechanism stuck) |
-| `AT+S07` | Disc successfully placed on tray |
+| `AT+S07` | Disc successfully placed on tray; every one so far came with the hopper empty after it. With discs left PLACE answered `AT+O` (2026-12-20 15:24) |
 | `AT+S08` | Output bin not attached properly (tested only by BSUtility's dual-drive thread; meaning on NB21 unknown) |
 | `AT+S10` | Tray is in the wrong state (e.g. tray closed when place_disc needs it open) |
 | `AT+S12` | Tray already has a disc |
@@ -1311,7 +1323,7 @@ All status responses are ASCII strings prefixed with `"AT+"`:
 
 **Important:** a mechanical operation (`PLACE_DISC`, `LIFT_DISC`, `ACCEPT`,
 `REJECT`) answers `OK` first, then one `AT+` reply once the mechanism completes:
-`AT+S07` for a PLACE that landed (about 12.6 s later), `AT+O` for an ACCEPT that
+`AT+S07` or `AT+O` for a PLACE that landed (about 12 s later), `AT+O` for an ACCEPT that
 dropped a disc, an `AT+Sxx` or `AT+Exx` for a failure. For `GET_STATE`, `AT+O`
 follows the state string.
 

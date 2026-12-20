@@ -682,7 +682,7 @@ def check_write(ep: int, pkt: bytes | bytearray, ctx: Ctx) -> None:
 
 # AT+ response codes
 AT_OK          = "AT+O"         # operation success
-AT_PLACED      = "AT+S07"       # disc placed on tray
+AT_PLACED      = "AT+S07"       # disc placed on tray, the hopper empty after it
 AT_NO_DISC     = "AT+S00"       # no disc in tray
 AT_DROPPER_ERR = "AT+S03"       # mechanism stuck or disc already lifted
 AT_TRAY_WRONG  = "AT+S10"       # tray in wrong state
@@ -4502,8 +4502,9 @@ class NimbieDevice:
         vrb("  Placing disc from hopper...")
         packets = self.motion(CMD_PLACE_DISC, PLACE_YOUNG_S, "PLACE_DISC")
         reply = rule_r(packets)
-        # 4. S07: the disc landed when bit 3 reads 1 and bit 4 0
-        if reply == AT_PLACED:
+        # 4. the disc landed when bit 3 reads 1 and bit 4 0: S07 came with no disc left
+        # in the hopper, O with more above it (2026-12-20)
+        if reply in (AT_PLACED, AT_OK):
             time.sleep(RETRACT_S)
             state = self.read_or_stop()
             if not (state["disc_in_tray"] and not state["disc_lifted"]):
@@ -11751,6 +11752,29 @@ class TestLoadDisc(_LoadRun):
         self.assertNotIn("Load failed", out.getvalue())
         self.assertIsNone(read_marker())
         self.assertEqual(self._tray_moves()[-1], "drutil -drive 1 tray close")
+
+    def _place_answers_o(self, bits: str) -> tuple[IdleDev, int, str]:
+        """The load of 2026-12-20 15:24, 18 discs in the hopper: PLACE answers `OK AT+O`, the state then BITS."""
+        dev = IdleDev("110000100")
+        dev.script(CMD_PLACE_DISC, FakeRead(b"OK"),
+                   FakeRead(AT_OK.encode(), hook=lambda: setattr(dev, "state", bits)))
+        self._mounted()
+        rc, out = self._load(dev)
+        return dev, rc, out
+
+    def test_w_at_o_with_the_disc_on_the_tray_is_a_landing(self) -> None:
+        _, rc, out = self._place_answers_o("110100100")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self._places(), 1, out)
+        self.assertEqual(self._tray_moves()[-1], "drutil -drive 1 tray close")
+        self.assertIsNone(read_marker())
+
+    def test_x_at_o_with_no_disc_on_the_tray_stops_with_the_marker_kept(self) -> None:
+        _, rc, out = self._place_answers_o("110000100")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 130 [1]: stopped at PLACE_DISC: #? may be in the mechanism", self._flat(out))
+        self.assertNotIn("drutil -drive 1 tray close", calls(scratch()))
+        self.assertIsInstance(read_marker(), Marker)
 
     def test_g_drutil_status_failing_stops_n_before_the_open(self) -> None:
         self._drutil(self.DRUTIL_FAILS)
