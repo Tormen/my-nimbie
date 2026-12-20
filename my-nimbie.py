@@ -4602,7 +4602,7 @@ class NimbieDevice:
             return "empty"
         if interrupted:   # the close rule: the tray goes back in empty before the stop
             self.close_tray(Place("N", nr))
-        check_point("175", Place("N", nr, flavor, verb), "after the open, before PLACE; the empty tray closed")
+        check_point("175", Place("N", nr, flavor, verb, where=_HOPPER_EMPTY_WHERE), "after the open, before PLACE; the empty tray closed")
         landed = self._place(nr, state["raw"])
         hung = landed is None
         more = landed is None or landed["disc_available"]
@@ -4641,8 +4641,8 @@ class NimbieDevice:
         try:
             write_marker(place)
         except OSError as e:
-            stop("129", "the marker", Place("N", nr), f"{MARKER_FILE}: the PLACE marker not written "
-                 f"({e.strerror}): PLACE not sent; the tray is out and empty")
+            stop("129", "the marker", Place("N", nr, where="the tray is out and empty, nothing in hand"), f"{MARKER_FILE}: the PLACE marker not written "
+                 f"({e.strerror}): PLACE not sent")
         vrb("  Placing disc from hopper...")
         packets = self.motion(CMD_PLACE_DISC, PLACE_YOUNG_S, "PLACE_DISC")
         reply = rule_r(packets)
@@ -5794,7 +5794,7 @@ def cmd_load(nimbie: NimbieDevice, config: configparser.ConfigParser, _args: arg
         if nimbie.moved:   # PLACE was written: the recorded stop no longer says where a disc is
             BatchStatus.clear_stop()
     if loaded == "empty":
-        check_point("177", Place("N"), "after the empty tray closed")
+        check_point("177", Place("N", where=_HOPPER_EMPTY_WHERE), "after the empty tray closed")
         hopper_empty()
     check_point("176", Place("D"), "after the load")
 
@@ -7721,7 +7721,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
             loaded = nimbie.load_disc(status.at_nr, settle_time, status.flavor, status.mode)
             dbg(f"cmd_next: load_disc returned {loaded}")
             if loaded == "empty":   # next's one disc is its first
-                check_point("179", Place("N"), "after the empty tray closed")
+                check_point("179", Place("N", where=_HOPPER_EMPTY_WHERE), "after the empty tray closed")
                 hopper_empty()
 
         if not dry_run:
@@ -8076,7 +8076,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 loaded = nimbie.load_disc(index_val, settle_time, status.flavor, status.mode)
                 if loaded == "empty":
                     if status.disc_nr == 1:   # the run's first disc: nothing was read
-                        check_point("189", Place("N"), "after the empty tray closed")
+                        check_point("189", Place("N", where=_HOPPER_EMPTY_WHERE), "after the empty tray closed")
                         hopper_empty()
                     msg("  Hopper empty. Stopping.")
                     break
@@ -12209,6 +12209,18 @@ class TestLoadDisc(_LoadRun):
         self.assertIn("ERROR 130 [1]: stopped at PLACE_DISC: #? may be in the mechanism", self._flat(out))
         self.assertNotIn("drutil -drive 1 tray close", calls(scratch()))
         self.assertIsInstance(read_marker(), Marker)
+
+    def test_s_129_names_the_open_tray(self) -> None:
+        from unittest import mock
+
+        def fails(*_a: object) -> NoReturn:
+            raise OSError(28, "No space left on device")
+        with mock.patch.dict(globals(), {"write_marker": fails}):
+            rc, out = self._load(IdleDev())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 129 [1]: stopped at the marker: the tray is out and empty, nothing in hand",
+                      self._flat(out))
+        self.assertEqual(self._places(), 0, out)
 
     def test_g_drutil_status_failing_stops_n_before_the_open(self) -> None:
         self._drutil(self.DRUTIL_FAILS)
@@ -16693,6 +16705,23 @@ class TestStopRequest(_LoadRun):
         self.assertEqual(rc, 130, out)
         self.assertIn("WARNING 176 [130]: stopped at the stop request", out)
         self.assertNotIn("Traceback", out)
+
+    def test_k_after_the_open_names_the_tray(self) -> None:
+        # the owner's Ctrl-C of 2026-12-20 15:58:38 stopped 175 with "nothing moved", while the tray had gone out
+        def asked_at_the_open(_d: IdleDev, b: str) -> str:
+            global interrupted, _signal_nr
+            if b[5] == "1" and not interrupted:   # the tray is out: the signal_handler's two globals
+                interrupted, _signal_nr = True, signal.SIGINT
+            return b
+
+        def clear() -> None:
+            global interrupted, _signal_nr
+            interrupted, _signal_nr = False, None
+        self.addCleanup(clear)
+        rc, out = self._load(IdleDev(fn=asked_at_the_open))
+        self.assertEqual(rc, 130, out)
+        self.assertIn(f"WARNING 175 [130]: stopped at the stop request: {_HOPPER_EMPTY_WHERE}", self._flat(out))
+        self.assertEqual(self._places(), 0, out)
 
 
 class TestFailedRead(unittest.TestCase):

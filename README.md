@@ -675,7 +675,12 @@ in full, "(hopper empty; if ERROR is lit or flashes: nothing else to send)
 | M | #N may be in the mechanism; a marker, if any, is kept | wait until the time it names while the marker is young; look at the gripper, the dropper and the cam wheels and take out what you see; with the tray out, `my-nimbie close-tray`; then check-gripper |
 | H | bit 4 reads 1 and nothing explains it; a HAND marker is written | take out by hand what you see on the tray, in the dropper or the cam wheels; then, the tray closed, check-gripper |
 | U | a USB write or read failed (or no Nimbie is enumerated) | the look first; a lit or flashing ERROR: nothing else to send; in bootloader mode `my-nimbie reset --sign-and-reset`; else the LED checks and the replug, then 36 s; then, with a marker, check-gripper, else the command again |
-| N | nothing moved, nothing in hand | fix what the line names; then the command again |
+| N | nothing moved, nothing in hand (1) | fix what the line names; then the command again |
+
+(1) An N stop after the tray moved says so instead: "the tray went out and back in empty,
+nothing in hand" (134, the hopper empty; 175, 177, 179 and 189, a stop request after the
+empty tray closed), or "the tray is out and empty, nothing in hand" (129, the marker not
+written before PLACE).
 
 No text says to switch the Nimbie off while a disc may be in it; only check-gripper's
 two cases of bit 4 still reading 1 (below) say to switch it off and on, with the
