@@ -2450,8 +2450,7 @@ def _start_status_json_collector(nimbie: StateSource, status_json_path: str, int
         before: str | None = None   # the raw string of the last snapshot written: the baseline
         while not stop_event.wait(interval):
             try:
-                snapshot: dict[str, object] = {}
-                snapshot["ts"] = _ts()
+                snapshot: dict[str, object] = {"ts": ""}   # ts: when the read returned
                 raw: str | None = None
 
                 # A failed read stops (get_state): off the main thread the stop is
@@ -2471,6 +2470,7 @@ def _start_status_json_collector(nimbie: StateSource, status_json_path: str, int
                         snapshot["changed"] = bit_changes(before, raw)
                 except Exception as e:
                     snapshot["hw"] = {"error": str(e)}
+                snapshot["ts"] = _ts()
 
                 # Batch status from status file
                 sf = BatchStatus.read_file()
@@ -9068,6 +9068,28 @@ class TestCollectorBitChange(unittest.TestCase):
         self.assertNotIn("changed", snaps[1])
         self.assertEqual(snaps[2]["changed"], [{"bit": 2, "from": "0", "to": "1"}],
                          "the change is against the read before the failure")
+
+    def test_b_ts_is_after_the_read(self) -> None:
+        # the run of 2026-12-20: its last entry was stamped 00:27:52.905, at the start of a 12 s PLACE
+        import json
+        fmt = "%Y-%m-%d_%H%M.%S.%f"
+        started: list[datetime.datetime] = []
+
+        class _Slow(_ScriptedStates):
+            def get_state(self) -> NimbieState:
+                started.append(datetime.datetime.now())
+                _real_sleep(0.3)
+                return super().get_state()
+
+        source = _Slow([IDLE_STATE])
+        path = os.path.join(scratch(), "status-log.json")
+        t = _start_status_json_collector(source, path, interval=0.01)
+        source.done.wait(5)
+        t.stop_event.set()
+        t.join(timeout=5)
+        with open(path) as f:
+            ts = datetime.datetime.strptime(json.loads(f.readline())["ts"], fmt)
+        self.assertGreaterEqual((ts - started[0]).total_seconds(), 0.29)
 
     def test_the_condition_is_in_the_changed_snapshot(self) -> None:
         with open(STATUS_FILE, "w") as f:
