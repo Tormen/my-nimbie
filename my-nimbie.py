@@ -4892,11 +4892,11 @@ class NimbieDevice:
                 time.sleep(1)
         dbg(f"load_disc: step 1: closed, nothing seen, bit 4 reads 0 ({state['raw']})")
 
-    def _eject(self, nr: int | None, accept: bool) -> None:
-        """`eject` (ACCEPT) and `reject` (REJECT) of #NR (None: `#?`): the
-        decision table's a-rows a0 and a3-a7 for `eject go` (a1 and a2, the
-        marker's, refused before USB), then b1-b6 (_lift), then b3's close
-        and the drop. Closed: `drutil status` asked once, unless bit 3 reads
+    def _eject(self, nr: int | None, accept: bool, read: bool) -> None:
+        """`eject` (ACCEPT) and `reject` (REJECT) of #NR (None: `#?`), READ
+        when #NR was read: the decision table's a-rows a0 and a3-a7 for
+        `eject go` (a1 and a2, the marker's, refused before USB), then b1-b6
+        and b10 (_lift), then b3's close and the drop. Closed: `drutil status` asked once, unless bit 3 reads
         1 (a wrong "no media" is a4's N: nothing moves)."""
         verb = "eject" if accept else "reject"
         assert read_marker() is None, "a verb that moves meets no marker here (main's refusal, a1 and a2)"
@@ -4921,7 +4921,7 @@ class NimbieDevice:
             vrb("  Opening tray...")
             self.open_tray(Place("D", nr, next="if it does not open: check the drive, nothing else to send"))
         time.sleep(PRE_LIFT_S)
-        done = self._lift(nr, verb)
+        done = self._lift(nr, verb, read, accept)
         # b3: the close (the LIFT completed, the marker refreshed before it), then the drop
         n = f"#{'?' if nr is None else nr}"
         close = dataclasses.replace(done, since=int(time.time()), pid=os.getpid(), looked=False, motion="CLOSE",
@@ -4946,13 +4946,14 @@ class NimbieDevice:
             vrb("  Dropping to reject bin...")
             self.reject_disc()
 
-    def _lift(self, nr: int | None, verb: str) -> Marker:
-        """b1-b6 after the open: bit 3 polled (1 s) for BIT3_WAIT_S; the LIFT
-        marker, then LIFT, sent once (motion); its AT+O, LIFT_SETTLE_S and one
-        state read. Returns the LIFT marker without its motion once #NR is
-        lifted (b3: bit 3 reads 0, whatever bit 4 reads), unwritten; every
-        other row stops: G (b1, b4; M when the HAND write failed), T (b2),
-        M (b5, b0), U (b6, b0)."""
+    def _lift(self, nr: int | None, verb: str, read: bool, accept: bool) -> Marker:
+        """b1-b6 and b10 after the open: bit 3 polled (1 s) for BIT3_WAIT_S;
+        the LIFT marker, then LIFT, sent once (motion); its AT+O,
+        LIFT_SETTLE_S and one state read. Returns the LIFT marker without its
+        motion once #NR is lifted (b3: bit 3 reads 0 and bit 4 reads 1),
+        unwritten; every other row stops: G (b1, b4, b10; M when the HAND
+        write failed), T (b2), M (b5, b0), U (b6, b0). b10's next names
+        READ (#NR was read) and the bin ACCEPT drops to."""
         n = f"#{'?' if nr is None else nr}"
         end = time.monotonic() + BIT3_WAIT_S
         while True:
@@ -4991,20 +4992,31 @@ class NimbieDevice:
                 ok, evidence = write_or_note(dataclasses.replace(done, step="HAND", why="lift-failed", looked=False),
                                              evidence)
             stop("141", "LIFT_DISC", Place("G" if ok else "M", nr), evidence)
-        dbg(f"_lift: {n} lifted: bit 3 reads 0, bit 4 reads {state['raw'][4:5] or '-'} ({state['raw']})")
+        if not state["disc_lifted"]:   # b10
+            evidence = (f"LIFT answered AT+O, then bit 3 0 and bit 4 0 after {LIFT_SETTLE_S:.0f} s ({state['raw']}): "
+                        "the bits show it neither on the tray nor in the gripper")
+            ok, evidence = write_or_note(done, evidence)
+            if ok:
+                ok, evidence = write_or_note(Marker(nr, int(time.time()), "HAND", state["raw"], os.getpid()), evidence)
+            known = "read: its READ-OK line" if read else "not known to be read"
+            stop("224", "LIFT_DISC", Place("G" if ok else "M", nr, next=(
+                f"look in the gripper and on the tray: {n} ({known}) may be held; a disc you see: take it out by "
+                f"hand onto the {'front' if accept else 'lower'} bin; then `my-nimbie close-tray` and "
+                f"{CHECK_GRIPPER}")), evidence)
+        dbg(f"_lift: {n} lifted: bit 3 reads 0, bit 4 reads 1 ({state['raw']})")
         return done
 
-    def eject_accept(self, nr: int | None) -> None:
+    def eject_accept(self, nr: int | None, read: bool) -> None:
         """#NR (None: `#?`) from the drive or the open tray to the front
-        (accept) bin (_eject)."""
+        (accept) bin (_eject); READ when #NR was read."""
         dbg(f"eject_accept: #{'?' if nr is None else nr}")
-        self._eject(nr, accept=True)
+        self._eject(nr, True, read)
 
-    def eject_reject(self, nr: int | None) -> None:
+    def eject_reject(self, nr: int | None, read: bool) -> None:
         """#NR (None: `#?`) from the drive or the open tray to the lower
-        (reject) bin (_eject)."""
+        (reject) bin (_eject); READ when #NR was read."""
         dbg(f"eject_reject: #{'?' if nr is None else nr}")
-        self._eject(nr, accept=False)
+        self._eject(nr, False, read)
 
 # ---------------------------------------------------------------------------
 # Dry-run stub
@@ -5069,10 +5081,10 @@ class NimbieDeviceDryRun(NimbieDevice):
         msg(f"  [DRY-RUN] Would load next disc from hopper (demo disc {self._load_count}/{self._max_demo_discs})")
         return Loaded("more" if self._load_count < self._max_demo_discs else "last", "")
 
-    def eject_accept(self, nr: int | None) -> None:
+    def eject_accept(self, nr: int | None, read: bool) -> None:
         msg("  [DRY-RUN] Would eject disc to accept (done) bin")
 
-    def eject_reject(self, nr: int | None) -> None:
+    def eject_reject(self, nr: int | None, read: bool) -> None:
         msg("  [DRY-RUN] Would eject disc to reject bin")
 
 
@@ -5515,7 +5527,7 @@ def drop_unreadable(nimbie: NimbieDevice, status: BatchStatus, nr: int, why: str
     unmount_disc(status.mount_point)
     total = status.get_disc_total_elapsed()
     try:
-        nimbie.eject_reject(nr)
+        nimbie.eject_reject(nr, False)
     except BaseException as e:
         st = as_stopped(e)
         status.record_disc(nr, folder, size, elapsed, rc, "FAILED", total_elapsed=total,
@@ -6504,7 +6516,7 @@ def _drop_by_hand(nimbie: NimbieDevice, config: configparser.ConfigParser, accep
     check_point("200", Place("N"), f"before {verb} go's motion")
     msg(f"{verb} go: {n} to the {'front' if accept else 'lower'} bin...")
     try:
-        (nimbie.eject_accept if accept else nimbie.eject_reject)(nr)
+        (nimbie.eject_accept if accept else nimbie.eject_reject)(nr, False)
     finally:
         if nimbie.moved:   # a motion was written: the recorded stop no longer says where a disc is
             BatchStatus.clear_stop()
@@ -7974,7 +7986,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
             f"cmd={cmd_time}, total={total_time})")
         status.update("ejecting — accepting")
         try:
-            nimbie.eject_accept(index_val)
+            nimbie.eject_accept(index_val, True)
         except BaseException as e:
             st = as_stopped(e)
             status.record_disc(index_val, dir_name, source_size, elapsed, 0, "READ-OK",
@@ -8341,7 +8353,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             msg(f"  Disc #{index_val}: ACCEPTING (command succeeded, "
                 f"{_format_size(source_size)}, cmd={cmd_time}, total={total_time})")
             try:
-                nimbie.eject_accept(index_val)
+                nimbie.eject_accept(index_val, True)
             except BaseException as e:
                 st = as_stopped(e)
                 status.record_disc(index_val, dir_name, source_size, elapsed, 0, "READ-OK",
@@ -10091,7 +10103,7 @@ LOADED: Final[Loaded] = Loaded("more", "")   # what a prefix test's load_disc re
 TABLE_CELLS: Final = tuple("""
 a1/load a1/eject a2/load a2/eject a0/load a0/eject a3/load a3/eject
 a4/load a4/eject a5/load a5/eject a6/load a6/eject a7/load a7/eject
-b0 b1 b2 b3 b4 b5 b6 b7 b8 b9
+b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10
 c1/close c1/open c0/close c0/open c2/close c2/open c3/close c3/open
 d0 d1 d2 d3 d4 d5 d6 d7
 e0 e8 e1 e2 e5 e3 e4 e6 e7
@@ -10110,7 +10122,8 @@ def _stopped_case(argv: list[str]) -> None:
     returns; `reject-clock` is `mounted` under a FakeClock on an IdleDev whose
     real drops find the disc: load_disc makes drutil show media, bit 3 reads 1
     while the tray is out, LIFT and REJECT answer `OK AT+O`, bit 4 then 0;
-    `empty` returns "empty" (the hopper read empty at the first disc), and
+    `lift-empty` is `reject-clock` whose LIFT leaves bits 3 and 4 at 0, the
+    tray out; `empty` returns "empty" (the hopper read empty at the first disc), and
     `empty-after-2` returns LOADED with the disc mounted twice (not disc K where
     <scratch>/no-mount-K exists), its drops as `drop-args`'s, then "empty";
     `empty-after-5` the same with five discs;
@@ -10119,12 +10132,13 @@ def _stopped_case(argv: list[str]) -> None:
     from unittest import mock
     dev = FakeDev()
     loads: list[int] = []   # one entry per load_disc call
-    if argv[0] == "reject-clock":   # every wait meets its condition at its first read, the pause wait aside
+    clocked = argv[0] in ("reject-clock", "lift-empty")
+    if clocked:   # every wait meets its condition at its first read, the pause wait aside
         idle = IdleDev("000000000", fn=lambda _d, b: b[:3] + ("1" if b[5] == "1" else b[3]) + b[4:])
 
         def lifted() -> None:
             idle.fn = None
-            idle.state = "000010000"
+            idle.state = "000001000" if argv[0] == "lift-empty" else "000010000"
 
         def dropped() -> None:
             idle.state = "000000000"
@@ -10142,7 +10156,7 @@ def _stopped_case(argv: list[str]) -> None:
             raise SystemExit(130)
         if argv[0] == "valueerror":
             raise ValueError("the test's load_disc")
-        if argv[0] == "reject-clock":   # the disc is in the drive from here on: drutil shows it
+        if clocked:   # the disc is in the drive from here on: drutil shows it
             write_fake_tool(scratch(), "drutil", _LoadRun.DRUTIL_MEDIA)
         loads.append(len(loads) + 1)
         if argv[0] == "empty" or (argv[0] in ("empty-after-2", "empty-after-5") and len(loads) > int(argv[0][-1])):
@@ -10162,8 +10176,8 @@ def _stopped_case(argv: list[str]) -> None:
     def accept_valueerror(*_a: object) -> None:
         raise ValueError("the test's eject_accept")
 
-    def recorded(name: str) -> Callable[[NimbieDevice, int | None], None]:
-        def drop(_d: NimbieDevice, nr: int | None) -> None:
+    def recorded(name: str) -> Callable[[NimbieDevice, int | None, bool], None]:
+        def drop(_d: NimbieDevice, nr: int | None, _read: bool) -> None:
             with open(os.path.join(scratch(), "drop-args"), "a") as f:
                 f.write(f"{name} {nr}\n")
         return drop
@@ -10181,7 +10195,7 @@ def _stopped_case(argv: list[str]) -> None:
         drops = (moved, moved)
     if argv[0] in ("empty-after-2", "empty-after-5"):   # load_disc mounts each disc; the drops record their number
         drops = (recorded("eject_accept"), recorded("eject_reject"))
-    if argv[0] in ("mounted", "reject-clock"):   # the disc mounts; the drops are FakeDev's
+    if argv[0] == "mounted" or clocked:   # the disc mounts; the drops are FakeDev's
         with open(os.path.join(s, "mounted"), "w") as f:
             f.write(os.path.join(s, "mnt") + "\n")
     if argv[0] == "drop-args":   # the disc mounts; the drops record the number they are given
@@ -10202,7 +10216,7 @@ def _stopped_case(argv: list[str]) -> None:
             mock.patch.object(NimbieDevice, "load_disc", load), \
             mock.patch.object(NimbieDevice, "eject_accept", drops[0]), \
             mock.patch.object(NimbieDevice, "eject_reject", drops[1]), \
-            FakeClock() if argv[0] == "reject-clock" else contextlib.nullcontext():
+            FakeClock() if clocked else contextlib.nullcontext():
         main()
 
 
@@ -10931,7 +10945,7 @@ cat '{pid_file}' > '{s}/pid-content'
         self.assertFalse(os.path.exists(pid_file))
 
     def test_table_cells(self) -> None:
-        self.assertEqual(len(TABLE_CELLS), 51)
+        self.assertEqual(len(TABLE_CELLS), 52)
 
     def test_incomplete(self) -> None:
         hand = {"nr": None, "step": "HAND", "state": "-"}
@@ -11025,7 +11039,7 @@ cat '{pid_file}' > '{s}/pid-content'
         self.assertEqual(cast(Marker, got).motion, "LIFT")
         self.assertEqual(cast(Marker, got).since, m.since)
         self.assertTrue(cast(Marker, got).looked)
-        self.assertEqual(len(set(TABLE_CELLS)), 51)
+        self.assertEqual(len(set(TABLE_CELLS)), 52)
 
 
 class _HeldRun(unittest.TestCase):
@@ -11971,8 +11985,8 @@ class _EjectRun(_LoadRun):
     ACCEPT_W: Final = "W " + bytes([0, 0, *CMD_ACCEPT, 0, 0, 0, 0]).hex()
     REJECT_W: Final = "W " + bytes([0, 0, *CMD_REJECT, 0, 0, 0, 0]).hex()
 
-    def _eject(self, dev: FakeDev, nr: int | None = 7, reject: bool = False) -> tuple[int, str]:
-        """eject_accept(NR), or eject_reject(NR), on DEV: its rc and output."""
+    def _eject(self, dev: FakeDev, nr: int | None = 7, reject: bool = False, read: bool = True) -> tuple[int, str]:
+        """eject_accept(NR, READ), or eject_reject(NR, READ), on DEV: its rc and output."""
         import contextlib, io
         out = io.StringIO()
         rc = 0
@@ -11980,7 +11994,7 @@ class _EjectRun(_LoadRun):
             d = NimbieDevice(ctx="run")
             d.dev = dev
             try:
-                (d.eject_reject if reject else d.eject_accept)(nr)
+                (d.eject_reject if reject else d.eject_accept)(nr, read)
             except SystemExit as e:
                 rc = e.code if isinstance(e.code, int) else 1
         return rc, out.getvalue()
@@ -13089,7 +13103,7 @@ class TestTableB(_EjectRun):
     b8)."""
 
     PART: Final = "b"
-    CELLS: Final = ("b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9")   # the rows built so far: S1.9, S1.10
+    CELLS: Final = ("b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b10")
     M7: Final = "#7 may be in the mechanism; a marker, if any, is kept"
     CASES: Final[tuple[EjectCase, ...]] = (
         EjectCase("b0", "the read after LIFT_SETTLE_S out of shape", rig="malformed", code="122",
@@ -13107,7 +13121,10 @@ class TestTableB(_EjectRun):
                   text="stopped at the marker: #7 on the open tray, nothing held; ",
                   lifts=0, drops=0, moves=("eject",)),
         EjectCase("b3", "bit 4 reads 1", lifted="000010000"),
-        EjectCase("b3", "bit 4 reads 0", lifted="000000000"),
+        EjectCase("b10", "bit 3 and bit 4 read 0", lifted="000000000", code="224",
+                  text="stopped at LIFT_DISC: #7 must be taken out by hand; a HAND marker is kept; LIFT answered AT+O, "
+                  "then bit 3 0 and bit 4 0 after 16 s (000001000): the bits show it neither on the tray nor in the "
+                  "gripper", drops=0, moves=("eject",), marker=(7, "HAND", None, None, None)),
         EjectCase("b3", "reject", reject=True),
         EjectCase("b3", "the CLOSE refresh failed", fail="CLOSE", code="142",
                   text=f"stopped at the marker: {M7}; ", drops=0, moves=("eject",),
@@ -13140,7 +13157,7 @@ class TestTableB(_EjectRun):
                   text="stopped at LIFT_DISC: a USB write or read failed; USB write failed (",
                   drops=0, moves=("eject",), marker=(7, "LIFT", "LIFT", None, None)),
         EjectCase("b7", "OK, two empty packets, then AT+O", drop=(b"OK", b"", b"", b"AT+O")),
-        EjectCase("b7", "reject", reject=True, lifted="000000000"),
+        EjectCase("b7", "reject", reject=True),
         EjectCase("b0", "the bit-4 poll's read out of shape", rig="drop-malformed", code="122",
                   text=f"stopped at the state read: {M7}; the device answered out of shape: OK {{000000000}} "
                   "{000000000} AT+O", marker=(7, "LIFT", "ACCEPT", None, None)),
@@ -13266,13 +13283,44 @@ class TestTableB(_EjectRun):
     def test_f_a_completed_reject_holds_close_tray_for_no_window(self) -> None:
         self._drutil(self.DRUTIL_MEDIA)
         dev = self._in_drive()
-        self._lifts(dev, bits="000000000")
+        self._lifts(dev, bits="000010000")
         self._drops(dev)
         rc, out = self._eject(dev, reject=True)
         self.assertEqual(rc, 0, out)
         self.assertIsNone(read_marker())
         rc, out = self._main(["close-tray"], IdleDev("000000000"))
         self.assertNotIn("ERROR 101", out)
+
+    def test_g_bit4_0_after_lift_stops_224(self) -> None:
+        # v2.6 read bits 3 and 4 at 0 after LIFT as a lifted disc, closed the tray and sent ACCEPT
+        self._drutil(self.DRUTIL_MEDIA)
+        dev = self._in_drive()
+        self._lifts(dev, bits="000000000")
+        self._drops(dev)
+        rc, out = self._eject(dev)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 224 [1]: stopped at LIFT_DISC: #7 must be taken out by hand; a HAND marker is kept; "
+                      "LIFT answered AT+O, then bit 3 0 and bit 4 0 after 16 s (000001000): the bits show it neither "
+                      "on the tray nor in the gripper; next: look in the gripper and on the tray: #7 (read: its "
+                      "READ-OK line) may be held; a disc you see: take it out by hand onto the front bin; then "
+                      f"`my-nimbie close-tray` and {CHECK_GRIPPER}", self._flat(out))
+        self.assertEqual(self._summary(read_marker()), (7, "HAND", None, None, None))
+        self.assertNotIn(self.ACCEPT_W, self._writes())
+        self.assertEqual(tuple(x.split()[-1] for x in self._tray_moves()), ("eject",))
+
+    def test_h_224_under_reject_names_the_lower_bin(self) -> None:
+        # v2.6 had no 224: it closed the tray and sent REJECT
+        self._drutil(self.DRUTIL_MEDIA)
+        dev = self._in_drive()
+        self._lifts(dev, bits="000000000")
+        self._drops(dev)
+        rc, out = self._eject(dev, reject=True, read=False)
+        self.assertEqual(rc, 1, out)
+        flat = self._flat(out)
+        self.assertIn("ERROR 224 [1]: ", flat)
+        self.assertIn("look in the gripper and on the tray: #7 (not known to be read) may be held; a disc you see: "
+                      "take it out by hand onto the lower bin; then `my-nimbie close-tray`", flat)
+        self.assertNotIn(self.REJECT_W, self._writes())
 
 
 class TestEjectLift(_EjectRun):
@@ -15861,6 +15909,20 @@ class TestStop(unittest.TestCase):
         self.assertIn("drutil status failed: rc 1, drutil: no such drive", out)
         self.assertEqual(BatchStatus.read_file().get("stop", "")[:5], "127 N", out[-1500:])
         self.assertNotIn("Loading disc from hopper", out)
+
+    def test_y_224_in_a_batch_files_the_read(self) -> None:
+        # v2.6 read bits 3 and 4 at 0 after LIFT as a lifted disc and dropped #1 to the front bin
+        s = scratch()
+        write_fake_tool(s, "reader", _FAKE_TOOLS["reader"] + """for d in '{S}'/out/*/; do echo x > "$d/x"; done\n""")
+        rc, out = self._child("lift-empty", "batch", "--max", "1")
+        self.assertEqual(rc, 1, out[-1500:])
+        self.assertIn("ERROR 224 [1]: stopped at LIFT_DISC: #1 must be taken out by hand; ", out)
+        self.assertIn("#1 (read: its READ-OK line) may be held", out)
+        self.assertIn("#1 was read (READ-OK)", out)
+        lines = _read_lines(DEFAULT_RESULT_FILE)
+        self.assertRegex(lines[-2], r"#\s+1  READ-OK ", out[-1500:])
+        self.assertIn("STOPPED 224", lines[-1])
+        self.assertEqual(BatchStatus.read_file().get("stop"), "224 G 1", out[-1500:])
 
     def test_m_a_places_own_next_is_the_lines_only_next(self) -> None:
         line = Stop("999", "x", 1, "MainThread", Place("D", 3, next="x"), "").line()

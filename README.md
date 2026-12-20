@@ -746,11 +746,20 @@ removes the marker and closes the tray; `AT+S00` with a person at the terminal s
 the guide below; anything else stops M, the marker kept and the tray out.
 
 `eject go` and `reject go` then poll bit 3 for 5 s (no disc: G, a HAND marker),
-write the LIFT marker and send LIFT. `AT+O` with bit 3 then reading 0 lifted the
-disc: the tray closes, the drop follows (ACCEPT to the front bin, REJECT to the
-lower one) and bit 4 is polled for 10 s: 0 ends it and removes the marker, still 1
-stops M. `AT+O` with the disc still on the tray stops
+write the LIFT marker and send LIFT. `AT+O` with bit 3 then reading 0 and bit 4
+reading 1 lifted the disc: the tray closes, the drop follows (ACCEPT to the front
+bin, REJECT to the lower one) and bit 4 is polled for 10 s: 0 ends it and removes
+the marker, still 1 stops M. `AT+O` with the disc still on the tray stops
 G (HAND `lift-failed`); any other reply M; a USB error U.
+
+`AT+O` with bit 3 and bit 4 both reading 0 after the 16 s settle stops G (ERROR
+224) with a HAND marker: the bits show the disc neither on the tray nor in the
+gripper, and nothing is dropped. In `batch` and `next` the disc was read, and its
+READ-OK line is written before the stop. The next says to look in the gripper and
+on the tray, take a disc seen there out by hand onto the bin the verb was taking
+it to (the front bin; the lower bin for `reject go`), then `my-nimbie close-tray`
+and `my-nimbie reset --check-gripper`. It names the disc "read: its READ-OK line"
+only when it was read. The three filmed runs of 2026-12-20 all read bit 4 1.
 
 `batch` does not start with the tray out (ERROR 159: look, then `my-nimbie
 close-tray`). A run's start asks `drutil status` when the tray is in and bit 3
