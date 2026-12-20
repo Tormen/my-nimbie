@@ -526,10 +526,12 @@ The marker, its exits and `reset --check-gripper` are in "Error Recovery".
 ### The status log
 
 `batch` and `next` (not `--dry`) start the status collector, which reads `GET_STATE`
-every 0.1 s and appends one JSON line per read to `status-log.json` (the run before
-is kept as `status-log.json.OLD`). Each line holds `ts`, `hw` (the four named bits
-and `raw`, the state string between the braces), and the run's status file (`batch`)
-and `progress` line at that moment.
+every 0.1 s and appends one JSON line per read to `status-log.json`, or the file
+`[batch] status_json` names (the run before is kept as `<file>.OLD`); `status` and
+`monitor` read the same file, from its end. Each line holds `ts` (when the read
+returned), `hw` (the four named bits and `raw`, the state string between the braces),
+`batch` (the status file's `state`, `current` and `disc_nr`) and the `progress` line
+at that moment.
 
 A line whose `raw` differs from the last one written also holds `changed`, one item
 per differing position, bit N being the Nth character of `raw`, from 0 (the

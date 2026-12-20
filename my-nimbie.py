@@ -2421,6 +2421,12 @@ _log_path: str | None = None   # the log the tee writes (-L, log_file): where SI
 _STATUS_LOG_BATCH_KEYS: Final = ("state", "current", "disc_nr")
 
 
+def status_log_path(config: configparser.ConfigParser) -> str:
+    """The status log the collector writes and status and monitor read:
+    [batch] status_json, else the state directory's status-log.json."""
+    return config.get("batch", "status_json", fallback=DEFAULT_STATUS_JSON)
+
+
 def _status_log_tail(path: str, n: int) -> list[str]:
     """The last N lines of the status log at PATH, none when it does not exist.
     Read from the end in blocks: a run's log grows by ten entries a second, so
@@ -7449,7 +7455,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
     # This makes status a complete one-shot view without needing to open monitor.
     try:
         import json as _json
-        _recent = [l.strip() for l in _status_log_tail(DEFAULT_STATUS_JSON, 1) if l.strip()]
+        _recent = [l.strip() for l in _status_log_tail(status_log_path(config), 1) if l.strip()]
         if _recent:
             msg(f"\n  Recent status-log entries (last {len(_recent)}):")
             msg(f"  Keys: T=disc_in_tray  A=disc_avail  L=disc_lifted  O=tray_out   ■=yes  □=no")
@@ -7640,7 +7646,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
     if effective_offset is None:
         effective_offset = config.getint("naming", "idx_offset", fallback=0)
     result_file = config.get("batch", "result_file", fallback=DEFAULT_RESULT_FILE)
-    status_json = config.get("batch", "status_json", fallback=DEFAULT_STATUS_JSON)
+    status_json = status_log_path(config)
     recorded = BatchStatus.read_stop()   # the last run's stop, before the rotation moves STATUS_FILE away
     if not dry_run:
         _rotate_run_files(status_json=status_json)
@@ -7915,7 +7921,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
     if effective_offset is None:
         effective_offset = config.getint("naming", "idx_offset", fallback=0)
     result_file = config.get("batch", "result_file", fallback=DEFAULT_RESULT_FILE)
-    status_json = config.get("batch", "status_json", fallback=DEFAULT_STATUS_JSON)
+    status_json = status_log_path(config)
     recorded = BatchStatus.read_stop()   # the last run's stop, before the rotation moves STATUS_FILE away
     if not dry_run:
         _rotate_run_files(status_json=status_json)
@@ -9176,18 +9182,23 @@ class TestMonitorBitChange(unittest.TestCase):
     """monitor prints one BIT CHANGE line per changed bit of an entry, with
     the run's phase and progress, and none for an unchanged string."""
 
-    def _monitor(self, script: list[str | Exception]) -> list[str]:
+    def _monitor(self, script: list[str | Exception], path: str | None = None) -> list[str]:
         """monitor's lines for the snapshots the collector writes over SCRIPT,
-        arriving while monitor follows the file."""
+        arriving while monitor follows the file: DEFAULT_STATUS_JSON, or PATH
+        as the config's [batch] status_json."""
         import contextlib, io
         from unittest import mock
+        config = configparser.ConfigParser()
+        if path is not None:
+            config["batch"] = {"status_json": path}
+        log = path or DEFAULT_STATUS_JSON
         with open(STATUS_FILE, "w") as f:
             f.write("state=reading\ncurrent=reading\ndisc_nr=7\n")
         with open(PROGRESS_FILE, "w") as f:
             f.write("copy 12%\n")
         _collect_script(script, os.path.join(scratch(), "collected.json"))
         os.remove(STATUS_FILE)   # monitor's status block stays out of its lines
-        with open(DEFAULT_STATUS_JSON, "w"):
+        with open(log, "w"):
             pass
         calls = 0
 
@@ -9196,13 +9207,20 @@ class TestMonitorBitChange(unittest.TestCase):
             calls += 1
             if calls > 1:
                 raise KeyboardInterrupt
-            with open(os.path.join(scratch(), "collected.json")) as src, open(DEFAULT_STATUS_JSON, "a") as dst:
+            with open(os.path.join(scratch(), "collected.json")) as src, open(log, "a") as dst:
                 dst.write(src.read())
 
         out = io.StringIO()
         with mock.patch("time.sleep", side_effect=sleep), contextlib.redirect_stdout(out):
-            cmd_monitor(None, configparser.ConfigParser(), argparse.Namespace())
+            cmd_monitor(None, config, argparse.Namespace())
         return out.getvalue().splitlines()
+
+    def test_b_reads_the_configured_log(self) -> None:
+        # v2.6 followed DEFAULT_STATUS_JSON whatever [batch] status_json named, waited 60 s and stopped 063
+        if os.path.exists(DEFAULT_STATUS_JSON):
+            os.remove(DEFAULT_STATUS_JSON)
+        lines = self._monitor([IDLE_STATE, "0010001xx"], os.path.join(scratch(), "elsewhere.json"))
+        self.assertEqual(len([ln for ln in lines if "BIT CHANGE bit 2" in ln]), 1, lines)
 
     def test_a_change_prints_one_marked_line(self) -> None:
         changes = [ln for ln in self._monitor([IDLE_STATE, "0010001xx"]) if "BIT CHANGE bit" in ln]
@@ -18713,7 +18731,7 @@ def _fmt_bit_change_lines(entry: dict[str, Any]) -> list[str]:
             f"({{{raw}}}){_status_json_where(entry)}" for c in entry.get("changed", [])]
 
 
-def cmd_monitor(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, args: argparse.Namespace) -> None:
+def cmd_monitor(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
     """Read the status-log.json written by batch/next and display it in real time.
 
     No USB calls — reads the file the batch collector thread already writes.
@@ -18722,7 +18740,7 @@ def cmd_monitor(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser
     import json as _json
     import time as _time
 
-    status_json = DEFAULT_STATUS_JSON
+    status_json = status_log_path(config)
 
     # ── header ───────────────────────────────────────────────────────────────
     msg("")
