@@ -647,7 +647,7 @@ or `drutil status` shows media: `load` and check-gripper ask it once bit 5 has h
 With the hopper empty it closes the tray and stops N (ERROR 134, its line naming the
 motion in place of N's where: "stopped at load: the tray went out and back in
 empty, nothing in hand"; later in a batch the run ends, rc 0). Else it writes the
-PLACE marker and sends PLACE once, never again, reading its reply for up to 125 s: `AT+S07` with the disc on the tray
+PLACE marker and sends PLACE once (again only at a person's `R`, below), reading its reply for up to 125 s: `AT+S07` with the disc on the tray
 removes the marker and closes the tray; `AT+S00` with a person at the terminal starts
 the guide below; anything else stops M, the marker kept and the tray out.
 
@@ -678,11 +678,24 @@ hung on a cam wheel or on the black ring below the wheels. What brings it down:
    into the machine. Lift it out from above.
 
 With a person at the terminal (stdin is one, the run in its foreground) `load`, `next` and
-`batch` print these steps on stderr and read the state twice a second. Once bit 3 shows the disc on
-the tray they ask for Return, as no sensor shows whether it lies flat or where the hands
-are; Return closes the tray and the run goes on with that disc. The discs taken out can
-then go back into the hopper. A tray that closes under the hanging disc stops M with
-ERROR 218, Ctrl-C with ERROR 219 (rc 130), the marker kept. PLACE is never repeated.
+`batch` print these steps on stderr, read the state twice a second and wait for a key:
+
+- **`R`, retry the load:** you took the disc out and pressed it back into place between the
+  three white wheels, with no other disc above it. my-nimbie sends PLACE again, once, with a
+  disc seen in the hopper (bit 1) and none on the tray (bit 3) or in the gripper (bit 4).
+- **`O`, on the tray:** the disc lies flat on the tray, which bit 3 confirms; the tray closes
+  and the run goes on with that disc. No sensor shows whether it lies flat or where the
+  hands are, so only the key closes the tray.
+
+After either the discs taken out can go back into the hopper. PLACE is never repeated without
+`R`, and a key pressed before the question is dropped. A tray that closes under the hanging disc
+stops M with ERROR 218, Ctrl-C with ERROR 219 (rc 130), the marker kept.
+
+**The next start asks.** Under the marker a hang left, `load`, `next` and `batch` at a terminal
+look first: with no disc on the tray, in the drive (`drutil status`) or in the gripper they
+say what each sensor shows and ask whether to load. `y` removes the marker, closes an open
+tray and loads; `n`, Esc and `q` move nothing and keep the marker (rc 1). A disc seen
+anywhere but in the hopper is refused with ERROR 105, as is every start with nobody there.
 
 With nobody there (a batch under `nohup` or `&`, a script) the run stops with ERROR 132, whose
 next names the same steps. `status` under that marker says "A disc may hang in the
@@ -737,7 +750,8 @@ An unreadable marker is replaced by a verb that moves with a HAND `#?` marker an
 ERROR 104, which names the look; its content is kept as
 `disc-in-mechanism.unreadable-<time>`. A read-only verb refuses it with ERROR 107.
 Beside any marker `load`, `next`, `batch`, `eject go` and `reject go` refuse with
-ERROR 105 (plain `eject` and `reject` print that refusal with their plan);
+ERROR 105 (plain `eject` and `reject` print that refusal with their plan), but for a load
+at a terminal after a hang, which asks ("A disc that hangs in the hopper");
 `open-tray` and `close-tray` go on. `reset --sign-and-reset` under a marker
 asks the look once (ERROR 106) and sends at the next call; it writes a HAND `#?`
 marker when there is none and marks the marker `motion=RESET` at its RESET_DEVICE,
