@@ -8302,6 +8302,12 @@ class _HelpfulParser(argparse.ArgumentParser):
                      "  Controls zero-padding width for {INDEX}: 3 → 001, 4 → 0001",
     }
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        """A flag counts only as typed in full (--targ is refused, rc 2): a stop's next names the run's
+        flags by their full names. Every subparser is a _HelpfulParser too, so it holds for each verb."""
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
     def error(self, message: str) -> NoReturn:
         self.print_usage(sys.stderr)
         hint = ""
@@ -14649,6 +14655,17 @@ class TestGlobalFlags(unittest.TestCase):
         r = self._child("--config", os.path.join(scratch(), "conf"), "--dry", "status", env={"PYTHONOPTIMIZE": "1"})
         self.assertEqual(r.returncode, 1, (r.stdout + r.stderr)[-800:])
         self.assertIn("ERROR 226 [1]: my-nimbie runs without -O", r.stderr)
+
+    def test_g_no_abbreviation(self) -> None:
+        # a stop's next names the run's flags by their full names, so a flag counts only as typed
+        s = scratch()
+        conf = os.path.join(s, "conf")
+        r = self._child("--config", conf, "--dry", "batch", "readdvd", "--targ", os.path.join(s, "x"), "--max", "1")
+        self.assertEqual(r.returncode, 2, (r.stdout + r.stderr)[-800:])
+        self.assertIn("--targ", r.stderr)
+        r = self._child("--conf", conf, "--dry", "status")   # the top parser too
+        self.assertEqual(r.returncode, 2, (r.stdout + r.stderr)[-800:])
+        self.assertIn("--conf", r.stderr)
 
 
 class TestPoison(unittest.TestCase):

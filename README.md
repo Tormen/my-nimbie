@@ -233,7 +233,7 @@ Look before you fill the hopper:
 | `--prefix STR` | Directory name prefix (default: `{INDEX}`) |
 | `--name STR` | Directory name middle part (default: `" - {MEDIA_TYPE}"`) |
 | `--postfix STR` | Directory name postfix (default: empty) |
-| `--offset N` | Offset added to disc number for `{INDEX}` |
+| `--offset N` | The first disc is N+1: `--offset 205` reads #206 first |
 | `--padding N` | Zero-padding width for `{INDEX}` (default: 3) |
 | `--pause-on-err` | On command error, keep disc in drive, wait for user action |
 | `--use-loaded` | Process a disc already in the drive (skip loading from hopper) |
@@ -242,6 +242,9 @@ Look before you fill the hopper:
 | `--front-bin N` | Pause after every N discs until the front bin is emptied (batch only, 0 = never; default: `front_bin_capacity`, 25) |
 | `--lower-bin N` | Pause after every N unreadable discs until the space below the Nimbie is emptied (batch only, 0 = never; default: `lower_bin_capacity`, 15) |
 | `--stop-after-failures N` | Stop at N unreadable discs in a row, the last one in the drive (batch only, 1 = at the first, 0 = never; default: `stop_after_failures`, 3) |
+
+A flag is taken only as written: `--targ` is refused (rc 2), so a stop's
+next can name the run's flags exactly.
 
 ### Reset Options
 
