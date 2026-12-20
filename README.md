@@ -1170,6 +1170,19 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
   status` still read No Media. 40 s later the same command ejected the disc.
 - **Next** (the owner): the front feet go back down, and rims are looked at before a disc goes in.
 
+#### 2026-12-20 15:15 to 15:22  #FROM:run 13, a filmed `batch readdvd` of M1-372 alone (v2.7 plus R / O and the question at the start); evidence in `,archive/hardware-runs-2026-12-20.local/`
+
+- **M1-372 hung again, alone in the hopper and pressed into place three times:** PLACE answered
+  `AT+S00` after 11.7 s. So the stack above it is not what makes this disc hang, and pressing it
+  in does not prevent it.
+- **Where it hung** (camera still): flat, its rim against the wheel opposite the LEDs, at
+  `{0000011xx}`. In run 12 the same disc hung at `{1100011xx}`: the bits do not tell a hang by
+  themselves, PLACE's reply does.
+- **The owner brought it down by hand, the tray open:** `{1100011xx}` at the first touch,
+  `{0001011xx}` about 3 s later, on the tray 32 s after PLACE's reply. `O` closed the tray, and the
+  read went on by itself: 3.9 GB in 4 m 45 s, rc 0, accepted.
+- **`R` pressed while the disc still hung** loaded nothing: the hopper's sensor saw no disc.
+
 #### 2026-12-20 13:34 to 13:49  #FROM:runs 10 to 12, three filmed `batch readdvd` runs (v2.7), the discs pressed into place by the owner; evidence in `,archive/hardware-runs-2026-12-20.local/`
 
 **How the owner fills the hopper since run 10:** the disc lies between the three white wheels
@@ -1184,7 +1197,6 @@ only dropped in.
 
 - **Two discs that had hung before landed once pressed in.** Not proven to be the reason: 370 had
   landed before without it, and run 12's disc was pressed in too and hung.
-- **What sets run 12 apart** is the stack of 18 above the disc. One run: not proven.
 - **The hung disc could not be pushed through** (the owner), the tray open. The 18 were taken out
   and it was seated again in the hopper: `{0100011xx}`. Bit 0 read 1 while it hung and 0 once it
   lay flat, which fits a second hopper sensor (inferred).
