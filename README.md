@@ -171,7 +171,8 @@ my-nimbie next readdvd
 # 5. After the look, with the hopper empty and ERROR dark: the marker's last exit
 my-nimbie reset --check-gripper
 
-# 6. Fill the hopper; process one disc (test your setup)
+# 6. Fill the hopper, the lowest disc pressed lightly down in front of each of the
+#    three white wheels until it goes no deeper; process one disc (test your setup)
 my-nimbie next readdvd
 
 # 7. Batch process all discs in the hopper; -L: the output in the log too
@@ -1167,6 +1168,25 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
 - **`eject go` 6 s after `close-tray`** said the drive shows no disc (ERROR 136): `drutil
   status` still read No Media. 40 s later the same command ejected the disc.
 - **Next** (the owner): the front feet go back down, and rims are looked at before a disc goes in.
+
+#### 2026-12-20 13:34 to 13:49  #FROM:runs 10 to 12, three filmed `batch readdvd` runs (v2.7), the discs pressed into place by the owner; evidence in `,archive/hardware-runs-2026-12-20.local/`
+
+**How the owner fills the hopper since run 10:** the disc lies between the three white wheels
+and is pressed lightly down in front of each wheel until it goes no deeper. Before, discs were
+only dropped in.
+
+| run | in the hopper | PLACE | result |
+|---|---|---|---|
+| 10, 13:34 | M1-369 alone (hung in runs 7 and 8) | `AT+S07` after 11.5 s | read and accepted in 4 m 53 s |
+| 11, 13:40 | M1-370 alone (hung twice, then landed) | `AT+S07` after 11.6 s | read and accepted in 4 m 36 s |
+| 12, 13:46 | M1-372 with 18 discs above it | `AT+S00` after 11.7 s, `{1100011xx}` | hung |
+
+- **Two discs that had hung before landed once pressed in.** Not proven to be the reason: 370 had
+  landed before without it, and run 12's disc was pressed in too and hung.
+- **What sets run 12 apart** is the stack of 18 above the disc. One run: not proven.
+- **The hung disc could not be pushed through** (the owner), the tray open. The 18 were taken out
+  and it was seated again in the hopper: `{0100011xx}`. Bit 0 read 1 while it hung and 0 once it
+  lay flat, which fits a second hopper sensor (inferred).
 
 #### 2026-12-20 11:44  #FROM:the owner, looking at the discs of runs 1 to 8
 
