@@ -5202,7 +5202,10 @@ def _format_size(size_bytes: int):
 
 
 class _ProgressMonitor:
-    """Background thread that monitors copy progress by comparing dir sizes."""
+    """Background thread that monitors copy progress by comparing dir sizes.
+
+    Owns the progress line at the bottom of the screen: the reader's output goes
+    through print_line, which puts each line in its place."""
 
     def __init__(self, source_size: int, target_dir: str, interval: float=0.5) -> None:
         self.source_size = source_size
@@ -5212,6 +5215,25 @@ class _ProgressMonitor:
         self._thread = None
         self._last_progress = ""
         self._start_time = time.time()
+        self._screen = threading.Lock()   # the reader's lines and the progress line are two threads'
+        self._drawn = 0                   # columns the progress line covers now, 0: none on the screen
+
+    def _draw(self, progress: str) -> None:
+        with self._screen:
+            text = f"  Progress: {progress}  "
+            print(f"\r{text}", end="", flush=True)
+            self._drawn = len(text)
+
+    def print_line(self, line: str) -> None:
+        """Print a line of the reader's output over the progress line, which the next
+        poll draws again. A blank line is left out. The blanks after the text reach
+        as far as the progress line did: further, they would wrap into an empty row."""
+        if not line.strip():
+            return
+        with self._screen:
+            text = f"    {line.rstrip()}"
+            print(f"\r{text:<{self._drawn}}" if self._drawn else text)
+            self._drawn = 0
 
     def start(self) -> None:
         if self.source_size <= 0:
@@ -5225,6 +5247,10 @@ class _ProgressMonitor:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=2)
+        with self._screen:   # what comes next starts on a line of its own
+            if self._drawn:
+                print()
+                self._drawn = 0
         # Write final progress (don't delete — status may still read it)
         if self.source_size > 0:
             copied = _get_dir_size(self.target_dir)
@@ -5263,8 +5289,7 @@ class _ProgressMonitor:
                     f.write(progress + "\n")
             except OSError:
                 pass
-            # Print progress on CLI (overwrite line)
-            print(f"\r  Progress: {progress}  ", end="", flush=True)
+            self._draw(progress)
 
     @property
     def last_progress(self):
@@ -5364,15 +5389,11 @@ def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: s
         except OSError as e:
             dbg(f"run_command: {CMD_CHILD_PID_FILE} not written: {e}")
         for line in proc.stdout:
-            line = line.rstrip("\n")
-            # Clear progress line, print command output, then let monitor redraw
-            print(f"\r    {line:<80}")
+            monitor.print_line(line)
         proc.wait()
         watchdog.join()
         elapsed = time.time() - start_time
         monitor.stop(success=(proc.returncode == 0))
-        # Print final newline after progress line
-        print()
         dbg(f"run_command: exit code {proc.returncode}, elapsed {elapsed:.1f}s")
         if interrupted:   # before the rc: a read a signal ended is no failed read
             stop("079", "the read", Place("D"),
@@ -9726,6 +9747,50 @@ class TestRunCommandInterruptAtStart(unittest.TestCase):
             rc, _ = run_command("true", tmp, 1, tmp, os.path.join(tmp, "out"))
         self.assertEqual(rc, 130)
         self.assertEqual(threading.active_count(), threads, "a watchdog thread outlived run_command")
+
+
+class TestReaderOutput(unittest.TestCase):
+    """dvdbackup's lines on the screen, 2026-12-20: each was padded to 84 columns, so a window of
+    72 showed an empty row after every line, and two for each of dvdbackup's own blank ones."""
+
+    LINES = ("After Menu Title VOB check", "", "", "File sizes for Title set 1 i.e. VTS_01_X.XXX",
+             "VOB 1 is 1073709056", "Bottom of loop")
+    PROGRESS = "  9.4%  289.0 MB / 3.0 GB  [0m 30s]"
+
+    def rows(self, out: str, width: int=72) -> list[str]:
+        """What a window of WIDTH columns shows of OUT: \\r goes back, a longer line wraps."""
+        shown: list[str] = []
+        for line in out.removesuffix("\n").split("\n"):
+            row = ""
+            for part in line.split("\r"):
+                row = part + row[len(part):]
+            shown += [row[i:i + width].rstrip() for i in range(0, max(len(row), 1), width)]
+        return shown
+
+    def test_a_dvdbackups_lines_leave_no_empty_row(self) -> None:
+        import contextlib, io
+        s = scratch()
+        reader = write_fake_tool(s, "reader", "cat <<'EOT'\n" + "\n".join(self.LINES) + "\nEOT\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc, _ = run_command(reader, os.path.join(s, "mnt"), 1, os.path.join(s, "out"), "")
+        self.assertEqual(rc, 0)
+        shown = self.rows(out.getvalue().split(f"Running: {reader}\n")[1])
+        self.assertEqual([r for r in shown if not r.startswith("  Progress: ")],   # drawn every 0.5 s
+                         [f"    {x}" for x in self.LINES if x])
+
+    def test_b_a_line_covers_the_whole_progress_line(self) -> None:
+        import contextlib, io
+        out, m = io.StringIO(), _ProgressMonitor(0, "")
+        with contextlib.redirect_stdout(out):
+            for line in self.LINES:
+                m._draw(self.PROGRESS)   # pyright: ignore[reportPrivateUsage]  # its thread's part, at a known moment
+                m.print_line(line + "\n")
+            m._draw(self.PROGRESS)   # pyright: ignore[reportPrivateUsage]
+            m.stop()
+            print("next")
+        self.assertEqual(self.rows(out.getvalue()),
+                         [f"    {x}" for x in self.LINES if x] + [f"  Progress: {self.PROGRESS}", "next"])
 
 
 class TestStatusCrashedDiscInClosedDrive(unittest.TestCase):
