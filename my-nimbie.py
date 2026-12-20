@@ -4333,7 +4333,7 @@ class NimbieDevice:
         what = (f"no reply to PLACE within {PLACE_YOUNG_S} s" if not packets
                 else f"PLACE answered {' '.join(packets)}" + ("" if reply else " (out of rule R's shape)"))
         if not any(p.startswith("AT+") for p in packets):   # PLACE may still run: the marker stays young
-            stop("132", "PLACE_DISC", Place("M", nr), f"{what}; the tray is out")
+            stop("217", "PLACE_DISC", Place("M", nr), f"{what}; the tray is out")
         # An AT+ ended PLACE: the marker names no running motion (so no wait), and a state read shows the bits
         after = place_state_text(self.read_state())
         ok, what = write_or_note(dataclasses.replace(place, motion=None), what)
@@ -11274,7 +11274,7 @@ class TestLoadDisc(_LoadRun):
         dev = IdleDev()
         rc, out = self._load(dev)
         self.assertEqual(rc, 1, out)
-        self.assertIn("ERROR 132 [1]: stopped at PLACE_DISC: #? may be in the mechanism", out)
+        self.assertIn("ERROR 217 [1]: stopped at PLACE_DISC: #? may be in the mechanism", out)
         self.assertIn("no reply to PLACE within 125 s; the tray is out", out)
         self.assertEqual(self._places(), 1, out)
         self.assertEqual(self._after_place(), [], out)
