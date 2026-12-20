@@ -3254,6 +3254,11 @@ def _setup_log_tee(logpath: str) -> None:
             try:
                 sys.stdout.flush()
                 sys.stderr.flush()
+                # fds 1 and 2 on /dev/null: the tee reads EOF and ends, instead of waiting out the 5 s
+                null = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(null, 1)
+                os.dup2(null, 2)
+                os.close(null)
                 tee_proc.wait(timeout=5)
             except Exception:
                 pass
@@ -14559,6 +14564,18 @@ class TestGlobalFlags(unittest.TestCase):
         self.assertNotIn("usage:", out)
         self.assertNotEqual(rc, 2, out[-800:])
         self.assertIn("close-tray -V -L\n", self._logged(test_state_paths(scratch())["DEFAULT_LOGFILE"]))
+
+    def test_d_exit_does_not_wait_for_tee(self) -> None:
+        # v2.6 kept fds 1 and 2 on the tee's pipe at exit: the tee never read EOF, the exit waited its 5 s
+        s = scratch()
+        log = os.path.join(s, "x.log")
+        self._child("--config", os.path.join(s, "conf"), "--dry", "status")   # writes the config, outside the timing
+        t0 = time.monotonic()
+        r = self._child("--config", os.path.join(s, "conf"), "--dry", "status", "-L", log)
+        took = time.monotonic() - t0
+        self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-800:])
+        self.assertLess(took, 2.0, f"exit took {took:.1f} s")
+        self.assertIn("status -L", self._logged(log))
 
 
 class TestPoison(unittest.TestCase):
