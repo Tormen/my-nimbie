@@ -676,9 +676,10 @@ between the open and PLACE. Every other close is `my-nimbie close-tray`, your ac
 
 ### Bit 4
 
-Bit 4 is read as "a disc may be held"; what it reads after a normal LIFT is not
-observed, so 2.4 never places on bit 4 reading 0 alone: with no marker, the last
-motion of the gripper was a drop that answered `AT+O`, or check-gripper's ACCEPT.
+Bit 4 is read as "a disc may be held". It read 1 after each LIFT that answered `AT+O`
+(three filmed runs, 2026-12-20) and stayed 0 with the disc in the gripper after the
+LIFT that answered `AT+S12` (2026-12-19), so 2.4 never places on bit 4 reading 0
+alone: with no marker, the last motion of the gripper was a drop that answered `AT+O`, or check-gripper's ACCEPT.
 Bit 4 reading 1 is explained by a LIFT, REJECT or HAND marker with no disc seen.
 Every decision read that shows bit 4 reading 1 with no marker writes a HAND marker
 (`#N`, else `#?`) before any motion, and no verb that moves runs on it again before
@@ -980,9 +981,10 @@ Packets are `00 00 CMD PARAM 00 00 00 00`; video times are good to about 0.5 s.
 - **`LIFT_DISC` (`47 01`) straight after `PLACE_DISC`** (no tray close and reopen between)
   answered `AT+S12` ("tray already has a disc") 1.5 s later, yet the video shows the
   disc lifted off the tray. The state then read `{0000011xx}`: **bit 4 (disc lifted)
-  stayed 0 with the disc in the gripper**; it never read 1 in this round. Inference,
-  not tested: the firmware expects the tray to close and reopen between placing and
-  lifting.
+  stayed 0 with the disc in the gripper**; it never read 1 in this round. With the
+  close and reopen between, LIFT answered `AT+O` and bit 4 read 1 (the 2026-12-20 runs
+  below): inferred, the firmware expects the tray to close and reopen between placing
+  and lifting.
 - **`ACCEPT` (`52 02`) after closing the tray** (the v2.3 force-eject: close, then ACCEPT): replied `OK`, then
   `AT+O` 1.4 s later, with mechanism sound and the disc leaving the view within about
   1.5 s; the disc ended in the accept bin. Together with the empty-machine runs:
@@ -1047,6 +1049,12 @@ Packets are `00 00 CMD PARAM 00 00 00 00`; video times are good to about 0.5 s.
   Marked with a dot each, they stood at the same angle before and after every PLACE.
 - **`ACCEPT` after each failure**, with the hopper empty, answered `AT+S03`: the gripper
   was empty.
+- **LIFT after the close, the read and the reopen** (runs 3, 4 and 6, at 01:33:52,
+  01:48:15 and 02:03:03): `OK`, `AT+O` 1.2 s after the write each time, never `AT+S12`.
+  16 s after `AT+O` bit 3 read 0 and bit 4 read 1 (`{0000111xx}`, run 4 `{0100111xx}`).
+  The `AT+S12` of 2026-12-19 came from a LIFT sent straight after PLACE; my-nimbie
+  always closes and reopens between them, and stops on `AT+S12` with ERROR 140 (b5)
+  rather than retry: that reply came with the disc already in the gripper.
 
 ### Output bins (owner's report, 2026-12-19 and 2026-12-20)
 
