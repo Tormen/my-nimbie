@@ -1649,7 +1649,7 @@ HANG_STEPS: Final = (
     "tray OUT: ease the disc's stuck side towards the middle, off the white wheel or the black ring below the "
     "wheels, then down, until the disc drops flat onto the tray",
     "tray CLOSED (it closes by itself within minutes): never push, the disc would fall into the machine: lift it "
-    "out from above",
+    "out from above and press it back into place; at R the tray opens again",
 )
 _HANG_OUT: Final = ("the disc most likely hangs in the hopper: take out every other disc above it; lift it out from "
                     "above: never push it while the tray is closed, it would fall into the machine")
@@ -2912,6 +2912,10 @@ def _send_pause_command(cmd: str) -> None:
     msg(f"  Sent '{cmd}' to paused process via {COMMAND_FILE}")
 
 
+# what every pause tells the person: none has a time limit (a Ctrl-C ends it as a WARNING, rc 130)
+WAITS: Final = "It waits as long as you need; Ctrl-C"
+
+
 def _wait_for_pause_command(status: BatchStatus) -> str:
     """Sleep-loop until a command appears in COMMAND_FILE. Returns the command string."""
     # Clear any stale command file
@@ -2920,6 +2924,7 @@ def _wait_for_pause_command(status: BatchStatus) -> str:
     except FileNotFoundError:
         pass
 
+    msg(f"  {WAITS} stops here too, the disc in the drive.")
     status.update("PAUSED — command failed, waiting for: accept / retry / stop")
     while True:
         check_point("185", Place("D"), "while paused on the failed read")
@@ -2948,7 +2953,7 @@ def _wait_if_paused(status: BatchStatus) -> None:
     check_point("186", Place("N"), "before the next load")
     if not os.path.exists(PAUSE_FILE):
         return
-    msg(f"\n  *** BATCH PAUSED *** — use 'my-nimbie unpause' to resume.")
+    msg(f"\n  *** BATCH PAUSED *** — use 'my-nimbie unpause' to resume.\n  {WAITS} ends the batch here.")
     if status:
         status.update("paused — waiting for unpause")
     while os.path.exists(PAUSE_FILE):
@@ -2985,6 +2990,7 @@ def bin_emptied(status: BatchStatus, name: Bin, count: int, next_nr: int) -> boo
                 tell(f"       y   {name} is empty: go on with disc #{next_nr}")
                 tell("       q   end the batch here")
             tell("       or, from another terminal: `my-nimbie unpause`")
+            tell(f"     {WAITS} ends the batch here too.")
             while os.path.exists(PAUSE_FILE):
                 check_point("222", Place("N"), f"while {name} was full")
                 key = key_typed(HANG_POLL_S)
@@ -4516,15 +4522,7 @@ class NimbieDevice:
         # 2. open, TRAY_OPEN_OK, bit 3 for BIT3_WAIT_S, then one read
         vrb("  Opening tray...")
         self.open_tray(Place("N", nr))
-        end = time.monotonic() + BIT3_WAIT_S
-        while True:
-            state = self.read_or_stop()
-            if state["disc_in_tray"]:
-                on_tray(state, "after the open")
-            if time.monotonic() + 1 > end:
-                break
-            time.sleep(1)
-        state = self.read_or_stop()
+        state = self._open_tray_seen()
         if state["disc_lifted"]:
             held(state, "after the open")
         if state["disc_in_tray"]:
@@ -4551,6 +4549,18 @@ class NimbieDevice:
         if hung:
             msg("  Tray closed: the discs you took out can go back into the hopper.")
         return "more" if more else "last"
+
+    def _open_tray_seen(self) -> NimbieState:
+        """The state of the tray that just opened: read for BIT3_WAIT_S, as bit 3
+        may show a disc on it late; at once when it does."""
+        end = time.monotonic() + BIT3_WAIT_S
+        while True:
+            state = self.read_or_stop()
+            if state["disc_in_tray"]:
+                return state
+            if time.monotonic() + 1 > end:
+                return self.read_or_stop()
+            time.sleep(1)
 
     def _place(self, nr: int | None, raw: str) -> NimbieState | None:
         """`load` steps 3 to 6 over the open, empty tray (RAW: the state just
@@ -4604,16 +4614,17 @@ class NimbieDevice:
         O (bit 3 does not show whether it lies flat, nor where the hands are),
         or the tray closed by itself with the disc on it. The state's raw bits
         when they said R and it shows a disc in the hopper and none on the
-        tray: PLACE may go again. Stops M, the marker kept: 218 when the tray
-        closed under the hanging disc, 219 at a stop request."""
-        on_tray_now = False
+        tray: PLACE may go again. It waits without a time limit: when the Nimbie
+        closes the tray under the hanging disc, R opens it first. Stops M, the
+        marker kept, at a stop request (219)."""
+        on_tray_now = shut = False   # what the last read showed: the disc on the tray; the tray closed
         raw = ""
         key: str | None = None
         with one_key_mode():   # before the keys are named: one pressed as they appear counts
             for i, step in enumerate(HANG_STEPS, 1):
                 for line in wrap_kept(step[0].upper() + step[1:] + ".", 96, f"     {i}. ", "        "):
                     tell(line)
-            tell("     Then press a key (Ctrl-C stops):")
+            tell(f"     Then press a key. {WAITS} stops:")
             for name, text in HANG_KEYS:
                 for line in wrap_kept(text + ".", 96, f"       {name}  ", "          "):
                     tell(line)
@@ -4627,8 +4638,10 @@ class NimbieDevice:
                     if on_tray_now or state["disc_in_tray"]:
                         tell(" >>> The tray closed by itself, with the disc on it.")
                         return None
-                    stop("218", "the tray", Place("M", nr, next=HANG_NEXT), "the tray closed by itself under the "
-                         f"hanging disc ({raw}): do NOT push the disc now")
+                    if not shut:
+                        tell(" >>> The tray closed by itself under the hanging disc: do NOT push the disc now.")
+                        tell("     Lift it out from above, press it back into place, then press R: the tray opens again.")
+                shut = not state["tray_out"]
                 if state["disc_in_tray"] != on_tray_now:
                     on_tray_now = state["disc_in_tray"]
                     tell(" >>> The disc is on the tray. When it lies flat and your hands are clear: press O, the tray "
@@ -4647,6 +4660,11 @@ class NimbieDevice:
                         tell("     Not loaded again: the tray's sensor sees a disc on it. Press O, or take it off first.")
                     elif not state["disc_available"]:
                         tell(f"     Not loaded again: {NOT_IN_HOPPER}, then R.")
+                    elif shut:   # then R once more, over the open tray: a disc seen on it is not loaded onto
+                        tell("     R: hands off, the tray opens.")
+                        self.open_tray(Place("M", nr, next=HANG_NEXT))
+                        self._open_tray_seen()
+                        continue
                     else:
                         tell("     R: hands off, the disc is loaded again.")
                         return raw
@@ -5967,6 +5985,7 @@ def ask_after_hang(nimbie: NimbieDevice, settle_s: float) -> None:
         tell("     Is the disc out, or pressed back into place, and nothing stuck below the hopper? Load now?")
         tell("       y           yes: hands off, the load starts")
         tell("       n, Esc, q   no: nothing moves")
+        tell(f"     {WAITS} stops too, nothing moves.")
         while True:
             check_point("220", _marker_place(m), "at the question after a hang")
             if key in ("N", "ESC", "Q"):
@@ -12207,44 +12226,78 @@ class TestHangingDisc(_LoadRun):
         guide = out[out.index(" >>> The disc HANGS"):out.index("Disc loaded")]
         self.assertLessEqual(max(len(x) for x in guide.splitlines()), 100, guide)
 
-    def test_b_the_tray_closing_under_the_disc_says_do_not_push_and_keeps_the_marker(self) -> None:
+    def _stops(self) -> str | None:
+        """The person's Ctrl-C."""
+        os.kill(os.getpid(), signal.SIGINT)
+
+    def test_b_the_tray_closing_under_the_disc_says_do_not_push_and_waits_on(self) -> None:
         # run 8: the tray closed with no command while the disc hung; pushed then, it fell into the machine
+        # (the owner, 2026-12-20: "there should be no timeout when my-nimbie is paused waiting for somehting")
         dev = self._hang()
 
         def closes() -> None:
             self._tray("in")
-        with self._keys(lambda: None, closes):
+        with self._keys(closes, *[lambda: None] * 50, self._stops):
             rc, out = self._load(dev)
         flat = self._flat(out)
-        self.assertEqual(rc, 1, out)
-        self.assertIn("ERROR 218 [1]: stopped at the tray: #? may be in the mechanism", flat)
-        self.assertIn("the tray closed by itself under the hanging disc (0000001xx): do NOT push the disc now", flat)
+        self.assertEqual(rc, 130, out)
+        self.assertEqual(flat.count("The tray closed by itself under the hanging disc: do NOT push the disc now."), 1, out)
+        self.assertIn("It waits as long as you need; Ctrl-C stops:", flat)
+        self.assertIn("WARNING 219 [130]: stopped at the stop request: #? may be in the mechanism", flat)
         m = read_marker()
         assert isinstance(m, Marker), m
         self.assertEqual((m.step, m.motion), ("PLACE", None))
 
-    def test_c_o_before_the_disc_is_down_closes_nothing(self) -> None:
+    def test_b2_after_the_tray_closed_r_opens_it_and_loads_again(self) -> None:
+        self._mounted()
+        dev = self._hang("0000001xx", FakeRead(b"OK"),
+                         FakeRead(AT_PLACED.encode(), hook=lambda: setattr(dev, "state", "0001001xx")))
+        moves: list[int] = []
+
+        def closes() -> str:
+            self._tray("in")
+            return "R"   # not pressed back yet: nothing moves
+
+        def pressed_back() -> str:
+            moves.append(len(self._tray_moves()))
+            dev.state = "0100001xx"
+            return "R"
+        with self._keys(closes, pressed_back):
+            rc, out = self._load(dev)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self._tray_moves()[moves[0]:], ["drutil -drive 1 tray eject", "drutil -drive 1 tray close"])
+        self.assertEqual(self._places(), 2, out)
+        self.assertIn("R: hands off, the tray opens.", out)
+        self.assertIsNone(read_marker())
+
+    def test_b3_a_disc_seen_on_the_opened_tray_is_not_loaded_onto(self) -> None:
+        # pushed into the closed machine, it lies on the tray that R opens; another one waits in the hopper
+        self._mounted()
         dev = self._hang()
 
         def closes() -> None:
             self._tray("in")
-        with self._keys(lambda: "O", lambda: "\x1B[A", lambda: "O", closes):
+        with self._keys(closes, self._state(dev, "0101001xx", "R"), lambda: "O"):
             rc, out = self._load(dev)
-        self.assertEqual(rc, 1, out)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self._places(), 1, "PLACE onto a disc")
+        self.assertIn("Not loaded again: the tray's sensor sees a disc on it.", out)
+
+    def test_c_o_before_the_disc_is_down_closes_nothing(self) -> None:
+        dev = self._hang()
+        with self._keys(lambda: "O", lambda: "\x1B[A", lambda: "O", self._stops):
+            rc, out = self._load(dev)
+        self.assertEqual(rc, 130, out)
         self.assertEqual(out.count("The tray's sensor sees no disc on it: the disc still hangs"), 2, out)
         self.assertEqual(out.count("Press R (retry the load) or O (the disc is on the tray)."), 1, out)
         self.assertNotIn("drutil -drive 1 tray close", self._tray_moves())
 
     def test_d_a_disc_lifted_off_the_tray_again_needs_a_new_landing(self) -> None:
         dev = self._hang()
-
-        def closes() -> None:
-            self._tray("in")
-        with self._keys(self._state(dev, "0001001xx"), self._state(dev, "0000001xx"), lambda: "O", closes):
+        with self._keys(self._state(dev, "0001001xx"), self._state(dev, "0000001xx"), lambda: "O", self._stops):
             rc, out = self._load(dev)
-        self.assertEqual(rc, 1, out)
+        self.assertEqual(rc, 130, out)
         self.assertIn("The tray's sensor sees no disc any more.", out)
-        self.assertIn("ERROR 218", out)
 
     def test_e_the_tray_closing_by_itself_with_the_disc_on_it_is_a_landing(self) -> None:
         self._mounted()
@@ -12392,29 +12445,21 @@ class TestHangingDisc(_LoadRun):
 
     def test_m_r_sends_nothing_without_a_disc_in_the_hopper_or_with_one_on_the_tray(self) -> None:
         dev = self._hang()
-
-        def closes() -> None:
-            self._tray("in")
-            dev.state = "0000001xx"
-        with self._keys(lambda: "R", self._state(dev, "0101001xx", "R"), self._state(dev, "0100001xx"), closes):
+        with self._keys(lambda: "R", self._state(dev, "0101001xx", "R"), self._state(dev, "0100001xx"), self._stops):
             rc, out = self._load(dev)
         flat = self._flat(out)
-        self.assertEqual(rc, 1, out)
+        self.assertEqual(rc, 130, out)
         self.assertIn("Not loaded again: the hopper's sensor sees no disc. Press it into place, then R.", flat)
         self.assertIn("Not loaded again: the tray's sensor sees a disc on it.", flat)
         self.assertEqual(self._places(), 1, out)
 
     def test_n_a_disc_that_hangs_again_is_asked_about_again(self) -> None:
         dev = self._hang("0100001xx", FakeRead(b"OK"), FakeRead(b"AT+S00"))
-
-        def closes() -> None:
-            self._tray("in")
-        with self._keys(lambda: "R", lambda: None, closes):
+        with self._keys(lambda: "R", lambda: None, self._stops):
             rc, out = self._load(dev)
-        self.assertEqual(rc, 1, out)
+        self.assertEqual(rc, 130, out)
         self.assertEqual(out.count("The disc HANGS in the hopper"), 2, out)
         self.assertEqual(self._places(), 2, out)
-        self.assertIn("ERROR 218", out)
         self.assertIsInstance(read_marker(), Marker)
 
     # The question at the first load after a hang. Run 12, 2026-12-20: #372 hung at 13:46:51 and was seated
@@ -12455,6 +12500,7 @@ class TestHangingDisc(_LoadRun):
                 rc, out = self._load(self._seated())
             self.assertEqual(rc, 1, out)
             self.assertIn("No: nothing moved.", out)
+            self.assertIn(f"     {WAITS} stops too, nothing moves.\n", out)
             self.assertEqual(self._content(), line)
             self.assertEqual(self._places(), 0, out)
             self.assertEqual(self._tray_moves(), [], out)
@@ -15510,6 +15556,7 @@ class TestFrontBin(unittest.TestCase):
         self.assertEqual(child.wait(timeout=60), 0, child_output(scratch()))
         out = child_output(scratch())
         self.assertEqual((self._discs(), out.count(self.FULL)), (5, 2), out)
+        self.assertEqual(out.count(f"     {WAITS} ends the batch here too.\n"), 2, out)
         self.assertNotIn("the front bin is empty: go on", out)   # nobody at a terminal: no key is offered
         self.assertFalse(os.path.exists(PAUSE_FILE))
 
@@ -16265,6 +16312,7 @@ class TestStopRequest(_LoadRun):
         self.assertEqual(rc, 130, out)
         self.assertIn("WARNING 187 [130]: stopped at the stop request: nothing moved, nothing in hand; "
                       "INTERRUPTED: SIGINT while paused before the next load", out)
+        self.assertIn(f"to resume.\n  {WAITS} ends the batch here.\n", child_output(scratch()))
 
     def test_h_a_next_paused_on_error_stops_d_at_one_signal(self) -> None:
         write_fake_tool(scratch(), "reader", _FAKE_TOOLS["reader"] + "exit 2\n")
@@ -16385,6 +16433,7 @@ class TestFailedRead(unittest.TestCase):
             rc, out = self.answered("mounted", "stop", *verb, "--pause-on-err")
             self._check_d(verb, rc, out, log0)
             self.assertIn("the reader exited 2; the pause answer `stop`", out)
+            self.assertIn(f"  {WAITS} stops here too, the disc in the drive.\n", out)
 
     def test_d_a_reject_in_the_command_file_answers_no_paused_run(self) -> None:
         import contextlib, io

@@ -628,6 +628,10 @@ reader's process group, and SIGKILL 10 s later if any of it still runs. The run
 then stops with `WARNING 079 [130]: stopped at the read`; the disc is not rejected.
 While the reader runs, a second Ctrl-C does not cut that short.
 
+**A pause has no time limit.** Wherever my-nimbie waits for a person (a hanging disc, the
+question after one, a full bin, `my-nimbie pause`, a failed read under `--pause-on-err`) it
+waits as long as it takes and says so; Ctrl-C ends the wait, and with it the run, as above.
+
 ### Where the disc is, and what comes next
 
 A stop names one of seven places, then how to go on (the column `next:`). In a run it names the
@@ -717,8 +721,9 @@ With a person at the terminal (stdin is one, the run in its foreground) `load`, 
   hands are, so only the key closes the tray.
 
 After either the discs taken out can go back into the hopper. PLACE is never repeated without
-`R`, and a key pressed before the question is dropped. A tray that closes under the hanging disc
-stops M with ERROR 218, Ctrl-C with WARNING 219 (rc 130), the marker kept.
+`R`, and a key pressed before the question is dropped. When the Nimbie closes the tray under the
+hanging disc, the wait goes on: `R` then opens the tray first, and loads only when no disc is
+seen on it. Ctrl-C stops M with WARNING 219 (rc 130), the marker kept.
 
 **The next start asks.** Under the marker a hang left, `load`, `next` and `batch` at a terminal
 look first: with no disc on the tray, in the drive (`drutil status`) or in the gripper they
