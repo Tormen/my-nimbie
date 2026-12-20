@@ -318,6 +318,13 @@ def _script_version_string() -> str:
     return f"my-nimbie {SCRIPT_VERSION} (commit {SCRIPT_COMMIT}, build {_script_build_id()})"
 
 
+# -O (or PYTHONOPTIMIZE) strips the asserts that guard the motions and the stop records. Refused
+# here, before the venv re-exec: that passes sys.argv, not -O, so only this process sees python3 -O.
+if not __debug__:
+    err("226", "my-nimbie runs without -O: -O strips the asserts that guard its motions and stop records; "
+               "run it as `my-nimbie ...` or `python3 my-nimbie.py ...`, with PYTHONOPTIMIZE unset")
+
+
 # ---------------------------------------------------------------------------
 # Venv bootstrap: ensure we run inside a venv with pyusb installed.
 # If not, create the venv, install deps, and re-exec ourselves in it.
@@ -14561,9 +14568,11 @@ class TestGlobalFlags(unittest.TestCase):
     rc 2 (the bare -L was moved in front alone and took `batch` as its FILE)."""
 
     @staticmethod
-    def _child(*args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([sys.executable, "-B", os.path.realpath(__file__), *args],
-                              capture_output=True, text=True, timeout=120, env=test_env(scratch()))
+    def _child(*args: str, py: tuple[str, ...] = (), env: dict[str, str] | None = None
+               ) -> subprocess.CompletedProcess[str]:
+        """The tool with ARGS in a child, PY its interpreter flags, ENV added to the test environment."""
+        return subprocess.run([sys.executable, "-B", *py, os.path.realpath(__file__), *args],
+                              capture_output=True, text=True, timeout=120, env=test_env(scratch(), {**os.environ, **(env or {})}))
 
     @staticmethod
     def _logged(path: str) -> str:
@@ -14628,6 +14637,18 @@ class TestGlobalFlags(unittest.TestCase):
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-800:])
         self.assertLess(took, 2.0, f"exit took {took:.1f} s")
         self.assertIn("status -L", self._logged(log))
+
+    def test_e_refuses_O(self) -> None:
+        # -O strips the asserts that guard the motions and the stop records; v2.6 ran it
+        r = self._child("--config", os.path.join(scratch(), "conf"), "--dry", "status", py=("-O",))
+        self.assertEqual(r.returncode, 1, (r.stdout + r.stderr)[-800:])
+        self.assertIn("ERROR 226 [1]: my-nimbie runs without -O", r.stderr)
+
+    def test_f_refuses_PYTHONOPTIMIZE(self) -> None:
+        # the venv re-exec passes sys.argv, not -O: only PYTHONOPTIMIZE reaches the child
+        r = self._child("--config", os.path.join(scratch(), "conf"), "--dry", "status", env={"PYTHONOPTIMIZE": "1"})
+        self.assertEqual(r.returncode, 1, (r.stdout + r.stderr)[-800:])
+        self.assertIn("ERROR 226 [1]: my-nimbie runs without -O", r.stderr)
 
 
 class TestPoison(unittest.TestCase):

@@ -637,6 +637,12 @@ command on a machine: "Upgrading from 2.3".
 | 2 | usage: a verb, flag or value my-nimbie does not take |
 | 130 | a signal: Ctrl-C, SIGTERM, SIGHUP or `my-nimbie cancel` (below) |
 
+### Running with -O
+
+my-nimbie refuses `python3 -O` and a set `PYTHONOPTIMIZE` with `ERROR 226 [1]`,
+before it touches the device: -O strips the asserts that guard its motions and its
+stop records. Run it as `my-nimbie ...` or `python3 my-nimbie.py ...`.
+
 ### Ctrl-C and other signals
 
 Ctrl-C finishes the motion in progress, then stops (rc 130); its line (a `WARNING`,
