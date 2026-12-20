@@ -1035,10 +1035,10 @@ All status responses are ASCII strings prefixed with `"AT+"`:
 |------|---------|
 | `AT+O` | Operation accepted / success (generic OK) |
 | `AT+S00` | No disc on the tray: after LIFT, nothing to lift; after PLACE, the disc did not land (it hung tilted in the hopper, 2026-12-20) |
-| `AT+S01` | Error when drive picks up disc (multi-drive EXE context; meaning on NB21 unknown) |
+| `AT+S01` | Error when drive picks up disc (tested only by BSUtility's dual-drive thread; meaning on NB21 unknown) |
 | `AT+S03` | Dropper/mechanism error (disc already lifted, or mechanism stuck) |
 | `AT+S07` | Disc successfully placed on tray |
-| `AT+S08` | Output bin not attached properly (BSUtility EXE; meaning on NB21 unknown) |
+| `AT+S08` | Output bin not attached properly (tested only by BSUtility's dual-drive thread; meaning on NB21 unknown) |
 | `AT+S10` | Tray is in the wrong state (e.g. tray closed when place_disc needs it open) |
 | `AT+S12` | Tray already has a disc |
 | `AT+S14` | Hopper is empty (no disc in input queue) |
@@ -1451,7 +1451,47 @@ engineering section below: [BS Utility (Windows) — Reverse Engineering](#bs-ut
 | Stored at | `,archive/BSUtility/BSUtility_3_0_0_1.exe` |
 | Format | PE32 executable (GUI) Intel 80386, stripped to external PDB, for MS Windows |
 
-### Second pass with Ghidra (2026-12-19)
+### The vendor's program, read from its code (2026-12-19, 2026-12-20)
+
+#### 2026-12-20 02:25  #FROM:`,archive/BSUtility/BSUtility_3_0_0_1.exe` (Apple objdump; the NB thread 0x40cadc-0x40dae4, annotated in `,archive/BSUtility/analysis-2026-12-20.local/`)
+
+What the vendor's test program does around PLACE on an NB21 (static reading, no runtime
+trace):
+
+- **It neither prevents, detects nor recovers from a disc that does not land.** It counts
+  PLACE as landed on `AT+O` or `AT+S07` alone. Every other reply, `AT+S00` included, shows
+  "An error occurs while loading a disc." with Retry/Cancel. Retry sends `52 01` again,
+  with the tray still open and no close or reopen in between, as often as a person clicks.
+  Cancel stops at once and leaves the tray and the disc where they are. `AT+S12` ("tray
+  already has disc") offers Try Again, Continue (close the tray as if the disc had landed)
+  and Cancel.
+- **One disc per click of Test, as a state machine** with one 500 ms sleep between any two
+  states: device information (`43 00`; a tray found out is closed, then 1.5 s; `3F 00`;
+  `49 00`; 16 EEPROM reads `49 01`), drive online, bit 1 (disc in the input bin), tray open
+  (SCSI eject, then `43 00` every 500 ms, at most 21 times, until bit 5 reads 1), PLACE,
+  close, open, LIFT, close, ACCEPT.
+- **It sends PLACE about 0.5 s after the first state read with the tray out**; my-nimbie
+  waits about 10.7 s (bit 5 read twice 1 s apart, then bit 3 polled for `BIT3_WAIT_S`).
+  It reads bit 1 before opening the tray, my-nimbie after. Nothing is read after PLACE:
+  the next action is the tray close, 500 ms later.
+- **PLACE goes out twice by itself only when the reply lacks `OK` or `AT+`**: the sender
+  joins the packets up to the first one containing `AT+` with `;` (gives up after 31
+  empty reads) and re-sends after 100 ms while either is missing. With the observed `OK`,
+  `AT+S00` it does not.
+- **`52 90` is not an NB21 command in the vendor's flow:** only the NK50Y thread sends it,
+  for its second unit (an NB11), when the drive tray did not read open within 20 passes
+  and the user picked Continue; its reply is judged like PLACE's.
+- **`52 99` on the NB is LIFT's recovery only** (after `AT+S12` on LIFT: close, `52 99`,
+  open, LIFT again). The dual-drive (Xb) thread also sends it at the start of a test when
+  the first character of its own state string reads `1`, and as a general recovery.
+- **`AT+S01` and `AT+S08` are tested only in the dual-drive (Xb) thread**, never in the NB
+  thread.
+
+What follows for my-nimbie (inferred): no software cause of the tilt is in the vendor's
+code; its own flow meets `AT+S00` the same way and leaves it to a person. The differences
+worth a test, cheapest first: the 10.7 s between tray out and PLACE (no known mechanism
+links it to the tilt), and a repeated PLACE after `AT+S00` with the tray open, which the
+vendor offers and our machine has never been sent.
 
 #### 2026-12-19 01:30  #FROM:`,archive/BSUtility/BSUtility_3_0_0_1.exe` (Ghidra 12.2 headless, Apple objdump)
 
@@ -1475,8 +1515,8 @@ Corrections to the sections below, from the disassembly:
   reads of 8 bytes, sent at every test start). Neither was sent by us yet.
 - **`52 03` (REJECT) is not in the vendor's table and is never sent by it.** The vendor
   has `52 02` ACCEPT, `52 01` PLACE, `47 01` LIFT, `52 99` (recovery after `AT+S12` on
-  LIFT: close tray, `52 99`, open tray, LIFT again), `52 90` (drop from the input bin with
-  no drive tray under it; inference), `47 99` (XB models only).
+  LIFT: close tray, `52 99`, open tray, LIFT again), `52 90` (sent only by the NK50Y
+  thread: 2026-12-20 above), `47 99` (XB models only).
 - **Not in the binary at all:** `4A`, `55`, `56`, any firmware or bootloader code, and the
   strings `AT+S00`, `AT+S03`, `AT+S10`, `AT+S14`, `AT+E09`. Known AT+ strings: `AT+?`,
   `AT+E`, `AT+I00`, `AT+I99`, `AT+O`, `AT+S01`, `AT+S07`, `AT+S08`, `AT+S12`.
@@ -1484,7 +1524,7 @@ Corrections to the sections below, from the disassembly:
   The NB code reads only bit 1 (disc in input bin) and bit 5 (tray out); bits 0, 2, 3, 4, 6,
   7, 8 are never read.
 - **Reply rule:** the central sender re-sends a command after 100 ms unless the joined reply
-  holds both `OK` and `AT+`; the result is the first packet containing `AT+`; success is
+  holds both `OK` and `AT+`; the result is the packets up to the first one containing `AT+`, joined by `;`; success is
   `AT+O` (PLACE also `AT+S07`). An `AT+E` reply raises Retry/Cancel and the retry sends
   `3F` instead of the motion command; the digits after `AT+E` are never parsed.
 - **Timing:** no `Sleep()`; waits are 100 ms (resend and drive discovery), 500 ms (between
