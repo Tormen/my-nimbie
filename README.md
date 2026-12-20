@@ -1035,8 +1035,9 @@ Packets are `00 00 CMD PARAM 00 00 00 00`; video times are good to about 0.5 s.
   the two right ones, so those let go first. Both discs that were put back after a
   failure landed (runs 4 and 6): that fits a disc property that depends on how the disc
   is turned (a warp, a burr at the rim, uneven thickness), but nothing here shows one.
-- **After a failure** the bits read `{0000011xx}`: bit 1 went from 1 to 0, bit 3 stayed
-  0. The tilted disc is out of the hopper sensor's view and not on the tray.
+- **After a failure** bit 3 stays 0: the disc is not on the tray. Bit 1 does not tell:
+  with the disc hanging tilted it read 0 (`{0000011xx}`) after runs 1 and 5, and 1 after
+  run 7 (below).
 - **The hopper sensor (bit 1) sees how a disc sits, not only whether one is there:** after
   the first failure it read 0 with the tilted disc still in the hopper, and before run 4
   it read 0 with the Maxell lying flat in view of the camera, then 1 once the owner took
@@ -1055,6 +1056,39 @@ Packets are `00 00 CMD PARAM 00 00 00 00`; video times are good to about 0.5 s.
   The `AT+S12` of 2026-12-19 came from a LIFT sent straight after PLACE; my-nimbie
   always closes and reopens between them, and stops on `AT+S12` with ERROR 140 (b5)
   rather than retry: that reply came with the disc already in the gripper.
+
+#### 2026-12-20 10:44 to 10:57  #FROM:run 7, one filmed disc (v2.6 `load`, no read), PLACE repeated with the tray open; the owner's look and two photos; evidence in `,archive/hardware-runs-2026-12-20.local/`
+
+Disc: Maxell M1-369, lying flat in the hopper before. "Left" is the side opposite the
+LEDs, the one with a single cam wheel.
+
+| PLACE | reply | state after | the disc |
+|---|---|---|---|
+| 1st, 10:44:26 | `OK`, `AT+S00` after 11.8 s | `{0100011xx}` | hung on the left wheel, as in runs 1, 2 and 5 |
+| 2nd, 10:44:54 | `OK`, `AT+S00` after 11.8 s | `{0000011xx}` | came off the left wheel, dropped almost level, not onto the tray |
+| 3rd, 10:45:36 and again 10:47:00 | `OK`, `AT+S14` after 0.12 s | `{0000011xx}` | nothing moved |
+
+- **A second PLACE frees the disc from the wheel but does not land it.** It runs the full
+  cycle. The disc's left rim slid about 4 mm to the right 0.9 to 2.3 s after the motor
+  started (29 px at 1600x1200), and the loudest sound came at 2.9 s; after 3.5 s the disc
+  moved less than 2 mm.
+- **What held it then** (the owner, looking in from the side): a black ring that lies
+  below the white wheels, on the left, where the disc had hung. A light push down on the
+  left side dropped it onto the tray; the rim had no scratches.
+- **PLACE looks at the hopper sensor before it moves anything:** with bit 1 reading 0 it
+  answered `AT+S14` in 0.12 s and `Supply-N` stayed the same. So a disc stuck below the sensor
+  cannot be moved by another PLACE.
+- **my-nimbie must not repeat PLACE by itself:** with a stack in the hopper, the second
+  PLACE may bring down the next disc on top of the stuck one.
+- **DIAG's `Supply-N` counts PLACE cycles, not landed discs:** it went from 209 to 217 over
+  the day's eight PLACEs that ran, three landed and five not, and stayed 217 over both
+  `AT+S14`. `Supply-E` stayed 10: the machine does not count a hung disc as an error.
+- **Afterwards** the tray was found closed with the disc in the drive (who closed it was
+  not seen); `reset --check-gripper` twice removed the marker without sending `ACCEPT`,
+  and `eject go` put the disc on the front bin.
+- **Inferred, not proven:** all four failures hung on the left side, so something favours
+  that side: a machine that is not level, the left wheel sitting lower or later than the
+  right two, or the black ring. The level is the cheapest to check.
 
 ### Output bins (owner's report, 2026-12-19 and 2026-12-20)
 
@@ -1137,14 +1171,14 @@ All status responses are ASCII strings prefixed with `"AT+"`:
 | Code | Meaning |
 |------|---------|
 | `AT+O` | Operation accepted / success (generic OK) |
-| `AT+S00` | No disc on the tray: after LIFT, nothing to lift; after PLACE, the disc did not land (it hung tilted in the hopper, 2026-12-20) |
+| `AT+S00` | No disc on the tray: after LIFT, nothing to lift; after PLACE, the disc did not land (it hung tilted in the hopper, or lay on the black ring below the wheels, 2026-12-20) |
 | `AT+S01` | Error when drive picks up disc (tested only by BSUtility's dual-drive thread; meaning on NB21 unknown) |
 | `AT+S03` | Dropper/mechanism error (disc already lifted, or mechanism stuck) |
 | `AT+S07` | Disc successfully placed on tray |
 | `AT+S08` | Output bin not attached properly (tested only by BSUtility's dual-drive thread; meaning on NB21 unknown) |
 | `AT+S10` | Tray is in the wrong state (e.g. tray closed when place_disc needs it open) |
 | `AT+S12` | Tray already has a disc |
-| `AT+S14` | Hopper is empty (no disc in input queue) |
+| `AT+S14` | The hopper sensor (bit 1) sees no disc; nothing moves. A disc may still be stuck below the sensor (2026-12-20 10:45) |
 | `AT+E09` | Hardware error / unknown command |
 
 **Important:** a mechanical operation (`PLACE_DISC`, `LIFT_DISC`, `ACCEPT`,
@@ -1498,7 +1532,7 @@ name/value pairs:
 | Counter | Description |
 |---------|-------------|
 | `OL-Timer` | Overload timer value |
-| `Supply-N` | Supply normal counter |
+| `Supply-N` | Supply normal counter: one per PLACE that ran, landed or not (2026-12-20) |
 | `Supply-E` | Supply error counter |
 | `Pulley-E` | Pulley error counter |
 | `Pick-N` | Pick (grab disc) normal counter |
@@ -1591,10 +1625,10 @@ trace):
   thread.
 
 What follows for my-nimbie (inferred): no software cause of the tilt is in the vendor's
-code; its own flow meets `AT+S00` the same way and leaves it to a person. The differences
-worth a test, cheapest first: the 10.7 s between tray out and PLACE (no known mechanism
-links it to the tilt), and a repeated PLACE after `AT+S00` with the tray open, which the
-vendor offers and our machine has never been sent.
+code; its own flow meets `AT+S00` the same way and leaves it to a person. The difference
+worth a test: the 10.7 s between tray out and PLACE (no known mechanism
+links it to the tilt). The vendor's repeated PLACE after `AT+S00` was tried on 2026-12-20
+10:44 (see that run): it does not land the disc.
 
 #### 2026-12-19 01:30  #FROM:`,archive/BSUtility/BSUtility_3_0_0_1.exe` (Ghidra 12.2 headless, Apple objdump)
 
