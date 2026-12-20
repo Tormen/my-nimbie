@@ -108,9 +108,7 @@ class Place:
             return (f"take {n} off the tray or out of the drive (`my-nimbie open-tray` first), and look at the dropper "
                     f"and the cam wheels and take out what you see; then `my-nimbie close-tray` and {CHECK_GRIPPER}")
         if self.letter == "M":
-            return (wait_part(marker) + look_text(marker if isinstance(marker, Marker) else None,
-                                                  f"with the tray out, `my-nimbie close-tray`; then {CHECK_GRIPPER}: "
-                                                  f"it says what it sees and what comes next"))
+            return wait_part(marker) + look_text(marker if isinstance(marker, Marker) else None, M_THEN)
         if self.letter == "H":
             return (f"take out by hand what you see on the tray, in the dropper or the cam wheels; then, the tray "
                     f"closed, {CHECK_GRIPPER}: it says what comes next")
@@ -1539,6 +1537,13 @@ def refuse_run(verb: str, r: RunRefusal) -> str:
 # then 2.4 sends nothing.
 CHECK_GRIPPER: Final = ("(hopper empty; if ERROR is lit or flashes: nothing else to send) "
                         "`my-nimbie reset --check-gripper`")
+# What M's next says after its look: the place table's M, and 132's once PLACE answered.
+M_THEN: Final = f"with the tray out, `my-nimbie close-tray`; then {CHECK_GRIPPER}: it says what it sees and what comes next"
+# 132's first look once PLACE answered: every PLACE answered AT+S00 on film left the disc
+# hanging tilted on a cam wheel in the hopper (README, the 2026-12-20 runs); pushed down,
+# it would go into the wheels.
+HOPPER_FIRST: Final = ("look in the hopper first: a disc that did not land may hang tilted there, on a cam wheel; free it "
+                       "by lifting its low edge from above the cam wheels, never push it down")
 # The one text that says to switch the Nimbie off and on: check-gripper's e5 and
 # e8, once ACCEPT showed the gripper empty or the look found the disc on the
 # front bin, with the Nimbie emptied and looked at; everywhere else a disc may
@@ -3561,6 +3566,21 @@ def rule_r(packets: list[str]) -> str | None:
     return None
 
 
+def place_state_text(state: NimbieState | Malformed | None) -> str:
+    """132's evidence from the state read after PLACE's AT+ reply: the bits,
+    then bit 1 and bit 3 by name. Bit 1 = 0 is said to be no proof of an
+    empty hopper: after every AT+S00 on film it read 0 with the disc hanging
+    tilted in the hopper (README, the 2026-12-20 runs)."""
+    if state is None:
+        return "then no reply to the state read"
+    if isinstance(state, Malformed):
+        return f"then the state read: {state.text()}"
+    b1 = "1 (a disc in the hopper)" if state["disc_available"] else \
+        "0 (no proof the hopper is empty: a disc hanging tilted there reads 0 too)"
+    b3 = "1 (a disc on the tray)" if state["disc_in_tray"] else "0 (nothing on the tray)"
+    return f"then the state {state['raw']}: bit 1 reads {b1}, bit 3 reads {b3}"
+
+
 def state_of(bits: str) -> NimbieState:
     """The named bits of a GET_STATE's `{..}`."""
     def bit(pos: int) -> bool:
@@ -4263,8 +4283,9 @@ class NimbieDevice:
             self.close_tray(Place("N", nr))
         check_point("175", Place("N", nr, flavor, verb), "after the open, before PLACE; the empty tray closed")
         # 3. the marker, then PLACE
+        place = Marker(nr, int(time.time()), "PLACE", state["raw"], os.getpid(), motion="PLACE")
         try:
-            write_marker(Marker(nr, int(time.time()), "PLACE", state["raw"], os.getpid(), motion="PLACE"))
+            write_marker(place)
         except OSError as e:
             stop("129", "the marker", Place("N", nr), f"{MARKER_FILE}: the PLACE marker not written "
                  f"({e.strerror}): PLACE not sent; the tray is out and empty")
@@ -4288,7 +4309,13 @@ class NimbieDevice:
                  "a disc left the hopper and is not on the tray; the tray is out")
         what = (f"no reply to PLACE within {PLACE_YOUNG_S} s" if not packets
                 else f"PLACE answered {' '.join(packets)}" + ("" if reply else " (out of rule R's shape)"))
-        stop("132", "PLACE_DISC", Place("M", nr), f"{what}; the tray is out")
+        if not any(p.startswith("AT+") for p in packets):   # PLACE may still run: the marker stays young
+            stop("132", "PLACE_DISC", Place("M", nr), f"{what}; the tray is out")
+        # An AT+ ended PLACE: the marker names no running motion (so no wait), and a state read shows the bits
+        after = place_state_text(self.read_state())
+        ok, what = write_or_note(dataclasses.replace(place, motion=None), what)
+        nxt = wait_part(None if ok else read_marker()) + HOPPER_FIRST + "; then " + look_text(None, M_THEN)
+        stop("132", "PLACE_DISC", Place("M", nr, next=nxt), f"{what}; {after}; the tray is out")
 
     def _load_step1(self, nr: int | None, settle_s: float, flavor: str | None, verb: str | None) -> None:
         """`load` step 1, the decision table's a-rows a0 and a3-a7 (a1 and a2,
@@ -11450,6 +11477,29 @@ class TestLoadDisc(_LoadRun):
         out = self._jam(None)
         self.assertIn("No disc in drive.", out)
         self.assertNotIn("died while placing", out)
+
+    def test_r_place_s00_names_the_state_read_the_hopper_first_and_asks_no_wait(self) -> None:
+        # the run of 2026-12-20 00:27:52: PLACE answered OK AT+S00 after 11.8 s, the bits then {0000011xx}
+        # (bit 1 1 -> 0), the disc hanging tilted on a cam wheel in the hopper
+        dev = IdleDev("0100001xx")
+        dev.script(CMD_PLACE_DISC, FakeRead(b"OK"),
+                   FakeRead(b"AT+S00", hook=lambda: setattr(dev, "state", "0000001xx")))
+        rc, out = self._load(dev)
+        flat = self._flat(out)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 132 [1]: stopped at PLACE_DISC: #? may be in the mechanism", flat)
+        self.assertIn("PLACE answered OK AT+S00; then the state 0000011xx: bit 1 reads 0 (no proof the hopper "
+                      "is empty: a disc hanging tilted there reads 0 too), bit 3 reads 0 (nothing on the tray); "
+                      "the tray is out", flat)
+        self.assertIn("next: look in the hopper first: a disc that did not land may hang tilted there, on a cam "
+                      "wheel; free it by lifting its low edge from above the cam wheels, never push it down; then "
+                      "look at", flat)
+        self.assertNotIn("wait until", flat)
+        m = read_marker()
+        assert isinstance(m, Marker), m
+        self.assertEqual((m.step, m.motion, m.reply), ("PLACE", None, None))
+        rc, out = self._main(["close-tray"], IdleDev("0000001xx"))   # no young marker refuses it
+        self.assertNotIn("wait until", self._flat(out))
 
 
 class TestTableB(_EjectRun):
