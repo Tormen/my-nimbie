@@ -430,10 +430,11 @@ The status file contains key=value pairs: `state`, `mode`, `pid`, `flavor`,
 A `batch` that ends normally (`--max` reached, the hopper empty) closes with
 `Processed: <n>`: the number of disc lines it wrote to the result file.
 
-A `batch` or `next` that stops on an error ends with the summary, then its stop
-line, last: `ERROR <code> [<rc>]: stopped at <what>: <where the disc is>; <evidence>;
-next: <what to do>`. The status file then says `state=stopped` and `stop=<code>
-<place> <disc>` (`-` for no place, `?` for no disc number), and the result file's
+A `batch` or `next` that stops on an error ends with the summary, then its stop, last:
+`ERROR <code> [<rc>]: stopped at <what>: <where the disc is>`, what is known, a `-` line
+each, and `How to go on:` with the steps numbered, or a `-` line per choice; no line is over
+100 columns unless a path or a command is. The status file then says `state=stopped` and
+`stop=<code> <place> <disc>` (`-` for no place, `?` for no disc number), and the result file's
 last line is `STOPPED <code>`. The stop line comes after the status collector's
 last read, up to 25 s after the summary; when that read has not ended by then,
 the line says so. A run that ends normally while that read has not ended after
@@ -602,7 +603,7 @@ While the reader runs, a second Ctrl-C does not cut that short.
 
 ### Where the disc is, and what comes next
 
-A stop line names one of eight places, then one `next:`. In a run it names the
+A stop names one of eight places, then how to go on (the column `next:`). In a run it names the
 run's command again, with `--offset <M>` (M = N - 1, so it starts at #N); `#?` is a
 disc whose number is not known. Every next that sends you to check-gripper reads,
 in full, "(hopper empty; if ERROR is lit or flashes: nothing else to send)

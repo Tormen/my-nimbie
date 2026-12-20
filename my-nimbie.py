@@ -10,7 +10,10 @@ batch disc processing with configurable commands (e.g. my-handbrake).
 from __future__ import annotations
 
 import dataclasses
+import re
+import textwrap
 import threading
+from collections.abc import Callable
 from typing import Final, Literal
 
 # SCRIPT_VERSION names the release these bytes are BASED on, SCRIPT_COMMIT the
@@ -131,6 +134,52 @@ class Place:
         return f"fix what the line names; then `{self.command('--offset', self._m())}`, which starts at {self._n()}"
 
 
+STOP_WIDTH: Final = 100   # columns of a stop on the screen
+
+
+def wrap_kept(text: str, width: int, first: str, rest: str) -> list[str]:
+    """TEXT wrapped to WIDTH columns, the first line prefixed FIRST and the
+    others REST, with no backtick span (a command) split across lines and no
+    break at a hyphen (`--sign-and-reset` stays whole)."""
+    kept = re.sub(r"`[^`]*`", lambda m: m.group(0).replace(" ", "\u00a0"), text)
+    lines = textwrap.wrap(kept, width, initial_indent=first, subsequent_indent=rest,
+                          break_on_hyphens=False, break_long_words=False)
+    return [line.replace("\u00a0", " ") for line in lines]
+
+
+def split_parts(text: str) -> list[str]:
+    """TEXT at each "; " outside backticks and parentheses, no part empty."""
+    parts: list[str] = []
+    start = depth = 0
+    quoted = False
+    for i, c in enumerate(text):
+        if c == "`":
+            quoted = not quoted
+        elif not quoted:
+            depth += (c == "(") - (c == ")")
+            if c == ";" and depth <= 0 and text[i + 1:i + 2] == " ":
+                parts.append(text[start:i])
+                start = i + 2
+    parts.append(text[start:])
+    return [x.strip() for x in parts if x.strip()]
+
+
+def next_lines(text: str) -> list[str]:
+    """A next (its parts joined by "; ") as a person reads it: "How to go on:",
+    then numbered steps, or a dash each when there is one only or a choice (a
+    part opens with "or "); no line over STOP_WIDTH columns."""
+    steps = split_parts(text)
+    if not steps:
+        return []
+    lines = ["  How to go on:"]
+    choice = len(steps) == 1 or any(x.startswith("or ") for x in steps)
+    for i, step in enumerate(steps, 1):
+        mark = "    - " if choice else f"    {i}. "
+        step = step.removeprefix("then ")
+        lines += wrap_kept(step[0].upper() + step[1:], STOP_WIDTH, mark, " " * len(mark))
+    return lines
+
+
 @dataclasses.dataclass(frozen=True)
 class Stop:
     """One stop of this process: what err recorded, by which thread, and where."""
@@ -155,6 +204,27 @@ class Stop:
             parts.append(f"next: {nxt}")
         return "; ".join(parts)
 
+    def screen(self) -> str:
+        """The stop as a person reads it, no line over STOP_WIDTH columns:
+        `ERROR <code> [<rc>]: stopped at <text>: <where>`, what is known below
+        it, a dash each, then the next: numbered steps, or a dash each when it
+        offers a choice (a part opens with "or "). With no place: TEXT, its own
+        lines kept."""
+        head = f"ERROR {self.code} [{self.rc}]: "
+        if self.place is None:
+            first, *rest = self.text.split("\n")
+            lines = wrap_kept(head + first, STOP_WIDTH, "  ", "    ")
+            for x in rest:
+                pad = " " * (len(x) - len(x.lstrip()))
+                lines += [x] if len(x) <= STOP_WIDTH else wrap_kept(x.strip(), STOP_WIDTH, pad, pad + "  ")
+            return "\n".join(lines)
+        where, *known = split_parts(self.place.where_text())
+        lines = wrap_kept(f"{head}stopped at {self.text}: {where}", STOP_WIDTH, "  ", "    ")
+        for part in known + split_parts(self.evidence):
+            lines += wrap_kept(part, STOP_WIDTH, "    - ", "      ")
+        lines += next_lines(self.place.next_text(read_marker()))
+        return "\n".join(lines)
+
 
 class Stopped(SystemExit):
     """A stop raised: carries its Stop, exits with its rc; whoever catches it
@@ -176,6 +246,9 @@ def _silent_stop_excepthook(args: threading.ExceptHookArgs) -> None:
 
 
 threading.excepthook = _silent_stop_excepthook
+
+# how a stop is printed; the suite puts its own in place (stop_checked), which holds the layout to line()
+_stop_printed: Callable[[Stop], str] = Stop.screen
 
 _STOP: Stop | None = None          # the stop of this process: err records it first
 _STOP_LOCK = threading.Lock()      # taken by err only, from its record to its raise
@@ -213,7 +286,7 @@ def err(code: str, text: str = "", rc: int = 1, place: Place | None = None, evid
         rec = Stop(code, text, rc, thread.name, place, evidence)
         _STOP = rec  # pyright: ignore[reportConstantRedefinition]
         if not _IN_RUN:
-            print(f"\n  ERROR {code} [{rc}]: {rec.line()}\n", file=sys.stderr)
+            print(f"\n{_stop_printed(rec)}\n", file=sys.stderr)
         raise Stopped(rec)
 
 
@@ -310,6 +383,7 @@ if os.path.realpath(sys.prefix) != os.path.realpath(VENV_DIR):
 # ---------------------------------------------------------------------------
 
 import argparse
+import collections
 import configparser
 import contextlib
 import datetime
@@ -318,14 +392,12 @@ import fcntl
 import grp
 import math
 import pwd
-import re
 import select
 import shlex
 import shutil
 import signal
 import tempfile
 import termios
-import textwrap
 import time
 import tty
 from array import array
@@ -1562,11 +1634,16 @@ HANG_STEPS: Final = (
     "take out every other disc above it",
     "tray OUT: ease the disc's stuck side towards the middle, off the white wheel or the black ring below the "
     "wheels, then down, until the disc drops flat onto the tray",
-    "tray CLOSED (it closes by itself within minutes): never push, the disc would fall into the machine; lift it "
+    "tray CLOSED (it closes by itself within minutes): never push, the disc would fall into the machine: lift it "
     "out from above",
 )
-HANG_NEXT: Final = ("the disc most likely hangs in the hopper: " + "; ".join(HANG_STEPS) + "; with the tray out and "
-                    f"empty, `my-nimbie close-tray`; then {CHECK_GRIPPER}: it says what it sees and what comes next")
+_HANG_OUT: Final = ("the disc most likely hangs in the hopper: take out every other disc above it; lift it out from "
+                    "above: never push it while the tray is closed, it would fall into the machine")
+HANG_NEXT: Final = (f"{_HANG_OUT}; press it back into place between the three white wheels, with no other disc above "
+                    "it, or leave it out; run the command again at a terminal: it says where it sees a disc, and asks "
+                    "before anything moves")
+# a disc below the hopper's sensor (AT+S14 after bit 1 read 1): its marker is not a hang's, so the next load refuses
+LOW_NEXT: Final = f"{_HANG_OUT}; then, the tray closed, {CHECK_GRIPPER}: it says what comes next"
 HANG_POLL_S: Final = 0.5   # between two state reads while a person frees a hanging disc
 NOT_IN_HOPPER: Final = "the hopper's sensor sees no disc. Press it into place"
 # The two ways on from a hang, a key each at the terminal (_freed_by_hand)
@@ -2246,7 +2323,7 @@ def first_run(verb: str) -> str | None:
             stop("112", "the process check", Place("N", next=PROCESS_NEXT), evidence)
         for line in lines:
             msg(f"  {line}")
-        msg(f"  next: {PROCESS_NEXT}")
+        msg("\n".join(next_lines(PROCESS_NEXT)))
         return "the first run: a my-nimbie process runs"
     if verb in ("status", "unmount"):
         skip = marker_rules(verb)
@@ -3303,16 +3380,6 @@ def cmd_create_config(path: str | None) -> None:
 
     msg(f"Example config written to: {path}")
     msg(f"  Edit it to match your setup, then run: my-nimbie batch")
-
-
-def wrap_kept(text: str, width: int, first: str, rest: str) -> list[str]:
-    """TEXT wrapped to WIDTH columns, the first line prefixed FIRST and the
-    others REST, with no backtick span (a command) split across lines and no
-    break at a hyphen (`--sign-and-reset` stays whole)."""
-    kept = re.sub(r"`[^`]*`", lambda m: m.group(0).replace(" ", "\u00a0"), text)
-    lines = textwrap.wrap(kept, width, initial_indent=first, subsequent_indent=rest,
-                          break_on_hyphens=False, break_long_words=False)
-    return [line.replace("\u00a0", " ") for line in lines]
 
 
 # ---------------------------------------------------------------------------
@@ -4445,7 +4512,7 @@ class NimbieDevice:
             return state
         # 5. S14 after bit 1 read 1; 6. anything else
         if reply == AT_HOPPER_EMPTY:
-            stop("131", "PLACE_DISC", Place("M", nr, next=HANG_NEXT), f"PLACE answered {' '.join(packets)} after "
+            stop("131", "PLACE_DISC", Place("M", nr, next=LOW_NEXT), f"PLACE answered {' '.join(packets)} after "
                  "bit 1 read 1: it saw no disc at the hopper sensor and moved nothing; a disc may lie below that "
                  "sensor; the tray is out")
         what = (f"no reply to PLACE within {PLACE_YOUNG_S} s" if not packets
@@ -5817,7 +5884,7 @@ def _check_gripper(nimbie: NimbieDevice, settle_s: float, result_file: str) -> N
             nr = None if m0 is None else m0.nr
             place = Place("T" if state["tray_out"] else "D", nr, *_last_run())
             remove_marker()
-            msg(f"  {place.where_text()} ({seen}); next: {place.next_text()}")
+            msg("\n".join([f"  {place.where_text()} ({seen})", *next_lines(place.next_text())]))
             return
         if m0 is None:   # d3
             ok, evidence = write_or_note(Marker(None, int(time.time()), "HAND", state["raw"], os.getpid()),
@@ -6918,10 +6985,10 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
             if disc_on_tray:
                 msg(f"  Disc in drive! (in_tray={state['disc_in_tray']}, lifted={state['disc_lifted']})")
                 letter: Letter = "H" if state["disc_lifted"] else "T" if state["tray_out"] else "D"
-                msg(f"    next: {Place(letter, None, *_last_run()).next_text()}")
+                msg("\n".join(next_lines(Place(letter, None, *_last_run()).next_text())))
             elif disc_in_closed_drive:
                 msg(f"  Disc in closed drive (confirmed by optical drive)")
-                msg(f"    next: {Place('D', None, *_last_run()).next_text()}")
+                msg("\n".join(next_lines(Place('D', None, *_last_run()).next_text())))
             else:
                 msg(f"  No disc in drive.")
                 m = read_marker()
@@ -7050,13 +7117,13 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
 
     if lifted:
         stage = "5/5  Disc grabbed by gripper — waiting for accept/reject drop"
-        advice = f"  next: {Place('H').next_text()}"
+        advice = "\n".join(next_lines(Place('H').next_text()))
     elif in_tray and not tray_out:
         stage = "3/5  Disc in drive (tray closed) — ready for read/rip"
-        advice = f"  next: {Place('D', None, None, 'next').next_text()}"
+        advice = "\n".join(next_lines(Place('D', None, None, 'next').next_text()))
     elif in_tray and tray_out:
         stage = "2/5  Disc on open tray — waiting for tray close"
-        advice = f"  next: {Place('T', None, None, 'next').next_text()}"
+        advice = "\n".join(next_lines(Place('T', None, None, 'next').next_text()))
     elif tray_out and not in_tray:
         stage = "1/5  Tray open, empty — waiting for disc"
         advice = ("  Actions:\n"
@@ -7064,7 +7131,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
                   "    Place a disc manually on the tray, then run my-nimbie next <flavor>")
     elif not tray_out and not in_tray and not lifted and has_media:
         stage = "3/5  Disc in drive (tray closed, detected by optical drive)"
-        advice = f"  next: {Place('D', None, None, 'next').next_text()}"
+        advice = "\n".join(next_lines(Place('D', None, None, 'next').next_text()))
     elif not tray_out and not in_tray and not lifted:
         stage = "0/5  Idle — no disc in drive"
         if avail:
@@ -7079,7 +7146,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
 
     if may_hang(m, state) and not has_media:   # the bits read as in an empty machine: only the marker tells
         stage = f"?    A disc may hang in the hopper, above the {'OPEN' if tray_out else 'CLOSED'} tray"
-        advice = "\n".join(wrap_kept(f"next: {HANG_NEXT}", 96, "  ", "    "))
+        advice = "\n".join(next_lines(HANG_NEXT))
 
     msg(f"\n  Stage: {stage}")
     if avail:
@@ -7240,7 +7307,7 @@ def end_stopped(status: BatchStatus, collector: _CollectorThread | None, e: Base
             x for x in (rec.evidence, "the status collector's read had not ended after 25 s") if x))
         _STOP = rec  # pyright: ignore[reportConstantRedefinition]
     _IN_RUN = False  # pyright: ignore[reportConstantRedefinition]
-    print(f"\n  ERROR {rec.code} [{rec.rc}]: {rec.line()}\n", file=sys.stderr)
+    print(f"\n{_stop_printed(rec)}\n", file=sys.stderr)
     raise Stopped(rec)
 
 
@@ -9253,9 +9320,29 @@ _CHILD_LAUNCH: Final = ("import importlib.util, sys\n"
                         "m.run_child_case(sys.argv[2], sys.argv[3:])\n")
 
 
+def stop_checked(rec: Stop) -> str:
+    """What a test sees of a stop: its one-line record, so a test names the text
+    and not where it wraps. Every stop a test raises has its screen form held to
+    that line here: no line that could be broken is over STOP_WIDTH columns, and
+    no word of the line is missing. A form that fails says so in the line's place."""
+    screen = rec.screen()
+    bare = [re.sub(r"^ *(- |[0-9]+\. )?", "", x) for x in screen.splitlines()]
+    wide = [x for x, b in zip(screen.splitlines(), bare, strict=True)
+            if len(x) > STOP_WIDTH and len(wrap_kept(b, STOP_WIDTH, "    ", "    ")) > 1]
+
+    def words(text: str) -> collections.Counter[str]:
+        return collections.Counter(re.findall(r"[^\s;]+", text.lower()))
+    lost = [x for x in words(rec.line()) - words(screen) if x not in ("next:", "then")]
+    if wide or lost:
+        return f"  STOP {rec.code} PRINTED WRONG: too wide {wide}, words lost {lost}"
+    return f"  ERROR {rec.code} [{rec.rc}]: {rec.line()}"
+
+
 def run_child_case(name: str, argv: list[str]) -> NoReturn:
     """In a child: point the state paths into the inherited scratch, run the
     case NAME with ARGV, exit 0 when it returns."""
+    global _stop_printed
+    _stop_printed = stop_checked
     set_state_paths(test_state_paths(scratch()))
     _CHILD_CASES[name](argv)
     sys.exit(0)
@@ -11566,7 +11653,9 @@ class TestLoadDisc(_LoadRun):
         self.assertIn("ERROR 131 [1]: stopped at PLACE_DISC: #? may be in the mechanism", out)
         self.assertIn("it saw no disc at the hopper sensor and moved nothing; a disc may lie below that sensor",
                       self._flat(out))
-        self.assertIn("next: the disc most likely hangs in the hopper", self._flat(out))
+        self.assertIn("next: the disc most likely hangs in the hopper: take out every other disc above it; lift it out "
+                      "from above", self._flat(out))
+        self.assertIn(CHECK_GRIPPER, self._flat(out))   # its marker is not a hang's: the next load asks nothing
         self.assertNotIn("drutil -drive 1 tray close", calls(scratch()))
         m = read_marker()
         self.assertTrue(isinstance(m, Marker) and m.step == "PLACE", m)
@@ -11770,10 +11859,8 @@ class TestLoadDisc(_LoadRun):
         self.assertIn("PLACE answered OK AT+S00; then the state 0000011xx: bit 1 reads 0 (no proof the hopper "
                       "is empty: a hanging disc reads 0 too), bit 3 reads 0 (nothing on the tray); "
                       "the tray is out", flat)
-        self.assertIn("next: the disc most likely hangs in the hopper: take out every other disc above it; tray OUT: "
-                      "ease the disc's stuck side towards the middle, off the white wheel or the black ring", flat)
-        self.assertIn("tray CLOSED (it closes by itself within minutes): never push, the disc would fall into the "
-                      "machine; lift it out from above", flat)
+        self.assertIn("next: the disc most likely hangs in the hopper: take out every other disc above it; lift it out "
+                      "from above: never push it while the tray is closed, it would fall into the machine", flat)
         self.assertNotIn("The disc HANGS", out)   # nobody is there: no guide, no wait
         self.assertNotIn("wait until", flat)
         m = read_marker()
@@ -11928,7 +12015,7 @@ class TestHangingDisc(_LoadRun):
             flat = self._flat(out)
             self.assertEqual(rc, 0, out)
             self.assertIn(f"A disc may hang in the hopper, above the {word} tray", flat)
-            self.assertIn("never push, the disc would fall into the machine; lift it out from above", flat)
+            self.assertIn("2. Lift it out from above: never push it while the tray is closed", flat)
             self.assertNotIn("Idle", out)
             self.assertNotIn("my-nimbie load", out)
 
@@ -12176,6 +12263,28 @@ class TestHangingDisc(_LoadRun):
             at = [i for i, x in enumerate(seen) if asked in x]
             self.assertTrue(at, seen)
             self.assertLess(seen.index("one key at a time"), at[0], seen)
+
+    def test_w_the_stop_of_a_hang_is_short_lines_then_numbered_steps(self) -> None:
+        # ERROR 219 of 2026-12-20 13:49:11 was one line of 640 characters
+        rec = Stop("219", "the stop request", 130, "MainThread", Place("M", 372, next=HANG_NEXT),
+                   "INTERRUPTED: SIGINT while the disc hung in the hopper")
+        lines = rec.screen().splitlines()
+        self.assertEqual(lines[:5], ["  ERROR 219 [130]: stopped at the stop request: #372 may be in the mechanism",
+                                     "    - a marker, if any, is kept",
+                                     "    - INTERRUPTED: SIGINT while the disc hung in the hopper",
+                                     "  How to go on:",
+                                     "    1. The disc most likely hangs in the hopper: take out every other disc "
+                                     "above it"], lines)
+        self.assertEqual([x[4:6] for x in lines if re.match(r"    [0-9]\.", x)], ["1.", "2.", "3.", "4."], lines)
+        self.assertLessEqual(max(len(x) for x in lines), 100, lines)
+        self.assertNotIn("PRINTED WRONG", stop_checked(rec))
+
+    def test_x_a_choice_is_a_dash_each_and_a_command_stays_whole(self) -> None:
+        rec = Stop("188", "the stop request", 130, "MainThread", Place("D", 12, verb="batch"), "")
+        self.assertEqual(rec.screen().splitlines()[1:], [
+            "  How to go on:", f"    - `{Place('D', 12, verb='batch').reread()}` reads it again",
+            "    - Or `my-nimbie eject go`: front bin, recorded UNVERIFIED"])
+        self.assertEqual(split_parts("a; `b; c` (d; e); f"), ["a", "`b; c` (d; e)", "f"])
 
 
 def _hanging_case(argv: list[str]) -> None:
@@ -13682,7 +13791,7 @@ class TestNoVenvNeeded(unittest.TestCase):
                 self.assertEqual(f.read(), example)
             r = self._run(base, home, ["--create-config", path])
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn(f"Config file already exists: {path}", r.stderr)
+            self.assertIn(f"Config file already exists: {path}", " ".join(r.stderr.split()))
 
 
 class TestRunTests(unittest.TestCase):
@@ -17628,7 +17737,8 @@ def _run_tests(pattern: str | None, titles: str | None = None, list_only: bool =
             err("062", f"no test title holds '{pattern}' (titles are Class.method, e.g. TestFormatSize.test_kb)")
     # each test runs in a scratch folder of its own, in test mode (new_scratch),
     # so no test touches a live batch's files, the Nimbie or the drive
-    global _test_root
+    global _test_root, _stop_printed
+    _stop_printed = stop_checked
     _test_root = _TestRoot(tempfile.mkdtemp(prefix="my-nimbie-tests."), sys.stdout, sys.stderr,
                            {sig: signal.getsignal(sig) for sig in
                             (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGUSR1)})
