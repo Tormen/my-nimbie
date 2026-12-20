@@ -5928,36 +5928,52 @@ def cmd_load(nimbie: NimbieDevice, config: configparser.ConfigParser, _args: arg
     msg("  Disc loaded and mounted.")
 
 
-def _detect_disc_in_drive(nimbie: NimbieDevice) -> str | None:
-    """Check if a disc is currently in the drive.
+@dataclasses.dataclass(frozen=True)
+class DriveLook:
+    """What a run's start saw of the drive: WHERE the disc is (None: none seen),
+    SEEN what was looked at (the state's bits, and `drutil status` when the tray
+    is in), TRAY_OUT bit 5 of that same state."""
+    where: str | None
+    seen: str
+    tray_out: bool
 
-    Uses both Nimbie state bits AND drutil to reliably detect disc presence.
-    Returns a string describing the disc location, or None if no disc found.
+
+def _detect_disc_in_drive(nimbie: NimbieDevice) -> DriveLook:
+    """Where a disc is at a run's start: bit 3 sees one on the tray, open or
+    closed; in a closed drive only `drutil status` does (a failure stops 127).
     bit 4 reads 1, which no marker explains here (main refuses beside one):
     H, a HAND `#?` marker written (a3).
     """
     state = nimbie.get_state()
+    raw, out = state["raw"], state["tray_out"]
 
     if state["disc_lifted"]:
-        _, evidence = hand_marker(state["raw"], f"bit 4 reads 1 at the run's start ({state['raw']})")
+        _, evidence = hand_marker(raw, f"bit 4 reads 1 at the run's start ({raw})")
         stop("144", "the drive check", Place("H", "?"), evidence)
     if state["disc_in_tray"]:
-        if state["tray_out"]:
-            return "disc on open tray"
-        return "disc in drive (tray closed, detected by Nimbie)"
+        return DriveLook("disc on open tray" if out else "disc in drive (tray closed, detected by Nimbie)", raw, out)
+    if out:   # the tray is out and bit 3 sees none on it: no drive to ask
+        return DriveLook(None, raw, out)
+    media = drutil_media()   # bit 3 cannot see a disc in a closed drive
+    seen = f"{raw}; `drutil status`: {media or 'No Media'}"
+    return DriveLook("disc in drive (tray closed, detected by optical drive)" if media else None, seen, out)
 
-    # Nimbie state bits can't see disc in closed drive — check drutil
-    if not state["tray_out"]:
-        try:
-            dr = run_tool("drutil", "status", timeout=10)
-            has_media = any("Type:" in line and "No Media" not in line
-                            for line in dr.stdout.split("\n"))
-            if has_media:
-                return "disc in drive (tray closed, detected by optical drive)"
-        except Exception:
-            pass
 
-    return None
+def need_loaded_disc(look: DriveLook, place: Place) -> None:
+    """--use-loaded beside a closed drive that shows no disc stops 218 at PLACE
+    (N, the run's first disc): the owner said a disc is there, the drive says
+    none, and neither is proof -- bit 3 cannot see into a closed drive and
+    drutil can miss one. With the tray out or a disc seen it returns."""
+    if look.where is not None or look.tray_out:
+        return
+    assert isinstance(place.nr, int), place
+    m = str(place.nr - 1)
+    stop("218", "--use-loaded", dataclasses.replace(
+        place, where=f"the drive shows no disc ({look.seen})",
+        next=(f"`my-nimbie open-tray` and look: a disc on the tray: `my-nimbie close-tray`, then "
+              f"{place.again(m, '--use-loaded')}; none: `my-nimbie close-tray`, then {place.again(m)}, "
+              f"which starts at #{place.nr}")),
+         "--use-loaded names one, and bit 3 cannot see a disc in a closed drive")
 
 
 # ---------------------------------------------------------------------------
@@ -7805,9 +7821,11 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
         # Check if a disc is already in the drive (before printing startup info)
         use_loaded = getattr(args, "use_loaded", False)
         if not dry_run:
-            disc_location = _detect_disc_in_drive(nimbie)
-            if disc_location and not use_loaded:
-                err("055", f"Disc already in drive: {disc_location}\n\n"
+            look = _detect_disc_in_drive(nimbie)
+            if use_loaded:
+                need_loaded_disc(look, Place("N", status.at_nr, status.flavor, "next", run=status.run))
+            elif look.where:
+                err("055", f"Disc already in drive: {look.where}\n\n"
                     f"  Cannot load a new disc — there is already one in the drive.\n\n"
                     f"  Options:\n"
                     f"    my-nimbie eject go           — the disc to the front bin, recorded UNVERIFIED; then retry\n"
@@ -8117,9 +8135,11 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         # Check if a disc is already in the drive (before printing startup info)
         use_loaded = getattr(args, "use_loaded", False)
         if not dry_run:
-            disc_location = _detect_disc_in_drive(nimbie)
-            if disc_location and not use_loaded:
-                err("060", f"Disc already in drive: {disc_location}\n\n"
+            look = _detect_disc_in_drive(nimbie)
+            if use_loaded:
+                need_loaded_disc(look, Place("N", status.at_nr, status.flavor, "batch", run=status.run))
+            elif look.where:
+                err("060", f"Disc already in drive: {look.where}\n\n"
                     f"  Cannot start batch — there is already a disc in the drive.\n\n"
                     f"  Options:\n"
                     f"    my-nimbie eject go            — the disc to the front bin, recorded UNVERIFIED; then retry\n"
@@ -15816,6 +15836,32 @@ class TestStop(unittest.TestCase):
         self.assertEqual(raised.exception.stop.code, "125", line)
         self.assertIn("`my-nimbie close-tray`, then `my-nimbie batch readdvd -t /x --offset 206 --use-loaded`", line)
 
+    def test_w_use_loaded_empty_drive_stops_218(self) -> None:
+        # v2.6 took --use-loaded on trust beside a drive that showed no disc, and waited for a mount (077 D)
+        s = scratch()
+        for verb in ("batch", "next"):
+            rc, out = self._child("plain", verb, "--offset", "205", "--use-loaded")
+            self.assertEqual(rc, 1, out[-1500:])
+            run = shlex.join(["my-nimbie", "--config", os.path.join(s, "conf"), verb])
+            self.assertIn("ERROR 218 [1]: stopped at --use-loaded: the drive shows no disc (000000000; "
+                          "`drutil status`: No Media); --use-loaded names one, and bit 3 cannot see a disc in a "
+                          "closed drive; next: `my-nimbie open-tray` and look: a disc on the tray: `my-nimbie "
+                          f"close-tray`, then `{run} --offset 205 --use-loaded`; none: `my-nimbie close-tray`, "
+                          f"then `{run} --offset 205`, which starts at #206", out)
+            self.assertEqual(BatchStatus.read_file().get("stop"), "218 N 206", out[-1500:])
+            self.assertNotIn(self.LIFT_W, fakedev_log(s), out[-1500:])
+
+    def test_x_drutil_failure_at_the_start_stops_127(self) -> None:
+        # v2.6 read a failed `drutil status` as no disc in the drive and started the batch
+        s = scratch()
+        write_fake_tool(s, "drutil", _LoadRun.DRUTIL_FAILS)
+        rc, out = self._child("plain", "batch")
+        self.assertEqual(rc, 1, out[-1500:])
+        self.assertIn("ERROR 127 [1]: stopped at drutil status: ", out)
+        self.assertIn("drutil status failed: rc 1, drutil: no such drive", out)
+        self.assertEqual(BatchStatus.read_file().get("stop", "")[:5], "127 N", out[-1500:])
+        self.assertNotIn("Loading disc from hopper", out)
+
     def test_m_a_places_own_next_is_the_lines_only_next(self) -> None:
         line = Stop("999", "x", 1, "MainThread", Place("D", 3, next="x"), "").line()
         self.assertEqual(line.count("next:"), 1, line)
@@ -16474,6 +16520,8 @@ class TestExistingTarget(unittest.TestCase):
         """The `existing` case with ARGV; its rc and output, after checking that
         no disc moved and no line says a disc was read."""
         s = scratch()
+        # the disc the `existing` case mounts is in the drive: drutil shows it, as --use-loaded's check reads
+        write_fake_tool(s, "drutil", _LoadRun.DRUTIL_MEDIA if "--use-loaded" in argv else _FAKE_TOOLS["drutil"])
         log0, out0 = len(fakedev_log(s)), len(child_output(s))
         child = start_child_case("existing", *argv)
         child.wait(timeout=120)
@@ -17220,7 +17268,7 @@ def _scripted_case(argv: list[str]) -> None:
     dev = _ScriptedDev(bits, fail, armed=rest[:1] != ["next"])
     real = _detect_disc_in_drive
 
-    def detect(n: NimbieDevice) -> str | None:
+    def detect(n: NimbieDevice) -> DriveLook:
         r = real(n)
         dev.armed = True
         return r

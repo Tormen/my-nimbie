@@ -753,7 +753,13 @@ stops M. `AT+O` with the disc still on the tray stops
 G (HAND `lift-failed`); any other reply M; a USB error U.
 
 `batch` does not start with the tray out (ERROR 159: look, then `my-nimbie
-close-tray`). Under `--use-loaded`, `next` with a disc on the open tray stops T
+close-tray`). A run's start asks `drutil status` when the tray is in and bit 3
+sees no disc; its failure stops N (ERROR 127) before anything moves. Under
+`--use-loaded`, a closed drive that shows no disc stops N (ERROR 218: "stopped at
+--use-loaded: the drive shows no disc (000000000; `drutil status`: No Media); ...;
+next: `my-nimbie open-tray` and look: a disc on the tray: `my-nimbie close-tray`,
+then `<the run> --offset M --use-loaded`; none: `my-nimbie close-tray`, then `<the
+run> --offset M`, which starts at #N"); `next` with a disc on the open tray stops T
 (ERROR 160); `batch`'s remount of a disc in the drive that is not mounted runs only
 with bit 4 reading 0 and media, and closes only once bit 3 shows the disc on the
 open tray (else G, ERROR 162, a HAND marker).
@@ -1779,7 +1785,8 @@ tracks disc on an *open* tray). This creates a blind spot for crash recovery.
 
 my-nimbie works around this by also querying `drutil status` on macOS. If `drutil`
 reports media present and the Nimbie says tray is closed with no disc on tray, then
-a disc is in the closed drive.
+a disc is in the closed drive. A failed `drutil status` is no answer: it stops the
+run (ERROR 127), never read as an empty drive.
 
 ---
 
