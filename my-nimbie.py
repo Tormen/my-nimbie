@@ -501,6 +501,7 @@ _my-nimbie() {
                         '--padding[Zero-padding width for index]:n:'
                         '--pause-on-err[Pause on command error, keep disc in drive]'
                         '--use-loaded[Process disc already in drive as first disc]'
+                        '--read-limit[End a read after N minutes]:minutes:'
                         '1:flavor:->flavor'
                     )
                     if [[ $line[1] == batch ]]; then
@@ -763,6 +764,7 @@ DEFAULT_CONFIG = {
         "front_bin_capacity": "25",
         "lower_bin_capacity": "15",
         "stop_after_failures": "3",
+        "read_limit": "15",
         "load_settle_time": "5",
         "mount_timeout":   "60",
         "poll_interval":   "2",
@@ -3399,6 +3401,10 @@ def generate_example_config():
     # in the drive, as the drive may be the cause (1 = at the first, 0 = never).
     stop_after_failures = 3     # default: 3
 
+    # Minutes a readdvd may take for one disc, about 3 times what a good one needs;
+    # then the read is ended and the disc counts as unreadable (0 = no limit).
+    read_limit = 15             # default: 15
+
     # Seconds to wait after loading before checking if disc mounted
     load_settle_time = 5        # default: 5
 
@@ -5511,19 +5517,43 @@ def _end_reader(proc: subprocess.Popen[str]) -> None:
         pass
 
 
-def _reader_watchdog(proc: subprocess.Popen[str]) -> None:
+READER_TOO_LONG: Final = 124   # run_command's rc for a read its limit ended, as timeout(1) has it
+
+
+def read_limit(config: configparser.ConfigParser, args: argparse.Namespace) -> float:
+    """Minutes one disc's read may take, 0 for no limit: --read-limit, else
+    read_limit when the flavor is readdvd (an encode takes far longer)."""
+    if args.read_limit is not None:
+        return args.read_limit
+    flavor = args.flavor or config.get("commands", "on_load_default", fallback="")
+    return config.getfloat("batch", "read_limit") if flavor == "readdvd" else 0.0
+
+
+def read_failure(rc: int, limit_min: float) -> str:
+    """Why a read that ended with RC under LIMIT_MIN failed."""
+    return f"not read within {limit_min:g} min" if rc == READER_TOO_LONG else f"the reader exited {rc}"
+
+
+def _reader_watchdog(proc: subprocess.Popen[str], limit_min: float, too_long: threading.Event) -> None:
     """The one owner of the reader kill: while PROC runs, polls `interrupted`
-    every READER_POLL_S; once it is set, ends the reader's group (_end_reader)."""
+    every READER_POLL_S; once it is set, or LIMIT_MIN minutes have passed (0: no
+    limit; sets TOO_LONG), ends the reader's group (_end_reader)."""
+    start = time.monotonic()
     while proc.poll() is None:
-        if interrupted:
+        if not interrupted and 0 < limit_min * 60 <= time.monotonic() - start:
+            too_long.set()
+            warn(f"\n  The read has run for {limit_min:g} min: it is ended (a drive busy with a bad spot can take "
+                 f"2 more)")
+        if interrupted or too_long.is_set():
             _end_reader(proc)
             return
         time.sleep(READER_POLL_S)
 
 
 def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: str, dir_name: str,
-                status: BatchStatus | None=None) -> tuple[int, float]:
-    """Run a shell command with variable expansion. Returns (exit_code, elapsed_secs).
+                status: BatchStatus | None=None, limit_min: float=0.0) -> tuple[int, float]:
+    """Run a shell command with variable expansion. Returns (exit_code, elapsed_secs);
+    the exit code is READER_TOO_LONG when it was ended after LIMIT_MIN minutes (0: no limit).
 
     Streams output to the user in real time. A dvdbackup gets the flags a
     reliable read needs (_ensure_dvdbackup_flags).
@@ -5565,7 +5595,9 @@ def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: s
                                 bufsize=1, start_new_session=True)
         assert proc.stdout is not None  # stdout=PIPE
         dbg(f"run_command: reader pid {proc.pid}, its own session and group {proc.pid}")
-        watchdog = threading.Thread(target=_reader_watchdog, args=(proc,), name="reader-watchdog", daemon=True)
+        too_long = threading.Event()
+        watchdog = threading.Thread(target=_reader_watchdog, args=(proc, limit_min, too_long),
+                                    name="reader-watchdog", daemon=True)
         watchdog.start()
         # Track subprocess globally so signal_handler and cancel can kill it
         global _active_cmd_proc
@@ -5585,7 +5617,7 @@ def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: s
             stop("079", "the read", Place("D"),
                  f"INTERRUPTED: a signal ended the reader (rc {proc.returncode})", rc=130)
         vrb(f"  Command exited with code {proc.returncode} in {int(elapsed // 60)}m {int(elapsed % 60):02d}s")
-        return proc.returncode, elapsed
+        return READER_TOO_LONG if too_long.is_set() and proc.returncode != 0 else proc.returncode, elapsed
     except KeyboardInterrupt:
         if proc is not None:  # None: Ctrl-C came while Popen was starting it
             _end_reader(proc)
@@ -7519,6 +7551,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
     dbg(f"cmd_next: on_validate={'(none)' if not on_validate else on_validate}")
 
     flavor = args.flavor
+    limit = read_limit(config, args)
     cli_target_dir = args.target_dir
     dbg(f"cmd_next: flavor={flavor}, cli_target_dir={cli_target_dir}")
     on_load, target_dir = resolve_batch_flavor(config, flavor, cli_target_dir)
@@ -7684,7 +7717,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
             # Run command
             dbg(f"cmd_next: running on_load command")
             check_point("181", Place("D"), "before the reader")
-            rc, elapsed = run_command(on_load, mount_point, disc_nr, target_dir, dir_name, status=status)
+            rc, elapsed = run_command(on_load, mount_point, disc_nr, target_dir, dir_name, status=status, limit_min=limit)
             dbg(f"cmd_next: on_load returned rc={rc}, elapsed={elapsed:.1f}s")
 
             # Validate: only a read that succeeded, so it cannot hide a failed one
@@ -7714,7 +7747,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
             elif answer == "retry":
                 msg("  Received RETRY — re-running command...")
                 check_point("183", Place("D"), "before the reader")
-                rc, elapsed = run_command(on_load, mount_point, disc_nr, target_dir, dir_name, status=status)
+                rc, elapsed = run_command(on_load, mount_point, disc_nr, target_dir, dir_name, status=status, limit_min=limit)
                 dbg(f"cmd_next: retry on_load returned rc={rc}, elapsed={elapsed:.1f}s")
             elif answer == "stop":   # the read-failed stop D below
                 msg("  Received STOP")
@@ -7735,7 +7768,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
                 rc = 2
                 verify_fail_reason = reason
         if rc != 0:   # a failed read is never rejected: the disc stays in the drive
-            stop("148", "the read", Place("D"), (verify_fail_reason or f"the reader exited {rc}") + answered)
+            stop("148", "the read", Place("D"), (verify_fail_reason or read_failure(rc, limit)) + answered)
 
         dbg(f"cmd_next: unmounting disc before eject")
         unmount_disc(mount_point)
@@ -7803,6 +7836,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
     settle_time = config.getfloat("batch", "load_settle_time")
 
     flavor = args.flavor
+    limit = read_limit(config, args)
     cli_target_dir = args.target_dir
     on_load, target_dir = resolve_batch_flavor(config, flavor, cli_target_dir)
 
@@ -7930,6 +7964,8 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         if stop_at != 1:
             below = f"; a pause after every {lower_holds}, to empty it; it must be empty now" if lower_holds > 0 else ""
             msg(f"  Below:      a disc that cannot be read drops there{below}")
+        if limit > 0:
+            msg(f"  Read limit: {limit:g} min a disc; one that takes longer counts as unreadable")
         msg(f"  Status:     {STATUS_FILE}")
         msg(f"  Live query: kill -USR1 {os.getpid()}")
 
@@ -8042,7 +8078,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             else:
                 # Run command
                 check_point("191", Place("D"), "before the reader")
-                rc, elapsed = run_command(on_load, mount_point, status.disc_nr, target_dir, dir_name, status=status)
+                rc, elapsed = run_command(on_load, mount_point, status.disc_nr, target_dir, dir_name, status=status, limit_min=limit)
 
                 # Validate: only a read that succeeded, so it cannot hide a failed one
                 if on_validate and rc == 0:
@@ -8066,7 +8102,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 elif answer == "retry":
                     msg("  Received RETRY — re-running command...")
                     check_point("193", Place("D"), "before the reader")
-                    rc, elapsed = run_command(on_load, mount_point, status.disc_nr, target_dir, dir_name, status=status)
+                    rc, elapsed = run_command(on_load, mount_point, status.disc_nr, target_dir, dir_name, status=status, limit_min=limit)
                 elif answer == "stop":   # the read-failed stop D below
                     msg("  Received STOP")
                     answered = "; the pause answer `stop`"
@@ -8085,7 +8121,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                     rc = 2
                     verify_fail_reason = reason
             if rc != 0:
-                why = verify_fail_reason or f"the reader exited {rc}"
+                why = verify_fail_reason or read_failure(rc, limit)
                 trouble = not_the_disc(rc, target_dir, dir_name, source_size)
                 failed.append(index_val)
                 if answered or trouble or 0 < stop_at <= len(failed):
@@ -15837,6 +15873,38 @@ echo 'padding 255 blocks'
         self.assertEqual(self._drops(), ["front 1", "below 2", "front 3", "front 4", "front 5"], out[-1500:])
         self.assertIn("Disc #2 cannot be read: the reader exited 255\n", out)
 
+    # run 16, 2026-12-20: disc 391's read went on for 200 minutes, about 2 for each bad spot, and 15 more
+    # hours to come; the owner: "a 15min a DVD should be stopped", "15min = 3x regular time"
+    SLOW: Final = READER.replace("*) exit 2 ;;", """*) trap '' TERM; echo 'Error reading VTS_01_3.VOB'
+    sleep 300 ;;""")
+
+    def test_m_a_read_past_its_limit_is_ended_and_the_disc_drops_below(self) -> None:
+        t0 = _real_monotonic()
+        rc, out = self._batch("2", "--read-limit", "0.02", reader=self.SLOW)
+        self.assertLess(_real_monotonic() - t0, 60)
+        self.assertEqual(rc, 0, out[-1500:])
+        self.assertEqual(self._drops(), ["front 1", "below 2", "front 3", "front 4", "front 5"], out[-1500:])
+        self.assertIn("  Read limit: 0.02 min a disc; one that takes longer counts as unreadable\n", out)
+        self.assertIn("The read has run for 0.02 min: it is ended", out)
+        self.assertIn("Disc #2 cannot be read: not read within 0.02 min\n", out)
+        self.assertTrue(any("not read within 0.02 min" in x for x in _read_lines(DEFAULT_RESULT_FILE)))
+
+    def test_n_next_past_the_limit_keeps_the_disc_in_the_drive(self) -> None:
+        self._ready("1", self.SLOW)
+        rc, out = TestStop._child("normal", "next", "--read-limit", "0.02")   # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc, 1, out[-1500:])
+        self.assertEqual(self._drops(), [], out[-1500:])
+        self.assertIn("not read within 0.02 min", out)
+
+    def test_o_the_limit_is_15_minutes_for_a_readdvd_and_none_for_an_encode(self) -> None:
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            cfg = load_config(os.path.join(scratch(), "conf"))
+        for flavor, default, given, want in (("readdvd", "", None, 15), ("ripdvd", "", None, 0), (None, "reader", None, 0),
+                                             (None, "readdvd", None, 15), ("readdvd", "", 0.0, 0), ("ripdvd", "", 90.0, 90)):
+            cfg.set("commands", "on_load_default", default)
+            self.assertEqual(read_limit(cfg, argparse.Namespace(flavor=flavor, read_limit=given)), want, (flavor, default, given))
+
 class TestExistingTarget(unittest.TestCase):
     """An existing target folder stops the run with the disc in the drive (D): v2.3
     took a folder at least the disc's size for "already read", ACCEPTed the disc
@@ -19496,6 +19564,9 @@ Per-disc directory naming:
                              help=OFFSET_HELP)
     next_parser.add_argument("--padding", metavar="N", type=int,
                              help="zero-padding width for {INDEX} (default: 3, e.g. 3 → \"001\")")
+    next_parser.add_argument("--read-limit", metavar="MIN", type=float,
+                              help="end a read after MIN minutes: the disc counts as unreadable (0 = no limit; "
+                              "default: config read_limit for readdvd, no limit for other flavors)")
     next_parser.add_argument("--pause-on-err", action="store_true",
                              help="pause on command error (keep disc in drive, wait for user)")
     next_parser.add_argument("--use-loaded", action="store_true",
@@ -19515,10 +19586,10 @@ Per-disc directory naming:
 Batch-process discs from the Nimbie hopper.
 
 Loads a disc and runs the configured command. A disc it read (exit 0, the
-copy complete) goes to the front bin; one that does not mount or cannot be
-read drops below the Nimbie, recorded FAILED, its folder renamed to
-<folder>.FAILED (under --pause-on-err it waits for accept, retry or stop
-first). Repeats until the hopper is empty or max_discs is reached; stops,
+copy complete) goes to the front bin; one that does not mount, cannot be
+read or takes longer than the read limit drops below the Nimbie, recorded
+FAILED, its folder renamed to <folder>.FAILED (under --pause-on-err it waits
+for accept, retry or stop first). Repeats until the hopper is empty or max_discs is reached; stops,
 the disc in the drive, at stop_after_failures unreadable discs in a row, or
 when the disc is not the cause (the target folder gone, not writable or full;
 the reader not found).
@@ -19554,6 +19625,9 @@ Progress is tracked in """ + STATE_DIR_HELP + """/status and can be queried:
                               help=OFFSET_HELP)
     batch_parser.add_argument("--padding", metavar="N", type=int,
                               help="zero-padding width for {INDEX} (default: 3, e.g. 3 → \"001\")")
+    batch_parser.add_argument("--read-limit", metavar="MIN", type=float,
+                              help="end a read after MIN minutes: the disc counts as unreadable (0 = no limit; "
+                              "default: config read_limit for readdvd, no limit for other flavors)")
     batch_parser.add_argument("--pause-on-err", action="store_true",
                               help="pause batch on command error (keep disc in drive, wait for user)")
     batch_parser.add_argument("--use-loaded", action="store_true",
