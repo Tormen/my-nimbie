@@ -497,6 +497,7 @@ _my-nimbie() {
                     )
                     if [[ $line[1] == batch ]]; then
                         subcmd_args+=('--max[Max discs to process]:n:')
+                        subcmd_args+=('--front-bin[Pause after N discs to empty the front bin]:n:')
                     fi
                     _arguments -s : $subcmd_args
                     case $state in
@@ -749,6 +750,7 @@ DEFAULT_CONFIG = {
     },
     "batch": {
         "max_discs":       "0",
+        "front_bin_capacity": "25",
         "load_settle_time": "5",
         "mount_timeout":   "60",
         "poll_interval":   "2",
@@ -2945,6 +2947,49 @@ def _wait_if_paused(status: BatchStatus) -> None:
         status.update("resuming")
 
 
+def front_bin_emptied(status: BatchStatus, count: int, next_nr: int) -> bool:
+    """The front bin is full, COUNT discs in it: say so and wait, nothing in hand,
+    until a person emptied it: `y` at the terminal, or `my-nimbie unpause` from
+    another one (the wait is a pause of the run's own). False on `q`: the batch
+    ends before disc #NEXT_NR."""
+    if dry_run:
+        msg(f"  [DRY-RUN] Would wait until the front bin is emptied ({count} discs in it)")
+        return True
+    try:
+        with open(PAUSE_FILE, "w") as f:
+            f.write(str(os.getpid()) + "\n")
+    except OSError as e:   # without the flag the wait would end at once, the bin still full
+        stop("221", "the front bin", Place("N"), f"it is full ({count} discs), and the pause file could not be "
+             f"written: {e}")
+    status.update("front bin full: empty it, then `my-nimbie unpause`")
+    try:
+        with one_key_mode():   # before the question is printed: a key pressed as it appears counts
+            tell(f"\n >>> PAUSED: the front bin is full ({count} discs). Nothing is in the drive.")
+            tell("     Take the discs out of the front bin. The hopper can be refilled now too. Then:")
+            if person_here():
+                tell(f"       y   the front bin is empty: go on with disc #{next_nr}")
+                tell("       q   end the batch here")
+            tell("       or, from another terminal: `my-nimbie unpause`")
+            while os.path.exists(PAUSE_FILE):
+                check_point("222", Place("N"), "while the front bin was full")
+                key = key_typed(HANG_POLL_S)
+                if key == "Q":
+                    tell("     The batch ends here.")
+                    return False
+                if key == "Y":
+                    break
+                if key is not None:
+                    tell("     Press y (the front bin is empty) or q (end the batch).")
+    finally:
+        try:
+            os.unlink(PAUSE_FILE)
+        except FileNotFoundError:   # unpause removed it
+            pass
+    tell("     Going on: hands off, the next load starts.")
+    status.update("resuming")
+    return True
+
+
 def user_name(uid: int) -> str:
     """UID's login name; the number when no name is known."""
     try:
@@ -3319,6 +3364,10 @@ def generate_example_config():
 [batch]
     # Max discs to process (0 = unlimited, process until hopper is empty)
     max_discs = 0               # default: 0
+
+    # Discs the front bin holds: after so many the batch pauses until you have
+    # emptied it (0 = never). It counts this run's discs: start with an empty bin.
+    front_bin_capacity = 25     # default: 25
 
     # Seconds to wait after loading before checking if disc mounted
     load_settle_time = 5        # default: 5
@@ -7622,6 +7671,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
     mount_point = config.get("nimbie", "mount_point")
     on_validate = config.get("commands", "on_validate")
     max_discs = args.max if args.max is not None else config.getint("batch", "max_discs")
+    bin_holds = args.front_bin if args.front_bin is not None else config.getint("batch", "front_bin_capacity")
     mount_timeout = config.getfloat("batch", "mount_timeout")
     poll_interval = config.getfloat("batch", "poll_interval")
     settle_time = config.getfloat("batch", "load_settle_time")
@@ -7749,6 +7799,8 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             msg(f"  Target dir: {target_dir}")
         if max_discs > 0:
             msg(f"  Max discs:  {max_discs}")
+        if bin_holds > 0:
+            msg(f"  Front bin:  a pause after every {bin_holds} discs, to empty it; it must be empty now")
         msg(f"  Status:     {STATUS_FILE}")
         msg(f"  Live query: kill -USR1 {os.getpid()}")
 
@@ -7757,6 +7809,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         msg(f"  Dir naming: {preview_dir_name}  (preview for disc #1)")
 
         first_disc_use_loaded = use_loaded
+        in_bin = 0   # discs this run dropped into the front bin since it was empty
 
         while True:
             _wait_if_paused(status)
@@ -7768,6 +7821,11 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             if max_discs > 0 and status.disc_nr > max_discs:
                 msg(f"\n  Reached max_discs limit ({max_discs}). Stopping.")
                 break
+
+            if 0 < bin_holds <= in_bin:
+                if not front_bin_emptied(status, in_bin, index_val):
+                    break
+                in_bin = 0
 
             msg(f"\n{'=' * 60}")
             msg(f"  Disc #{status.disc_nr}")
@@ -7903,6 +7961,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             status.record_accept(index=index_val, dir_name=dir_name, source_size=source_size,
                                  elapsed=elapsed, total_elapsed=total_elapsed)
             status.at_nr = index_val + 1   # #N's result line is written
+            in_bin += 1
 
             if loaded != "more":
                 msg("  Hopper empty. Stopping.")
@@ -9488,7 +9547,7 @@ def _stopped_case(argv: list[str]) -> None:
     while the tray is out, LIFT and REJECT answer `OK AT+O`, bit 4 then 0;
     `empty` returns "empty" (the hopper read empty at the first disc), and
     `empty-after-2` returns LOADED with the disc mounted twice, its drops
-    no-ops, then "empty";
+    no-ops, then "empty"; `empty-after-5` the same with five discs;
     ARGV[1:] follows --config."""
     import contextlib
     from unittest import mock
@@ -9520,9 +9579,9 @@ def _stopped_case(argv: list[str]) -> None:
         if argv[0] == "reject-clock":   # the disc is in the drive from here on: drutil shows it
             write_fake_tool(scratch(), "drutil", _LoadRun.DRUTIL_MEDIA)
         loads.append(len(loads) + 1)
-        if argv[0] == "empty" or (argv[0] == "empty-after-2" and len(loads) > 2):
+        if argv[0] == "empty" or (argv[0] in ("empty-after-2", "empty-after-5") and len(loads) > int(argv[0][-1])):
             return "empty"
-        if argv[0] == "empty-after-2":   # each disc mounts: the last one's unmount removed the file
+        if argv[0] in ("empty-after-2", "empty-after-5"):   # each disc mounts: the last one's unmount removed the file
             with open(os.path.join(scratch(), "mounted"), "w") as f:
                 f.write(os.path.join(scratch(), "mnt") + "\n")
         return "last" if argv[0] == "drop-args" else LOADED
@@ -9553,7 +9612,7 @@ def _stopped_case(argv: list[str]) -> None:
         with open(os.path.join(s, "mounted"), "w") as f:
             f.write(os.path.join(s, "mnt") + "\n")
         drops = (moved, moved)
-    if argv[0] == "empty-after-2":   # load_disc mounts each disc; the drops are no-ops
+    if argv[0] in ("empty-after-2", "empty-after-5"):   # load_disc mounts each disc; the drops are no-ops
         drops = (moved, moved)
     if argv[0] in ("mounted", "reject-clock"):   # the disc mounts; the drops are FakeDev's
         with open(os.path.join(s, "mounted"), "w") as f:
@@ -15250,6 +15309,146 @@ class TestBatchCount(unittest.TestCase):
             self.assertIn(f"    Processed: {n}\n", both, argv)
 
 
+class TestFrontBin(unittest.TestCase):
+    """The front bin holds 25 discs: a batch that takes whatever the hopper holds
+    (the owner, 2026-12-20: "recharge the batch as we go along", then "after 25
+    my-nimbie pauses and asks to empty the front-bin") waits before the disc
+    that would be one too many. Here it holds 2 and the hopper 5."""
+
+    FULL: Final = "PAUSED: the front bin is full (2 discs)"
+
+    def setUp(self) -> None:
+        s = new_scratch()
+        write_fake_tool(s, "reader", TestBatchCount.READER)
+        self._holds(2)
+
+    @staticmethod
+    def _holds(n: int) -> None:
+        path = os.path.join(scratch(), "conf")
+        with open(path) as f:
+            text = f.read()
+        with open(path, "w") as f:
+            f.write(re.sub(r"(?m)^    front_bin_capacity = .*$", f"    front_bin_capacity = {n}", text))
+
+    @staticmethod
+    def _discs() -> int:
+        return len([x for x in _read_lines(DEFAULT_RESULT_FILE) if x.strip() and not x.startswith("#")])
+
+    def _start(self, *argv: str) -> subprocess.Popen[bytes]:
+        child = start_child_case("stopped", "empty-after-5", "batch", *argv)
+
+        def end() -> None:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+        self.addCleanup(end)
+        return child
+
+    def _until_full(self, child: subprocess.Popen[bytes], times: int, full: str = FULL) -> None:
+        """Until the batch said FULL TIMES times and wrote its flag."""
+        deadline = _real_monotonic() + 60
+        while child_output(scratch()).count(full) < times or not os.path.exists(PAUSE_FILE):
+            self.assertIsNone(child.poll(), child_output(scratch()))
+            self.assertLess(_real_monotonic(), deadline, child_output(scratch()))
+            _real_sleep(0.05)
+
+    def test_a_it_waits_at_each_full_bin_until_unpause_and_reads_all_five(self) -> None:
+        child = self._start()
+        for times in (1, 2):
+            self._until_full(child, times)
+            _real_sleep(1.2)   # two polls of the wait: no disc is loaded meanwhile
+            self.assertIsNone(child.poll(), child_output(scratch()))
+            self.assertEqual(self._discs(), 2 * times, child_output(scratch()))
+            self.assertIn("front bin full", BatchStatus.read_file().get("state", ""))
+            os.unlink(PAUSE_FILE)   # what `my-nimbie unpause` does
+        self.assertEqual(child.wait(timeout=60), 0, child_output(scratch()))
+        out = child_output(scratch())
+        self.assertEqual((self._discs(), out.count(self.FULL)), (5, 2), out)
+        self.assertNotIn("the front bin is empty: go on", out)   # nobody at a terminal: no key is offered
+        self.assertFalse(os.path.exists(PAUSE_FILE))
+
+    def test_b_a_signal_while_it_waits_stops_n_and_leaves_no_pause_behind(self) -> None:
+        child = self._start()
+        self._until_full(child, 1)
+        os.kill(child.pid, signal.SIGINT)
+        self.assertEqual(child.wait(timeout=30), 130, child_output(scratch()))
+        self.assertIn("ERROR 222 [130]: stopped at the stop request: nothing moved, nothing in hand",
+                      child_output(scratch()))
+        self.assertFalse(os.path.exists(PAUSE_FILE), "the next batch would pause at its start")
+
+    def test_c_0_never_pauses_and_the_command_line_beats_the_config(self) -> None:
+        for config, argv, discs in ((0, (), 5), (2, ("--front-bin", "0"), 5), (0, ("--front-bin", "3"), 3)):
+            self.setUp()
+            self._holds(config)
+            child = self._start(*argv)
+            if discs == 5:
+                self.assertEqual(child.wait(timeout=60), 0, child_output(scratch()))
+                self.assertNotIn("Front bin:", child_output(scratch()))
+            else:
+                self._until_full(child, 1, "PAUSED: the front bin is full (3 discs)")
+                self.assertIn("Front bin:  a pause after every 3 discs", child_output(scratch()))
+            self.assertEqual(self._discs(), discs, (config, argv))
+
+    def test_d_max_reached_with_the_bin_full_ends_without_the_question(self) -> None:
+        child = start_child_case("stopped", "empty-after-5", "batch", "--max", "2")
+        self.assertEqual(child.wait(timeout=60), 0, child_output(scratch()))
+        self.assertNotIn("PAUSED", child_output(scratch()))
+        self.assertEqual(self._discs(), 2)
+
+    def test_e_at_a_terminal_y_goes_on_and_q_ends_the_batch(self) -> None:
+        for keys, discs in ((b"xyy", 5), (b"q", 2)):
+            self.setUp()
+            rc, text = self._terminal(keys)
+            self.assertEqual(rc, 0, text)
+            self.assertEqual(self._discs(), discs, text)
+            self.assertIn("y   the front bin is empty: go on with disc #3", text)
+            self.assertEqual("Press y (the front bin is empty)" in text, keys[:1] == b"x", text)
+            self.assertIn(f"    Accepted:  {discs}", text)
+            self.assertFalse(os.path.exists(PAUSE_FILE))
+
+    def test_f_a_flag_that_cannot_be_written_stops_before_the_next_load(self) -> None:
+        os.mkdir(PAUSE_FILE + ".d")
+        os.symlink(os.path.join(PAUSE_FILE + ".d", "no", "such"), PAUSE_FILE)
+        child = self._start()
+        self.assertEqual(child.wait(timeout=60), 1, child_output(scratch()))
+        self.assertIn("ERROR 221 [1]: stopped at the front bin: nothing moved, nothing in hand",
+                      child_output(scratch()))
+        self.assertEqual(self._discs(), 2)
+
+    def _terminal(self, keys: bytes) -> tuple[int, str]:
+        """The batch at a terminal of its own, one of KEYS typed at each question."""
+        import pty
+        pid, fd = pty.fork()
+        if pid == 0:   # the child: its own session, the pty its controlling terminal
+            os.execve(sys.executable, [sys.executable, "-I", "-B", "-c", _CHILD_LAUNCH, os.path.realpath(__file__),
+                                       "stopped", "empty-after-5", "batch"], test_env(scratch()))
+        self.addCleanup(os.close, fd)
+        out, sent = b"", 0
+        end = _real_monotonic() + 60
+        while _real_monotonic() < end:
+            if not select.select([fd], [], [], 1)[0]:
+                continue
+            try:
+                got = os.read(fd, 4096)
+            except OSError:   # EIO: the child ended
+                break
+            if not got:
+                break
+            out += got
+            asked = out.count(b"another terminal: `my-nimbie unpause`") + out.count(b"Press y (the front bin")
+            if sent < min(asked, len(keys)):
+                os.write(fd, keys[sent:sent + 1])
+                sent += 1
+        else:
+            os.kill(pid, signal.SIGKILL)
+        _, status = os.waitpid(pid, 0)
+        text = out.decode(errors="replace").replace("\r\n", "\n")
+        self.assertEqual(sent, len(keys), text)
+        return os.waitstatus_to_exitcode(status), text
+
+
 class TestExistingTarget(unittest.TestCase):
     """An existing target folder stops the run with the disc in the drive (D): v2.3
     took a folder at least the disc's size for "already read", ACCEPTed the disc
@@ -18978,6 +19177,9 @@ Progress is tracked in """ + STATE_DIR_HELP + """/status and can be queried:
     batch_parser.add_argument("--force", action="store_true",
                               help="read again into an existing target folder, which is trashed first; "
                               "without it, an existing folder stops the run with the disc in the drive")
+    batch_parser.add_argument("--front-bin", metavar="N", type=int,
+                              help="pause after every N discs until the front bin is emptied "
+                              "(overrides config front_bin_capacity, 0 = never)")
     batch_parser.add_argument("--max", metavar="N", type=int,
                               help="max discs to process (overrides config max_discs, 0 = unlimited)")
     batch_parser.epilog = _GLOBAL_EPILOG

@@ -230,6 +230,7 @@ my-nimbie batch readdvd --target-dir /Volumes/ext-data/ -L
 | `--pause-on-err` | On command error, keep disc in drive, wait for user action |
 | `--use-loaded` | Process a disc already in the drive (skip loading from hopper) |
 | `--max N` | Max discs to process (batch only, 0 = unlimited) |
+| `--front-bin N` | Pause after every N discs until the front bin is emptied (batch only, 0 = never; default: `front_bin_capacity`, 25) |
 
 ### Reset Options
 
@@ -342,6 +343,7 @@ Available variables in commands (`$VAR` or `${VAR}` syntax):
 ```ini
 [batch]
     max_discs = 0               # 0 = unlimited
+    front_bin_capacity = 25     # discs the front bin holds: the batch pauses to have it emptied; 0 = never
     load_settle_time = 5        # seconds after loading before mount check
     mount_timeout = 60          # seconds to wait for disc to mount
     poll_interval = 2           # seconds between mount-point polls
@@ -426,6 +428,13 @@ cat result      # per-disc result log
 
 The status file contains key=value pairs: `state`, `mode`, `pid`, `flavor`,
 `disc_nr`, `accepted`, `rejected`, `started`, `last_update`, etc.
+
+A `batch` without `--max` reads until the hopper is empty, so discs can be added on
+top while it runs: once a disc has dropped and the tray is closed, the reader runs for
+minutes and no wheel turns. After every `front_bin_capacity` discs (25; `--front-bin N`)
+it pauses with nothing in the drive, `PAUSED: the front bin is full`, until the bin is
+emptied: `y` at its terminal (`q` ends the batch), or `my-nimbie unpause` from another
+one. No sensor sees the bin: the count is this run's, so start with an empty bin.
 
 A `batch` that ends normally (`--max` reached, the hopper empty) closes with
 `Processed: <n>`: the number of disc lines it wrote to the result file.
