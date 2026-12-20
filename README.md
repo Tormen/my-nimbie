@@ -1097,7 +1097,7 @@ The disc of run 7 (Maxell M1-369), put back flat and turned by about half.
 - **PLACE:** `OK`, `AT+S00` after 11.3 s, then `{0000011xx}`.
 - **The disc hung on the other side.** It came off all three wheels 7.8 s after the motor
   started, the left one included, and stopped within 0.2 s. The owner found it held on the
-  right, at the front wheel. The five hangs before, feet not raised, were on the left.
+  right, at the front wheel. The four hangs before, feet not raised, were on the left.
 - **How far it came,** from the rim's diameter in the image (1600x1200; smaller is lower):
   902 px in the hopper, 852 px stuck, 774 px for run 6's landed disc: about a third of the
   way. Run 7's disc on the black ring: 832 px, about half. Run 7's lay about 4 mm left of
@@ -1114,6 +1114,7 @@ The disc of run 7 (Maxell M1-369), put back flat and turned by about half.
 - **So a hung disc is pushed down only with the tray seen open:** the owner pushed this
   one at 11:39 with the tray closed, and it fell through into the machine. With the tray
   closed the bits read `{0000001xx}`, as in an empty machine: only the marker tells.
+- **After this run** the owner took the book out and raised both front feet by 2 to 3 mm.
 
 ### Output bins (owner's report, 2026-12-19 and 2026-12-20)
 
