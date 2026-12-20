@@ -1216,6 +1216,23 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
   status` still read No Media. 40 s later the same command ejected the disc.
 - **Next** (the owner): the front feet go back down, and rims are looked at before a disc goes in.
 
+#### 2026-12-20 20:34  #FROM:a filmed `reject go` of M1-391, nine discs in the hopper; evidence in `,archive/hardware-runs-2026-12-20.local/`
+
+- **`REJECT` (`52 03`) with a disc in the gripper drops it below the Nimbie:** `OK`, then `AT+O` after
+  4.3 s (`ACCEPT` takes 1.1 s), then `{1100001xx}`: the gripper empty. The owner saw the disc
+  there; the film looks down on the hopper and shows its nine discs lying still.
+
+#### 2026-12-20 15:30 to 20:33  #FROM:runs 15 and 16, two filmed `batch readdvd` runs, M1-373 to M1-391; evidence in `,archive/hardware-runs-2026-12-20.local/`
+
+- **18 discs in a row read and accepted**, M1-373 to M1-390, 57 GB, rc 0 each, no block skipped; none
+  hung. `PLACE` answered `AT+O` 18 times, 11.0 to 11.4 s after the command, `LIFT_DISC` 1.2 s and
+  `ACCEPT_DISC` 1.1 s.
+- **Time per disc:** 3 m 16 s to 4 m 52 s to read it, and about 52 s for everything around that.
+- **M1-391 is damaged:** slow from the start (24% after 5 minutes), the first unreadable block at 81%
+  after 22 minutes, then 93 of them, about 2 minutes each, until Ctrl-C after 200 minutes: some 15
+  hours were still to come. `drutil status` hung as long as the drive was busy with such a block, and
+  the reader ended 83 s after Ctrl-C.
+
 #### 2026-12-20 16:43  #FROM:dvdbackup 0.4.2, `dvdbackup --help` and a small DVD-Video image whose last 6 MB were cut off
 
 - **A read error is no failure by default:** `-r` takes `a` (abort), `b` (skip the block) or `m` (skip
@@ -1294,8 +1311,7 @@ only dropped in.
   and a rejected disc falls through the air onto the surface below. 18 discs fit, with
   about 2 cm of air left to the underside of the machine (measured by the owner,
   2026-12-20). It can block earlier, depending on how the discs land: a `batch` pauses after
-  15 to have them taken out. `REJECT` with a held disc has not been filmed here yet; the v2.3
-  batch of 2026-03-29 dropped discs #215 to #217 there with it.
+  15 to have them taken out. `REJECT` with a held disc put M1-391 there (2026-12-20).
 - Neither place has a sensor known to the device: the reject place is air, and for the
   accept place none is known. `AT+S08` ("output bin not attached properly", the vendor
   program's text, meaning on the NB21 unknown) is the only bin-related code seen.
