@@ -3433,6 +3433,10 @@ class CliNaming(TypedDict, total=False):
     idx_offset: int | None
 
 
+OFFSET_HELP: Final = ("offset added to the disc number for {INDEX} (default: 0): the first disc's number - 1. "
+                      "E.g. --offset 209 → first disc is 210, then 211, ...")
+
+
 def build_dir_name(config: configparser.ConfigParser, disc_nr: int, mount_point: str, flavor: str | None, cli_naming: CliNaming) -> str:
     """Build the per-disc subdirectory name from [naming] config + CLI overrides.
 
@@ -8065,6 +8069,23 @@ class TestOffsetIndex(unittest.TestCase):
             }
         })
         return cp
+
+    def test_the_help_example_names_the_folder_number_that_is_built(self) -> None:
+        # batch's help said "--offset N means the first disc IS N"; `batch readdvd --offset 2 --max 1` wrote
+        # `003 - DVD` (2026-12-20)
+        from unittest import mock
+        config = self._make_config()
+        dry = mock.patch.object(sys.modules[__name__], "dry_run", True)   # no look at the mount point
+        for verb in ("next", "batch"):
+            text = " ".join(subcommand_parsers(build_parser())[verb].format_help().split())
+            example = re.search(r"--offset (\d+) → first disc is (\d+), then (\d+)", text)
+            assert example is not None, f"{verb} --help gives no example of --offset: {text}"
+            offset, first, second = (int(x) for x in example.groups())
+            with dry:
+                built = [build_dir_name(config, nr, "/Volumes/DVD", "readdvd", {"idx_offset": offset})
+                         for nr in (1, 2)]
+            self.assertEqual([int(x[:3]) for x in built], [first, second], verb)
+            self.assertNotIn("the first disc IS", text)
 
     def test_offset_0_disc_1(self) -> None:
         """disc_nr=1, offset=0 → INDEX=1 → '001'"""
@@ -18368,9 +18389,7 @@ Per-disc directory naming:
     next_parser.add_argument("--postfix", metavar="STR",
                              help="directory name postfix (default: \"\", overrides [naming] name_postfix)")
     next_parser.add_argument("--offset", metavar="N", type=int,
-                             help="offset added to disc number for {INDEX} (default: 0). "
-                             "INDEX = DISC_NR + offset, DISC_NR starts at 1. "
-                             "E.g. --offset 209 → first disc is 210, then 211, ...")
+                             help=OFFSET_HELP)
     next_parser.add_argument("--padding", metavar="N", type=int,
                              help="zero-padding width for {INDEX} (default: 3, e.g. 3 → \"001\")")
     next_parser.add_argument("--pause-on-err", action="store_true",
@@ -18424,9 +18443,7 @@ Progress is tracked in """ + STATE_DIR_HELP + """/status and can be queried:
     batch_parser.add_argument("--postfix", metavar="STR",
                               help="directory name postfix (default: \"\", overrides [naming] name_postfix)")
     batch_parser.add_argument("--offset", metavar="N", type=int,
-                              help="starting index for {INDEX} (default: 1). "
-                              "--offset N means the first disc IS N. "
-                              "E.g. --offset 50 → 050, 051, 052, ...")
+                              help=OFFSET_HELP)
     batch_parser.add_argument("--padding", metavar="N", type=int,
                               help="zero-padding width for {INDEX} (default: 3, e.g. 3 → \"001\")")
     batch_parser.add_argument("--pause-on-err", action="store_true",
