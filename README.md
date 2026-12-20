@@ -480,8 +480,22 @@ A `batch` stops instead, the disc in the drive:
 
 `next` reads one disc and drops none: a failed read stays in the drive.
 
-A `batch` that ends normally (`--max` reached, the hopper empty) closes with
-`Processed: <n>`: the number of disc lines it wrote to the result file.
+A `batch` that ends normally closes with `Batch ended: <why>`, then
+`Processed: <n>`: the number of disc lines it wrote to the result file. `<why>` is
+`--max N reached`, `max_discs N reached (config)`, `the hopper looks empty`, or
+`q typed while the front bin was full` (or the space below the Nimbie) at a bin's
+pause. The batch decides "empty" from bit 1 alone, and a disc lying flat in the
+hopper reads 0 too, so the line before it names the raw bits and says to look:
+
+```
+  #208: bit 1 reads 0 (0001011xx) after #208 landed: the hopper looks
+  empty; a disc lying flat reads 0 too: look
+```
+
+When the load for the next disc finds bit 1 at 0 with the tray out, no disc is
+placed and the line reads `at #209: bit 1 reads 0 (0000011xx) with the tray out:
+the hopper looks empty, no disc placed; ...`. Under `--dry` it reads `#3: [DRY-RUN]
+the demo hopper is empty after #3`.
 
 A `batch` or `next` that stops on an error ends with the summary, then its stop, last:
 `ERROR <code> [<rc>]: stopped at <what>: <where the disc is>`, what is known, a `-` line

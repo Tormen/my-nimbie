@@ -8137,10 +8137,17 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         in_front = in_lower = 0   # discs this run dropped there since it was empty
         failed: list[int] = []   # the discs that could not be read since the last one that was
         loaded = Loaded("more", "")
+        index_val = effective_offset or 0
+        why = ""   # the summary's `Batch ended: <why>`; every break of the loop below sets it
 
         while True:
-            if loaded.hopper != "more":
-                msg("  Hopper empty. Stopping.")
+            if loaded.hopper != "more":   # "last": the disc just read was the hopper's last by bit 1
+                if dry_run:
+                    msg(f"  #{index_val}: [DRY-RUN] the demo hopper is empty after #{index_val}")
+                else:
+                    msg(f"  #{index_val}: bit 1 reads 0 ({loaded.raw}) after #{index_val} landed: the hopper looks "
+                        "empty; a disc lying flat reads 0 too: look")
+                why = "the hopper looks empty"
                 break
 
             _wait_if_paused(status)
@@ -8150,15 +8157,18 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             status.at_nr = index_val
 
             if max_discs > 0 and status.disc_nr > max_discs:
-                msg(f"\n  Reached max_discs limit ({max_discs}). Stopping.")
+                why = (f"--max {max_discs} reached" if args.max is not None
+                       else f"max_discs {max_discs} reached (config)")
                 break
 
             if 0 < front_holds <= in_front:
                 if not bin_emptied(status, "the front bin", in_front, index_val):
+                    why = "q typed while the front bin was full"
                     break
                 in_front = 0
             if 0 < lower_holds <= in_lower:
                 if not bin_emptied(status, "the space below the Nimbie", in_lower, index_val):
+                    why = "q typed while the space below the Nimbie was full"
                     break
                 in_lower = 0
 
@@ -8186,7 +8196,9 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                     if status.disc_nr == 1:   # the run's first disc: nothing was read
                         check_point("189", Place("N", where=_HOPPER_EMPTY_WHERE), "after the empty tray closed")
                         hopper_empty()
-                    msg("  Hopper empty. Stopping.")
+                    msg(f"  at #{index_val}: bit 1 reads 0 ({loaded.raw}) with the tray out: the hopper looks empty, "
+                        "no disc placed; a disc lying flat reads 0 too: look")
+                    why = "the hopper looks empty"
                     break
 
             if not dry_run:
@@ -8326,7 +8338,8 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         status.write_result_trailer("FINISHED")
 
         msg(f"\n{'=' * 60}")
-        msg(f"  Batch {final_state} (flavor: {flavor_label})")
+        assert why, "every break of the batch loop names why it ended"
+        msg(f"  Batch ended: {why} (flavor: {flavor_label})")
         msg(f"    Processed: {len(status.disc_results)}")   # the discs whose result line this run wrote
         msg(f"    Accepted:  {status.accepted}")
         lost = [x["index"] for x in status.disc_results if x["result"] == "FAILED" and isinstance(x["index"], int)]
@@ -10103,12 +10116,12 @@ def _stopped_case(argv: list[str]) -> None:
             write_fake_tool(scratch(), "drutil", _LoadRun.DRUTIL_MEDIA)
         loads.append(len(loads) + 1)
         if argv[0] == "empty" or (argv[0] in ("empty-after-2", "empty-after-5") and len(loads) > int(argv[0][-1])):
-            return Loaded("empty", "")
+            return Loaded("empty", "0000011xx")
         if argv[0] in ("empty-after-2", "empty-after-5") and not os.path.exists(
                 os.path.join(scratch(), f"no-mount-{len(loads)}")):   # each mounts: the last one's unmount removed the file
             with open(os.path.join(scratch(), "mounted"), "w") as f:
                 f.write(os.path.join(scratch(), "mnt") + "\n")
-        return Loaded("last", "") if argv[0] == "drop-args" else LOADED
+        return Loaded("last", "0001011xx") if argv[0] == "drop-args" else LOADED
 
     def moved(*_a: object) -> None:
         return None
@@ -15471,7 +15484,7 @@ class TestStop(unittest.TestCase):
             lines = self._lines(log)
             self.assertEqual(lines[-1], "ERROR 999 [1]: the test's load_disc", out)
             self.assertTrue(any(x.startswith("Summary:") for x in lines[:-1]), out)
-            self.assertFalse(any("Batch finished" in x for x in lines), out)
+            self.assertFalse(any("Batch ended" in x for x in lines), out)
             self.assertTrue(any("stop_collector: joined" in x and "(alive: False)" in x for x in lines), out)
             sf = BatchStatus.read_file()
             self.assertEqual((sf.get("state"), sf.get("stop")), ("stopped", "999 - ?"), out)
@@ -16004,14 +16017,31 @@ class TestBatchCount(unittest.TestCase):
     def test_a_max_1_processes_one_disc_and_says_1(self) -> None:
         rc, out, discs = self._batch("normal", "batch", "--max", "1")
         self.assertEqual(rc, 0, out[-800:])
-        self.assertIn("Reached max_discs limit (1). Stopping.", out)
+        self.assertIn("\n  Batch ended: --max 1 reached (flavor: ", out)
+        self.assertNotIn("Reached max_discs limit", out)
         self.assertEqual(len(discs), 1, discs)
+        self.assertIn("    Processed: 1\n", out)
+
+    def test_f_config_max_names_the_config(self) -> None:
+        s = new_scratch()
+        write_fake_tool(s, "reader", self.READER)
+        path = os.path.join(s, "conf")
+        with open(path) as f:
+            text = f.read()
+        with open(path, "w") as f:
+            f.write(re.sub(r"(?m)^    max_discs = .*$", "    max_discs = 1", text))
+        rc, out = TestStop._child("normal", "batch")   # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc, 0, out[-800:])
+        self.assertIn("\n  Batch ended: max_discs 1 reached (config) (flavor: ", out)
         self.assertIn("    Processed: 1\n", out)
 
     def test_b_a_stack_that_ends_after_two_discs_says_2(self) -> None:
         rc, out, discs = self._batch("empty-after-2", "batch")
         self.assertEqual(rc, 0, out[-800:])
-        self.assertIn("Hopper empty. Stopping.", out)
+        self.assertIn("\n  at #3: bit 1 reads 0 (0000011xx) with the tray out: the hopper looks empty, no disc placed; "
+                      "a disc lying flat reads 0 too: look\n", out)
+        self.assertIn("\n  Batch ended: the hopper looks empty (flavor: ", out)
+        self.assertNotIn("Hopper empty. Stopping.", out)
         self.assertEqual(len(discs), 2, discs)
         self.assertIn("    Processed: 2\n", out)
         self.assertIn("    Accepted:  2\n", out)
@@ -16049,6 +16079,8 @@ class TestBatchCount(unittest.TestCase):
             self.assertEqual(r.returncode, 0, f"{argv}: {both[-800:]}")
             self.assertEqual(both.count("[DRY-RUN] Would load next disc"), n, f"{argv}: {both[-800:]}")
             self.assertIn(f"    Processed: {n}\n", both, argv)
+            self.assertEqual("\n  #3: [DRY-RUN] the demo hopper is empty after #3\n" in both, n == 3, both[-800:])
+            self.assertNotIn("bit 1", both, argv)
 
 
 class TestFrontBin(unittest.TestCase):
@@ -16149,6 +16181,8 @@ class TestFrontBin(unittest.TestCase):
             self.assertIn("y   the front bin is empty: go on with disc #3", text)
             self.assertEqual("Press y (the front bin is empty)" in text, keys[:1] == b"x", text)
             self.assertIn(f"    Accepted:  {discs}", text)
+            self.assertIn("  Batch ended: " + ("the hopper looks empty" if discs == 5
+                                               else "q typed while the front bin was full") + " (flavor: ", text)
             self.assertFalse(os.path.exists(PAUSE_FILE))
 
     def test_f_a_flag_that_cannot_be_written_stops_before_the_next_load(self) -> None:
@@ -16314,7 +16348,9 @@ case " $(cat '{S}/bad') " in *" $1 "*) exit 2 ;; esac
     def test_i_the_hoppers_last_disc_unreadable_ends_the_batch(self) -> None:
         rc, out = self._batch("1", mode="drop-args")   # load_disc returns "last"
         self.assertEqual((rc, self._drops()), (0, ["below 1"]), out[-1500:])
-        self.assertIn("Hopper empty. Stopping.", out)
+        self.assertIn("\n  #1: bit 1 reads 0 (0001011xx) after #1 landed: the hopper looks empty; "
+                      "a disc lying flat reads 0 too: look\n", out)
+        self.assertIn("\n  Batch ended: the hopper looks empty (flavor: ", out)
 
     def test_k_a_reader_that_did_not_run_drops_no_disc(self) -> None:
         for rc_reader, why in READER_NOT_RUN.items():
