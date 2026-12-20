@@ -179,6 +179,14 @@ my-nimbie next readdvd
 my-nimbie batch readdvd --target-dir /Volumes/ext-data/ -L
 ```
 
+**ATTENTION: discs that do not fall** (the owner, 2026-12-20; `my-nimbie --help` says the same).
+Look before you fill the hopper:
+
+1. Press the first disc down in the hopper in front of each of the three white wheels. Tight
+   there: a problem disc that does not fall easily; load such discs one at a time.
+2. Feel the rims of your discs. Rough or uneven, not smooth: likely problem discs too. Try 1
+   disc first, then 2, then the full hopper.
+
 ---
 
 ## Commands
@@ -1295,9 +1303,9 @@ only dropped in.
   its rim and turn it 13° to 180° before the drop, so a rough spot can catch there.
 - **Open:** two of the three landed after hanging, so a rough rim does not always hang; and
   the rim may have come rough from the disc's maker. After run 7 the owner saw no scratches.
-- **What settles it:** the rims of Maxells from the same batch that were never in a Nimbie
-  (rough too: the maker; smooth: the Nimbie), and a smooth spare disc loaded several times
-  with its rim looked at before and after.
+- **Not pursued** (the owner, 2026-12-20 21:28): no rim photos, since seeing the damage does
+  not fix the hang. Instead the two checks under "ATTENTION" in the Quick Start sort the
+  problem discs out before a batch.
 - **A disc that blocked goes in again only alone and with a person there** (the owner,
   2026-12-20), who nudges it down when it does not fall by itself, with the tray seen open.
 

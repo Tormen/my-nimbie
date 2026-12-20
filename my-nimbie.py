@@ -9217,6 +9217,15 @@ class TestCommandHelpDescriptions(unittest.TestCase):
         self.assertIn("--dry", p.epilog or "")
         self.assertIn("--debug", p.epilog or "")
 
+    def test_help_and_readme_name_the_problem_disc_checks(self) -> None:
+        # the owner, 2026-12-20: both checks in the README and in my-nimbie --help
+        epilog = build_parser().epilog or ""
+        readme = readme_or_skip(self)
+        for text in (epilog, readme):
+            self.assertIn("in front of each of the three", text)
+            self.assertIn("Feel the rims of your discs", text)
+            self.assertIn("one at a time", text)
+
 
 
 # ---------------------------------------------------------------------------
@@ -19138,6 +19147,13 @@ COMMANDS: (can also be used as --command)
     probe         Send one read-only packet (--raw <hex>)
 """,
         epilog=f"""\
+ATTENTION -- DISCS THAT DO NOT FALL (look before you fill the hopper):
+  1. Press the first disc down in the hopper in front of each of the three
+     white wheels. Tight there: a problem disc that does not fall easily;
+     load such discs one at a time.
+  2. Feel the rims of your discs. Rough or uneven, not smooth: likely
+     problem discs too. Try 1 disc first, then 2, then the full hopper.
+
 EXAMPLES:
   my-nimbie load                          Load next disc from hopper
   my-nimbie eject go                      The disc in the drive to the front bin, UNVERIFIED
