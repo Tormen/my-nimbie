@@ -4132,20 +4132,28 @@ class NimbieDevice:
                 "      Check: System Settings → Privacy & Security → USB\n"
                 + "\n".join(wrap_kept(reason, 96, "    - ", "      ")))
 
-        # Drain any stale data from the IN endpoint (max 10 reads)
+        # Drain any stale data from the IN endpoint (max 10 reads). A queued AT+
+        # reply means an earlier run ended mid-command (a collector killed in a
+        # read leaves OK, {bits}, AT+O): it is named, not only logged.
         ddbg("Draining stale IN endpoint data...")
-        drain_count = 0
+        drained: list[str] = []
         for _ in range(10):
             try:
-                data = self.dev.read(EP_IN, 64, timeout=100)
-                raw = bytes(data)
-                if raw == b"\x00" * len(raw):
-                    break  # all-zero = idle interrupt packet, nothing to drain
-                drain_count += 1
-                ddbg(f"  Drained: {raw.hex()}")
-            except Exception:
+                raw = bytes(self.dev.read(EP_IN, 64, timeout=100))
+            except OSError as e:
+                if not is_usb_timeout(e):
+                    dbg(f"connect: the drain's read failed: {e}")
                 break
-        ddbg(f"  Drained {drain_count} stale packet(s)")
+            if raw == b"\x00" * len(raw):
+                break  # all-zero = idle interrupt packet, nothing to drain
+            text = raw.rstrip(b"\x00").decode("ascii", "replace")
+            drained.append(text)
+            dbg(f"connect: drained {raw.hex()} ({text})")
+        dbg(f"connect: drained {len(drained)} stale packet(s)")
+        if any(t.startswith("AT+") for t in drained):
+            whose = ("a state reply of an earlier run" if any(t.startswith("{") for t in drained)
+                     else "an earlier run's reply")
+            warn(f"connect: drained a queued reply {' '.join(drained)} ({whose})")
 
         vrb(f"Nimbie connected (VID={self.vid:#06x}, PID={self.pid:#06x})")
 
@@ -14601,6 +14609,34 @@ class TestNoStaleText(unittest.TestCase):
             if any(re.search(rf"\b{re.escape(verb)}\b", ln) and word.search(ln) for ln in readme.splitlines()):
                 hits.append(f"{verb} {flag}: in README.md")
         self.assertEqual(hits, [])
+
+
+class TestConnect(unittest.TestCase):
+    """connect's drain of the IN endpoint: a queued reply of an earlier run is
+    named in a warn, since it says that run ended mid-command; v2.6 logged it
+    at ddbg only."""
+
+    @staticmethod
+    def _load(*queued: bytes) -> str:
+        """`load` in-process on a FakeDev whose IN endpoint holds QUEUED, then an
+        all-zero packet; load_disc errs 999. Its output."""
+        from unittest import mock
+        dev = FakeDev()
+        dev.queue.extend([FakeRead(q) for q in queued] + [FakeRead(b"\x00" * 8)])
+
+        def load(*_a: object) -> NoReturn:
+            err("999", "the test's load_disc")
+
+        with mock.patch.object(NimbieDevice, "load_disc", load):
+            return TestNoPowerCycle._main(["load"], dev)[1]   # pyright: ignore[reportPrivateUsage]
+
+    def test_a_a_queued_reply_is_named(self) -> None:
+        out = self._load(b"AT+S07")
+        self.assertIn("connect: drained a queued reply AT+S07 (an earlier run's reply)", out)
+
+    def test_b_a_queued_state_reply_is_named_so(self) -> None:
+        out = self._load(b"{000000100}", b"AT+O")
+        self.assertIn("connect: drained a queued reply {000000100} AT+O (a state reply of an earlier run)", out)
 
 
 class TestNoPowerCycle(unittest.TestCase):
