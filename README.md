@@ -880,6 +880,28 @@ Packets are `00 00 CMD PARAM 00 00 00 00`; video times are good to about 0.5 s.
 - Bits 0, 2 and 6 never changed (bit 6 always 1). The device stayed on USB throughout
   and ERROR never lit.
 
+#### 2026-12-20 00:27 and 01:10  #FROM:2 filmed v2.4 runs, one Maxell DVD-R each, the same disc both times (PLACE did not land)
+
+- **Both runs:** tray out (`{0100011xx}`), then `PLACE_DISC` (`52 01`) answered `OK`, then
+  `AT+S00` after 11.8 s and 11.6 s; `AT+S00` had never been seen after a PLACE before.
+  The disc never reached the tray: `drutil status` read "No Media Inserted" and bit 3
+  stayed 0. ERROR stayed dark; Supply-N rose by 1 per PLACE (209, 210, 211), Supply-E,
+  Pulley-E, Pick-N and Release-N did not change.
+- **The video:** the cam wheels turned the disc in the hopper (about 180° in the first
+  run, about 100° in the second). At about 8 s the disc dropped on one side only and
+  stayed tilted in the hopper. The owner found it under the white cam wheels: in the
+  first run under the two on the LED side, in the second under one front wheel only,
+  held by the rest. Freed by hand both times, lifting the low edge from above.
+- **The state after the reply:** first run `{0000011xx}`: bit 1 read "hopper empty" with
+  the tilted disc still in the hopper. Second run `{1100011xx}`: bit 1 still 1, and
+  **bit 0 read 1**, for the first time in any run, on that one read only (later reads
+  0). What bit 0 means is unknown.
+- **`ACCEPT` afterwards** with the hopper empty answered `AT+S03` both times: the gripper
+  was empty.
+- Inference, not proven: the disc was not held in all three cam wheels' threads, so
+  they let it go unevenly. Whether the disc (warp, rim) or the loading caused it, two
+  runs with one disc cannot tell; a different disc is the next test.
+
 ### Output bins (owner's report, 2026-12-19 and 2026-12-20)
 
 - **Success (accept) slot:** in front of the machine. The owner places a DVD spindle lid
@@ -961,7 +983,7 @@ All status responses are ASCII strings prefixed with `"AT+"`:
 | Code | Meaning |
 |------|---------|
 | `AT+O` | Operation accepted / success (generic OK) |
-| `AT+S00` | No disc in tray (cannot lift) |
+| `AT+S00` | No disc on the tray: after LIFT, nothing to lift; after PLACE, the disc did not land (2026-12-20, two runs) |
 | `AT+S01` | Error when drive picks up disc (multi-drive EXE context; meaning on NB21 unknown) |
 | `AT+S03` | Dropper/mechanism error (disc already lifted, or mechanism stuck) |
 | `AT+S07` | Disc successfully placed on tray |
