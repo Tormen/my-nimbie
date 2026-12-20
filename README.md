@@ -1336,7 +1336,7 @@ only dropped in.
 
 - **Success (accept) slot:** in front of the machine. The owner places a DVD spindle lid
   there. A firmer foam template that came with the Nimbie positions it: two holes take
-  the machine's two front feet, and a round cutout holds the spindle. It holds 25 discs
+  the machine's two front feet, and a round cutout holds the spindle. It holds 30 discs
   in the owner's container; about 100 if the machine is raised.
 - **Reject slot:** there is no bin. The machine stands on four feet, each 4-5 cm high,
   and a rejected disc falls through the air onto the surface below. 18 discs fit, with
