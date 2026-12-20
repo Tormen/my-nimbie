@@ -80,16 +80,17 @@ class Place:
         """The --offset that re-runs from this disc: its number - 1."""
         return "<its number - 1>" if self.nr is None or self.nr == "?" else str(self.nr - 1)
 
-    def command(self, *rest: str) -> str:
-        """The verb's command line with REST, as the person types it again."""
+    def command(self, offset: str, *flags: str) -> str:
+        """The verb's command line that starts again at disc OFFSET+1, FLAGS before its
+        `--offset OFFSET`, as the person types it again (OFFSET may be a placeholder: `<K>`)."""
         # "default" is BatchStatus's name for a run started without a flavor, and no
         # flavor argparse accepts: that command is typed without one
         flavor = [] if self.flavor == "default" else [self.flavor or "<flavor>"]
-        return " ".join(["my-nimbie", self.verb or "batch", *flavor, *rest])
+        return " ".join(["my-nimbie", self.verb or "batch", *flavor, *flags, "--offset", offset])
 
     def reread(self) -> str:
         """The command that reads this place's disc again where it lies: `--use-loaded --offset <M>`."""
-        return self.command("--use-loaded", "--offset", self._m())
+        return self.command(self._m(), "--use-loaded")
 
     def where_text(self) -> str:
         if self.where is not None:
@@ -115,7 +116,7 @@ class Place:
             return (f"take out by hand what you see on the tray, in the dropper or the cam wheels; then, the tray "
                     f"closed, {CHECK_GRIPPER}: it says what comes next")
         if self.letter == "U":
-            again = "the command again" if self.verb is None else f"`{self.command('--offset', self._m())}`"
+            again = "the command again" if self.verb is None else f"`{self.command(self._m())}`"
             form: UForm = "absent" if self.absent else "bootloader" if self.bootloader else "present"
             return u_look(marker, form, f"; then, with a marker, {CHECK_GRIPPER}; else {again}")
         if self.letter == "D":
@@ -125,7 +126,7 @@ class Place:
         assert self.letter == "N", self.letter
         if self.verb is None:
             return f"{FIX_FIRST}the command again"
-        return f"{FIX_FIRST}`{self.command('--offset', self._m())}`, which starts at {self._n()}"
+        return f"{FIX_FIRST}`{self.command(self._m())}`, which starts at {self._n()}"
 
 
 STOP_WIDTH: Final = 100   # columns of a stop on the screen
@@ -5305,12 +5306,12 @@ def stop_existing_target(status: BatchStatus, nr: int, dir_name: str, size: str,
     STATUS_FILE, is #NR's at this same folder; else the hint that the number may
     repeat an earlier run's. STATUS_FILE gets the folder first, so the stop it
     records holds it."""
-    run = Place("D", nr, status.flavor, status.mode).command("--use-loaded", "--offset")
+    run = Place("D", nr, status.flavor, status.mode)
     if recorded is not None and recorded.nr == nr and recorded.disc_target_dir == dir_name:
-        nxt = f"`{run} {nr - 1} --force`: it reads #{nr} again and trashes the folder"
+        nxt = f"`{run.command(str(nr - 1), '--use-loaded')} --force`: it reads #{nr} again and trashes the folder"
     else:
-        nxt = (f"its number may repeat an earlier run's: `{run} <K>`, K the last number the result file "
-               f"{status.result_file} lists; add `--force` only if '{dir_name}' holds this same disc")
+        nxt = (f"its number may repeat an earlier run's: `{run.command('<K>', '--use-loaded')}`, K the last number "
+               f"the result file {status.result_file} lists; add `--force` only if '{dir_name}' holds this same disc")
     status.update("target exists", disc_target_dir=dir_name)
     stop("080", "the target folder", Place("D", nr, status.flavor, status.mode, next=nxt),
          f"#{nr}: '{dir_name}' exists ({size})")
@@ -6141,12 +6142,12 @@ def _gripper_place(m: Marker | None, state: NimbieState, text: str) -> tuple[Pla
     return Place("N", next=text), "no marker"
 
 
-def _last_run() -> tuple[str | None, str | None]:
-    """STATUS_FILE's last run (`clear_stop` keeps its mode and flavor) as a
-    Place's flavor and verb: `next` or `batch`, else None (`batch`)."""
+def _last_run(letter: Letter, nr: int | None) -> Place:
+    """The Place LETTER of disc NR in STATUS_FILE's last run (`clear_stop` keeps
+    its mode and flavor): its flavor, and its verb `next` or `batch`, else None (`batch`)."""
     sf = BatchStatus.read_file()
     mode = sf.get("mode")
-    return sf.get("flavor") or None, mode if mode in ("next", "batch") else None
+    return Place(letter, nr, sf.get("flavor") or None, mode if mode in ("next", "batch") else None)
 
 
 def _gripper_diag(nimbie: NimbieDevice, when: str) -> None:
@@ -6186,7 +6187,7 @@ def _check_gripper(nimbie: NimbieDevice, settle_s: float, result_file: str) -> N
     if seen:
         if not state["disc_lifted"] and (m0 is None or (m0.step == "HAND" and m0.why == "from-place")):   # d2
             nr = None if m0 is None else m0.nr
-            place = Place("T" if state["tray_out"] else "D", nr, *_last_run())
+            place = _last_run("T" if state["tray_out"] else "D", nr)
             remove_marker()
             msg("\n".join([f"  {place.where_text()} ({seen})", *next_lines(place.next_text())]))
             return
@@ -6298,9 +6299,9 @@ def _accept(nimbie: NimbieDevice, m0: Marker | None, state: NimbieState, result_
     else:
         where = f"{n} was taken by hand, or an earlier drop put it on the front bin: look in the bins and the cam wheels"
     assert m.nr is not None
-    run = Place("N", m.nr, *_last_run())
+    run = _last_run("N", m.nr)
     msg(f"  the gripper is empty; {where}; to read {n} again, put it on top of the hopper and "
-        f"`{run.command('--offset', str(m.nr - 1))}`; else `{run.command('--offset', str(m.nr))}`")
+        f"`{run.command(str(m.nr - 1))}`; else `{run.command(str(m.nr))}`")
 
 
 def cmd_unmount(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, _args: argparse.Namespace) -> None:
@@ -7280,10 +7281,10 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
             if disc_on_tray:
                 msg(f"  Disc in drive! (in_tray={state['disc_in_tray']}, lifted={state['disc_lifted']})")
                 letter: Letter = "H" if state["disc_lifted"] else "T" if state["tray_out"] else "D"
-                msg("\n".join(next_lines(Place(letter, None, *_last_run()).next_text())))
+                msg("\n".join(next_lines(_last_run(letter, None).next_text())))
             elif disc_in_closed_drive:
                 msg(f"  Disc in closed drive (confirmed by optical drive)")
-                msg("\n".join(next_lines(Place('D', None, *_last_run()).next_text())))
+                msg("\n".join(next_lines(_last_run("D", None).next_text())))
             else:
                 msg(f"  No disc in drive.")
                 m = read_marker()
@@ -7997,7 +7998,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 run = Place("N", status.at_nr, status.flavor, "batch")
                 then = "look; then `my-nimbie close-tray`"
                 if pre_state["disc_in_tray"]:
-                    then += f", then `{run.command('--use-loaded', '--offset', str(status.at_nr - 1))}`"
+                    then += f", then `{run.command(str(status.at_nr - 1), '--use-loaded')}`"
                 stop("159", "the batch start", dataclasses.replace(run, next=then),
                      f"tray out{' with a disc on it' if pre_state['disc_in_tray'] else ''} ({pre_state['raw']})")
 
