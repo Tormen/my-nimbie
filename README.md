@@ -445,7 +445,14 @@ exited 0 and the copy is complete. A disc that does not mount or cannot be read 
 the Nimbie, and the batch takes the next one: the result file says `FAILED` with the reason,
 its incomplete folder is renamed to `<folder>.FAILED`, so its number can be read again
 (`--offset <N - 1>`), and the summary names the numbers. It pauses as above after every
-`lower_bin_capacity` of them (15; `--lower-bin N`). It stops instead, the disc in the drive:
+`lower_bin_capacity` of them (15; `--lower-bin N`).
+
+`dvdbackup` by itself does not tell a damaged disc: for blocks it cannot read it writes zeros
+and exits 0. So my-nimbie adds `-r a` to a `dvdbackup` in `[commands]` that has no `-r` of its
+own: the read ends at the first such block, with rc 255. `-r m` in the command keeps the rest
+of a damaged disc, but then exit 0 no longer says that it is complete.
+
+A `batch` stops instead, the disc in the drive:
 
 - at `stop_after_failures` unreadable discs in a row (3; `--stop-after-failures N`): then
   the drive may be the cause;
@@ -1201,6 +1208,15 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
 - **`eject go` 6 s after `close-tray`** said the drive shows no disc (ERROR 136): `drutil
   status` still read No Media. 40 s later the same command ejected the disc.
 - **Next** (the owner): the front feet go back down, and rims are looked at before a disc goes in.
+
+#### 2026-12-20 16:43  #FROM:dvdbackup 0.4.2, `dvdbackup --help` and a small DVD-Video image whose last 6 MB were cut off
+
+- **A read error is no failure by default:** `-r` takes `a` (abort), `b` (skip the block) or `m` (skip
+  many, the default). On the cut image the default printed `Error reading VTS_02_1.VOB at block 1281`
+  and more such lines, wrote 2815 sectors of zeros, gave every file its full size and exited 0.
+  `-r a` printed the first line and `aborting`, and exited 255.
+- **Such a gap shows afterwards:** every sector of a `.VOB` starts with `00 00 01 BA`. M1-381 has none
+  without it in 1,411,033 sectors; the cut image's copy had the 2815 of zeros.
 
 #### 2026-12-20 15:24  #FROM:run 14, a filmed `batch readdvd` with 18 discs (M1-373 to M1-390) in the hopper; evidence in `,archive/hardware-runs-2026-12-20.local/`
 

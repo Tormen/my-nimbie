@@ -3311,7 +3311,8 @@ def generate_example_config():
     # READDVD: full DVD backup (all content, mirror mode) via dvdbackup
     # -M = mirror entire disc, -v = verbose
     # my-nimbie auto-adds: -n <volume_name> (required for DVDs with empty title)
-    # my-nimbie auto-removes: -p (causes incomplete copies on macOS)
+    # and -r a: stop at the first block that cannot be read (rc 255). By default
+    # dvdbackup writes zeros there and exits 0; -r m in the command asks for that
     # Note: my-nimbie automatically creates $DIR_NAME before running this command
     # (mkdir -p is redundant here but harmless)
     on_load_READ_DVD = dvdbackup -i "$MOUNT_POINT" -o "$DIR_NAME" -M -v
@@ -5091,20 +5092,24 @@ def expand_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir
 def _ensure_dvdbackup_flags(cmd: str, mount_point: str) -> str:
     """Transparently fix dvdbackup command for reliable operation.
 
-    Adds -n <volume_name> if not present (required when DVD title is empty).
+    Adds, where the command names none itself: -n <volume_name> (required when
+    the DVD title is empty), and -r a: by default dvdbackup writes zeros for
+    blocks it cannot read and exits 0, so a damaged disc would count as read.
     """
-    parts = cmd.split("&&")
     modified: list[str] = []
-    for part in parts:
-        stripped = part.strip()
-        if stripped.startswith("dvdbackup ") or stripped.startswith("dvdbackup\t"):
-            if " -n " not in stripped and " --name " not in stripped:
-                vol_name = os.path.basename(mount_point)
-                stripped = stripped.replace("dvdbackup ", f'dvdbackup -n "{vol_name}" ', 1)
-                dbg(f"_ensure_dvdbackup_flags: auto-added -n \"{vol_name}\"")
-            modified.append(stripped)
-        else:
-            modified.append(part)
+    for part in cmd.split("&&"):
+        m = re.match(r"\s*((?:\S*/)?dvdbackup)\s+(.*)", part, re.S)
+        if m:
+            try:
+                words = shlex.split(m[2])   # a quoted folder `x -r y` is one word, no flag
+            except ValueError:   # an open quote: the shell will say so
+                words = m[2].split()
+            added = "" if any(w.startswith(("-r", "--error")) for w in words) else " -r a"
+            if not any(w.startswith(("-n", "--name")) for w in words):
+                added += f' -n "{os.path.basename(mount_point)}"'
+            dbg(f"_ensure_dvdbackup_flags: added{added or ' nothing'}")
+            part = f"{m[1]}{added} {m[2].strip()}"
+        modified.append(part)
     return " && ".join(modified)
 
 
@@ -5520,8 +5525,8 @@ def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: s
                 status: BatchStatus | None=None) -> tuple[int, float]:
     """Run a shell command with variable expansion. Returns (exit_code, elapsed_secs).
 
-    Streams output to the user in real time. For dvdbackup, transparently
-    adds -n (name) for reliable operation on macOS.
+    Streams output to the user in real time. A dvdbackup gets the flags a
+    reliable read needs (_ensure_dvdbackup_flags).
     Monitors copy progress by comparing source disc size vs target dir size.
     """
     cmd = expand_command(cmd_template, mount_point, disc_nr, target_dir, dir_name)
@@ -8272,6 +8277,16 @@ class TestEnsureDvdbackupFlags(unittest.TestCase):
         result = _ensure_dvdbackup_flags('mkdir -p "$DIR" && dvdbackup -i /Volumes/DVD -M', "/Volumes/DVD")
         self.assertIn('mkdir -p "$DIR"', result)
         self.assertIn('-n "DVD"', result)
+
+    def test_an_unreadable_block_ends_the_read_unless_the_command_says_otherwise(self) -> None:
+        # this site's command, 2026-12-20
+        result = _ensure_dvdbackup_flags('dvdbackup -i "/Volumes/DVD" -o "/out/384 - DVD" -M -v', "/Volumes/DVD")
+        self.assertEqual(result, 'dvdbackup -r a -n "DVD" -i "/Volumes/DVD" -o "/out/384 - DVD" -M -v')
+        for own in ("-r m", "-rb", "--error=b", "--error m"):
+            result = _ensure_dvdbackup_flags(f"dvdbackup {own} -i /Volumes/my-recorder -M", "/Volumes/my-recorder")
+            self.assertEqual(result, f'dvdbackup -n "my-recorder" {own} -i /Volumes/my-recorder -M')
+        result = _ensure_dvdbackup_flags('/opt/bin/dvdbackup -i /Volumes/D -o "/out/1 -r 2" -M', "/Volumes/D")
+        self.assertEqual(result, '/opt/bin/dvdbackup -r a -n "D" -i /Volumes/D -o "/out/1 -r 2" -M')
 
     def test_non_dvdbackup(self) -> None:
         result = _ensure_dvdbackup_flags("cdparanoia -B -- -0", "/Volumes/CD")
@@ -15793,6 +15808,34 @@ case " $(cat '{S}/bad') " in *" $1 "*) exit 2 ;; esac
             self.assertFalse(os.path.exists(d))
         self.assertEqual(set_aside(d), "")   # a disc that never mounted has none
 
+
+    # dvdbackup 0.4.2 on a DVD image whose end was cut off, 2026-12-20: with no -r it printed these
+    # lines, wrote zeros for the blocks and exited 0; with -r a it exited 255
+    DVDBACKUP: Final = """[ $# -gt 0 ] || exit 0
+while [ $# -gt 0 ]; do case $1 in -o) out=$2 ;; -r) err=$2 ;; esac; shift; done
+case ${out##*/} in 002*) bad=1 ;; *) bad= ;; esac
+echo xx > "$out/x"
+[ -n "$bad" ] || exit 0
+echo 'Error reading VTS_02_1.VOB at block 1281'
+[ "$err" != a ] || { echo aborting; exit 255; }
+echo 'padding 255 blocks'
+"""
+
+    def test_l_a_disc_with_an_unreadable_block_never_reaches_the_front_bin(self) -> None:
+        self._ready("")
+        tool = write_fake_tool(scratch(), "dvdbackup", self.DVDBACKUP)
+        path = os.path.join(scratch(), "conf")
+        with open(path) as f:
+            text = f.read()
+        text, n = re.subn(r"(?m)^    on_load_DEFAULT = .*$",
+                          f'    on_load_DEFAULT = {tool} -i "$MOUNT_POINT" -o "$DIR_NAME" -M -v', text)
+        self.assertEqual(n, 1)
+        with open(path, "w") as f:
+            f.write(text)
+        rc, out = TestStop._child("empty-after-5", "batch")   # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc, 0, out[-1500:])
+        self.assertEqual(self._drops(), ["front 1", "below 2", "front 3", "front 4", "front 5"], out[-1500:])
+        self.assertIn("Disc #2 cannot be read: the reader exited 255\n", out)
 
 class TestExistingTarget(unittest.TestCase):
     """An existing target folder stops the run with the disc in the drive (D): v2.3
