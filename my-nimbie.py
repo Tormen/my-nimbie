@@ -2602,9 +2602,11 @@ def check_point(code: str, place: Place, when: str) -> None:
 
 
 def sigusr1_handler(_signum: int, _frame: FrameType | None) -> None:
-    """Print batch status summary to stderr on SIGUSR1."""
+    """Write the batch status summary to fd 2 on SIGUSR1: os.write, since a print here would raise
+    "reentrant call" when the signal lands inside the batch's own print to stderr."""
     if batch_status:
-        batch_status.print_summary()
+        with contextlib.suppress(OSError):
+            os.write(2, batch_status.summary_text().encode())
 
 
 # ---------------------------------------------------------------------------
@@ -2856,8 +2858,8 @@ class BatchStatus:
         except OSError as e:
             dbg(f"Failed to write status file (the previous one kept): {e}")
 
-    def print_summary(self) -> None:
-        """Print human-readable status to stderr (for SIGUSR1)."""
+    def summary_text(self) -> str:
+        """The human-readable status that a SIGUSR1 writes to stderr."""
         now = datetime.datetime.now()
         lines = [
             "",
@@ -2872,7 +2874,7 @@ class BatchStatus:
             "---------------------------------",
             "",
         ]
-        print("\n".join(lines), file=sys.stderr)
+        return "\n".join(lines) + "\n"
 
     @staticmethod
     def remove_file() -> None:
@@ -8582,6 +8584,44 @@ class TestBatchStatusRecordDisc(unittest.TestCase):
         self.assertIn("successful", line)
         self.assertIn("cmd=", line)
         self.assertIn("total=", line)
+
+    def test_a_usr1_inside_a_print(self) -> None:
+        """A kill -USR1 that lands while the batch prints to stderr writes the summary to fd 2,
+        and the interrupted print goes on: a print inside the handler would raise "reentrant call"."""
+        import io
+        from unittest import mock
+        status = self._make_status(flavor="readdvd", mount_point="/Volumes/DVD", target_dir="/out")
+        status.update("running", disc_nr=1)
+        fired: list[bool] = []
+
+        class Raw(io.RawIOBase):
+            def writable(self) -> bool:
+                return True
+
+            def write(self, b: Any, /) -> int:
+                if not fired:
+                    fired.append(True)
+                    sigusr1_handler(signal.SIGUSR1, None)
+                return memoryview(b).nbytes
+
+        err_file = self._tmpfile.name + ".fd2"
+        out = os.open(err_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        self.addCleanup(os.unlink, err_file)
+        saved = os.dup(2)
+        os.dup2(out, 2)
+        os.close(out)
+        stream = io.TextIOWrapper(io.BufferedWriter(Raw()), line_buffering=True)
+        try:
+            with mock.patch.dict(globals(), {"batch_status": status}), mock.patch.object(sys, "stderr", stream):
+                print("the batch's own line", file=sys.stderr)
+        finally:
+            os.dup2(saved, 2)
+            os.close(saved)
+        self.assertEqual(fired, [True])
+        with open(err_file) as f:
+            text = f.read()
+        self.assertIn("--- my-nimbie batch status ---", text)
+        self.assertIn("  Flavor:      readdvd", text)
 
 
 class TestOffsetIndex(unittest.TestCase):
