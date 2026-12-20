@@ -2952,9 +2952,9 @@ def append_result_line(result_file: str, entry: DiscResult) -> None:
 # Pause command helpers (for --pause-on-err)
 # ---------------------------------------------------------------------------
 def _send_pause_command(cmd: str) -> None:
-    """Write a command to COMMAND_FILE for a paused process to pick up."""
-    with open(COMMAND_FILE, "w") as f:
-        f.write(cmd + "\n")
+    """Write a command to COMMAND_FILE for a paused process to pick up: write_shared, so the
+    paused run never reads it truncated."""
+    write_shared(COMMAND_FILE, cmd + "\n")
     msg(f"  Sent '{cmd}' to paused process via {COMMAND_FILE}")
 
 
@@ -16872,6 +16872,38 @@ class TestFailedRead(unittest.TestCase):
             if child.poll() is None:
                 os.killpg(child.pid, signal.SIGKILL)
                 child.wait()
+
+    def test_e_pause_word_is_never_half_read(self) -> None:
+        """A paused run polling COMMAND_FILE while answers land only ever reads a whole word:
+        the answer replaces the file, it never truncates it first."""
+        import contextlib, io
+        from unittest import mock
+        path = os.path.join(scratch(), "command-e")
+        words = ("retry\n", "accept\n")
+        seen: list[str] = []
+        done = threading.Event()
+
+        def reader() -> None:
+            while not done.is_set():
+                try:
+                    with open(path) as f:
+                        text = f.read()
+                except FileNotFoundError:
+                    continue
+                if text not in words:
+                    seen.append(text)
+
+        with mock.patch.dict(globals(), {"COMMAND_FILE": path}), contextlib.redirect_stdout(io.StringIO()):
+            _send_pause_command("retry")
+            poll = threading.Thread(target=reader)
+            poll.start()
+            try:
+                for i in range(200):
+                    _send_pause_command(words[i % 2].strip())
+            finally:
+                done.set()
+                poll.join()
+        self.assertEqual(seen[:3], [], f"{len(seen)} half-read answers")
 
 
 class _ScriptedDev(IdleDev):
