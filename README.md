@@ -1086,9 +1086,34 @@ LEDs, the one with a single cam wheel.
 - **Afterwards** the tray was found closed with the disc in the drive (who closed it was
   not seen); `reset --check-gripper` twice removed the marker without sending `ACCEPT`,
   and `eject go` put the disc on the front bin.
-- **Inferred, not proven:** all four failures hung on the left side, so something favours
+- **Inferred, not proven:** all four failed loads up to here hung on the left side, so something favours
   that side: a machine that is not level, the left wheel sitting lower or later than the
   right two, or the black ring. The level is the cheapest to check.
+
+#### 2026-12-20 11:20 to 11:40  #FROM:run 8, one filmed disc (v2.6 `load`, no read), the two left feet raised by a book; the owner's look; evidence in `,archive/hardware-runs-2026-12-20.local/`
+
+The disc of run 7 (Maxell M1-369), put back flat and turned by about half.
+
+- **PLACE:** `OK`, `AT+S00` after 11.3 s, then `{0000011xx}`.
+- **The disc hung on the other side.** It came off all three wheels 7.8 s after the motor
+  started, the left one included, and stopped within 0.2 s. The owner found it held on the
+  right, at the front wheel. The five hangs before, feet not raised, were on the left.
+- **How far it came,** from the rim's diameter in the image (1600x1200; smaller is lower):
+  902 px in the hopper, 852 px stuck, 774 px for run 6's landed disc: about a third of the
+  way. Run 7's disc on the black ring: 832 px, about half. Run 7's lay about 4 mm left of
+  the opening's centre, run 8's within 1 mm of it.
+- **The two see-through fingers on the LED side** tell a landed disc from a stuck one in
+  the image: run 6's disc fell past them within 0.4 s and the upper one then lay over it;
+  in runs 7 and 8 the disc hid both.
+- **Inferred, not proven** (one run, and the disc was turned too): the machine's lean
+  decides the side a disc hangs on, so a position between the two may let it through.
+- **The tray closes without a command while a disc hangs above it.** Open after the PLACE
+  (11:20:49), closed at 11:32; my-nimbie sent nothing and the owner did not touch it. Run 7
+  the same: open at 10:47:12, closed at 10:56:05. In run 2 it was still open 5 min after
+  PLACE. What closes it is not known (inferred: the drive's own timer).
+- **So a hung disc is pushed down only with the tray seen open:** the owner pushed this
+  one at 11:39 with the tray closed, and it fell through into the machine. With the tray
+  closed the bits read `{0000001xx}`, as in an empty machine: only the marker tells.
 
 ### Output bins (owner's report, 2026-12-19 and 2026-12-20)
 
