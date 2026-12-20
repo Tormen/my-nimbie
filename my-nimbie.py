@@ -2416,6 +2416,30 @@ _log_path: str | None = None   # the log the tee writes (-L, log_file): where SI
 # ---------------------------------------------------------------------------
 # Status JSON collector (always started by batch/next unless --dry-run)
 # ---------------------------------------------------------------------------
+# What a snapshot keeps of the status file: what monitor and status read of
+# it. The rest (cli, the counts, the target) is in the status file itself.
+_STATUS_LOG_BATCH_KEYS: Final = ("state", "current", "disc_nr")
+
+
+def _status_log_tail(path: str, n: int) -> list[str]:
+    """The last N lines of the status log at PATH, none when it does not exist.
+    Read from the end in blocks: a run's log grows by ten entries a second, so
+    reading all of it to show its last lines costs more the longer the run."""
+    try:
+        with open(path, "rb") as f:
+            end = f.seek(0, os.SEEK_END)
+            data = b""
+            pos = end
+            while pos > 0 and data.count(b"\n") <= n:
+                step = min(65536, pos)
+                pos -= step
+                f.seek(pos)
+                data = f.read(step) + data
+    except FileNotFoundError:
+        return []
+    return data.decode("utf-8", "replace").splitlines()[-n:] if n > 0 else []
+
+
 class _CollectorThread(threading.Thread):
     """The status-JSON collector's daemon thread, with the Event that stops it."""
 
@@ -2475,7 +2499,7 @@ def _start_status_json_collector(nimbie: StateSource, status_json_path: str, int
                 # Batch status from status file
                 sf = BatchStatus.read_file()
                 if sf:
-                    snapshot["batch"] = sf
+                    snapshot["batch"] = {k: sf[k] for k in _STATUS_LOG_BATCH_KEYS if k in sf}
 
                 # Progress file
                 try:
@@ -7425,10 +7449,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
     # This makes status a complete one-shot view without needing to open monitor.
     try:
         import json as _json
-        _status_json_path = DEFAULT_STATUS_JSON
-        with open(_status_json_path) as _f:
-            _lines = [l.strip() for l in _f.readlines() if l.strip()]
-        _recent = _lines[-1:]
+        _recent = [l.strip() for l in _status_log_tail(DEFAULT_STATUS_JSON, 1) if l.strip()]
         if _recent:
             msg(f"\n  Recent status-log entries (last {len(_recent)}):")
             msg(f"  Keys: T=disc_in_tray  A=disc_avail  L=disc_lifted  O=tray_out   ■=yes  □=no")
@@ -8968,6 +8989,57 @@ class TestStatusJsonCollector(unittest.TestCase):
                 _os.unlink(path)
             except OSError:
                 pass
+
+    def test_a_batch_holds_three_keys(self) -> None:
+        # monitor and status read state, current and disc_nr; v2.6 copied the whole status file,
+        # its cli too, into each of the ten snapshots a second
+        with open(STATUS_FILE, "w") as f:
+            f.write("state=reading\ncurrent=reading\ndisc_nr=7\naccepted=3\n"
+                    "cli=my-nimbie batch readdvd -t /Volumes/x\n")
+        snaps = _collect_script([IDLE_STATE], os.path.join(scratch(), "status-log.json"))
+        self.assertEqual(snaps[0]["batch"], {"state": "reading", "current": "reading", "disc_nr": "7"})
+
+
+class TestStatusLogTail(unittest.TestCase):
+    """_status_log_tail reads the status log's last lines from its end: a run's
+    log grows by ten entries a second, and status and monitor read all of it."""
+
+    def test_a_reads_the_end_only(self) -> None:
+        import builtins
+        from unittest import mock
+        path = os.path.join(scratch(), "status-log.json")
+        with open(path, "w") as f:
+            f.write(("x" * 99 + "\n") * 100_000)   # 10 MB
+            f.write("".join(f"last {i}\n" for i in range(5)))
+        real_open = builtins.open
+        read = 0
+
+        class _Counted:
+            def __init__(self, f: Any) -> None:
+                self.f = f
+
+            def __enter__(self) -> "_Counted":
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                self.f.close()
+
+            def seek(self, *a: Any) -> int:
+                return self.f.seek(*a)
+
+            def read(self, size: int = -1) -> bytes:
+                nonlocal read
+                data = self.f.read(size)
+                read += len(data)
+                return data
+
+        def counted_open(*a: Any, **kw: Any) -> _Counted:
+            return _Counted(real_open(*a, **kw))
+
+        with mock.patch.object(builtins, "open", counted_open):
+            lines = _status_log_tail(path, 5)
+        self.assertEqual(lines, [f"last {i}" for i in range(5)])
+        self.assertLess(read, 1_000_000)
 
 
 IDLE_STATE: Final = "0000001xx"   # the empty machine's state string, tray closed (README, 2026-12-18)
@@ -18679,9 +18751,7 @@ def cmd_monitor(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser
     # ── show last few lines for context, then follow ──────────────────────────
     CONTEXT_LINES = 5
     try:
-        with open(status_json) as _f:
-            all_lines = _f.readlines()
-        recent = [l.strip() for l in all_lines[-CONTEXT_LINES:] if l.strip()]
+        recent = [l.strip() for l in _status_log_tail(status_json, CONTEXT_LINES) if l.strip()]
         if recent:
             msg(f"  (last {len(recent)} entries from existing log)")
             for line in recent:
