@@ -11040,7 +11040,7 @@ class TestStatePaths(unittest.TestCase):
         self.assertEqual(paths["RUN_FILE"], f"{data}/my-nimbie/run")
         self.assertEqual(paths["CMD_CHILD_PID_FILE"], f"{data}/my-nimbie/cmd-child.pid")
         # Under the site's two bases, not merely outside /tmp: the temp dir
-        # holding them is itself in /tmp where TMPDIR is /tmp (ada's gate).
+        # holding them is itself in /tmp where TMPDIR is /tmp (e.g. a CI or gate host).
         for name, path in paths.items():
             self.assertTrue(path.startswith((f"{data}/", f"{log}/")), f"{name}: {path}")
         self.assertEqual(sorted(paths), sorted(self.KEYS))
@@ -19486,11 +19486,11 @@ class TestZshCompletionInstall(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home:
             with open(os.path.join(home, ".zshrc"), "w") as f:
                 f.write("export X=1\n")
-            open(os.path.join(home, ".zcompdump-horse-5.9"), "w").close()
+            open(os.path.join(home, ".zcompdump-testhost-5.9"), "w").close()
             self._run(home)
             comp = os.path.join(home, ".zsh", "completions", "_my-nimbie")
             self.assertEqual(os.stat(comp).st_mode & 0o777, 0o644)
-            self.assertFalse(os.path.exists(os.path.join(home, ".zcompdump-horse-5.9")))
+            self.assertFalse(os.path.exists(os.path.join(home, ".zcompdump-testhost-5.9")))
             self.assertEqual(os.listdir(os.path.dirname(comp)), ["_my-nimbie"], "no temp file left")
             zshrc = open(os.path.join(home, ".zshrc")).read()
             self.assertIn(f"fpath=({home}/.zsh/completions $fpath)", zshrc)
@@ -19542,7 +19542,7 @@ app=$3
 shift 4
 exec "$app/Contents/MacOS/NimbieCam" "$@"
 """
-# ffmpeg on macado: its device list (the USB camera second, after the FaceTime one; the USB
+# ffmpeg on the Mac with the camera: its device list (the USB camera second, after the FaceTime one; the USB
 # microphone third), its input's `start:` in host uptime, then a still, N seconds or a film
 # that a TERM ends with rc 255
 _CAM_FAKE_FFMPEG: Final = """printf '%s\\n' "ffmpeg $*" >> '{S}/calls'
@@ -19588,7 +19588,7 @@ done
 class TestCamera(unittest.TestCase):
     """`camera` builds and signs NimbieCam.app, finds the devices by name in ffmpeg's
     list and films a still, N seconds or a command's run: through fakes of `open` and
-    `ffmpeg` (the real ones need macado's camera and screen) and the real codesign."""
+    `ffmpeg` (the real ones need the Mac's camera and screen) and the real codesign."""
 
     def setUp(self) -> None:
         self.s = new_scratch()
@@ -19687,7 +19687,7 @@ class TestCamera(unittest.TestCase):
         self.assertIn("[1] USB Camera VID:1133 PID:2449", r.stderr)
 
     def test_ff_start_uptime_reads_the_inputs_start(self) -> None:
-        # vid-run6.log (2026-12-20, macado); an earlier `start:` is not the input's
+        # vid-run6.log (2026-12-20, filmed run); an earlier `start:` is not the input's
         log = ("  Duration: N/A, start: 1.000000\nInput #0, avfoundation, from '0:1':\n"
                "  Duration: N/A, start: 75732.538625, bitrate: N/A\n")
         self.assertEqual(ff_start_uptime(log), 75732.538625)

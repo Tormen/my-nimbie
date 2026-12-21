@@ -612,7 +612,7 @@ Beside it: `.log` (ffmpeg's output), `.devices` (the devices ffmpeg listed), `.j
 **Why an app:** macOS gives the camera and the microphone only to an app that
 declares them (`NSCameraUsageDescription`, `NSMicrophoneUsageDescription`) and that
 LaunchServices started. An ffmpeg started from a shell opens the camera, gets no
-frame and hangs, deaf to SIGTERM (2026-12-18, macado). So `camera` writes
+frame and hangs, deaf to SIGTERM (2026-12-18, on the Mac with the camera). So `camera` writes
 `$DATA_BASE_DIR/<user>/my-nimbie/NimbieCam.app` (an Info.plist and a dash executable
 that runs the job it is given), signs it ad hoc (`codesign -s - --force --deep`) and
 starts it with `open -n -W <app> --args <job>`. It rebuilds the app and signs it again
@@ -1098,7 +1098,7 @@ tray moves only when the tool opens it through `drutil`. Times are seconds after
 
 Not filmed with nothing in the machine: `47 99` (moved something when scanned on
 2026-03-30), `52 90` (`AT+S14`) and `52 99` (`AT+S03`), all from the scan table above
-("Hidden Commands"), and `3f 00`. They need a filmed run on macado; `47 99` moves the
+("Hidden Commands"), and `3f 00`. They need a filmed run on the Mac with the camera; `47 99` moves the
 cam wheels, so it is the owner's call.
 
 #### 2026-12-20 02:03  #FROM:one filmed LIFT_DISC (47 01) with the tray open and nothing in the machine
