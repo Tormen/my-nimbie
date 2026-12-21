@@ -43,6 +43,12 @@ _WHERE: Final[dict[Letter, str]] = {
     "U": "a USB write or read failed",
     "N": "nothing moved, nothing in hand",
 }
+# D's and T's where when the run's READ-OK line names the disc (Place.read)
+_WHERE_READ: Final[dict[Letter, str]] = {
+    "D": "#N in the closed drive, read (its READ-OK line)",
+    "T": "#N on the open tray, read (its READ-OK line), nothing held",
+}
+_READ_SUFFIX: Final = "recorded successful"   # a read disc's next names it; Place adds "... once it leaves" else
 # U's where when the look found neither the Nimbie nor its bootloader (Place.absent)
 _ABSENT_WHERE: Final = "no Nimbie is enumerated (neither 1723:0945 nor 04D8:000B)"
 # 134's where (hopper_empty): load opened the tray, found the hopper empty and closed it
@@ -123,7 +129,9 @@ class Place:
     BOOTLOADER (04D8:000B is, as err found when it recorded the stop), never
     both. RUN, the run's own command line, is what its next types again;
     without one (outside a run, a status file before v2.8) the next types
-    `my-nimbie <verb> <flavor>`."""
+    `my-nimbie <verb> <flavor>`. READ, for a D or T of a known disc: the
+    run's READ-OK line names it, so its next takes it to the front bin,
+    recorded successful, and starts at the disc after it."""
     letter: Letter
     nr: int | Literal["?"] | None = None
     flavor: str | None = None
@@ -133,12 +141,15 @@ class Place:
     bootloader: bool = False
     where: str | None = None
     run: RunLine | None = None
+    read: bool = False
 
     def __post_init__(self) -> None:
         if (self.absent or self.bootloader) and self.letter != "U":
             raise ValueError("Place: absent and bootloader are U's")
         if self.absent and self.bootloader:
             raise ValueError("Place: absent and bootloader exclude each other")
+        if self.read and (self.letter not in _WHERE_READ or not isinstance(self.nr, int)):
+            raise ValueError(f"Place: read is a known disc's D or T, not {self.letter} {self.nr!r}")
 
     def _n(self) -> str:
         return "#?" if self.nr is None or self.nr == "?" else f"#{self.nr}"
@@ -175,7 +186,7 @@ class Place:
             return self.where
         if self.absent:
             return _ABSENT_WHERE
-        return _WHERE[self.letter].replace("#N", self._n())
+        return (_WHERE_READ if self.read else _WHERE)[self.letter].replace("#N", self._n())
 
     def next_text(self, marker: Marker | Unreadable | None = None) -> str:
         """The line's one next: Place.next when set, else the place table's.
@@ -183,7 +194,13 @@ class Place:
         and their look; every text that sends a person on names check-gripper
         through CHECK_GRIPPER."""
         if self.next is not None:
+            if self.read and _READ_SUFFIX not in self.next:
+                return f"{self.next}; {_READ_SUFFIX} once it leaves"
             return self.next
+        if self.read:   # the disc after it: --offset its own number
+            bin_part = (f"`my-nimbie eject go`: front bin, {_READ_SUFFIX} (read before the stop)" if self.letter == "D"
+                        else f"`my-nimbie eject go` (front bin, {_READ_SUFFIX})")
+            return f"{bin_part}; then {self.again(str(self.nr))}"
         n = self._n()
         if self.letter == "G":
             return (f"take {n} off the tray or out of the drive (`my-nimbie open-tray` first), and look at the dropper "
@@ -2729,13 +2746,15 @@ TERMINAL_STATES: Final = ("finished", "interrupted", "stopped")   # a run in the
 
 @dataclasses.dataclass(frozen=True)
 class RecordedStop:
-    """STATUS_FILE's copy of a run's stop (its `stop=` line)."""
+    """STATUS_FILE's copy of a run's stop (its `stop=` line); READ_OK when its
+    `last_disc=` is the stop's disc, READ-OK."""
     code: str
     letter: Letter | None
     nr: int | None
     flavor: str
     verb: str
     disc_target_dir: str
+    read_ok: bool = False
 
 
 class BatchStatus:
@@ -2997,8 +3016,10 @@ class BatchStatus:
             return None
         code, letter, nr = (sf["stop"].split() + ["", "", ""])[:3]
         letters: dict[str, Letter] = {x: x for x in LETTERS}
-        return RecordedStop(code, letters.get(letter), int(nr) if nr.isdigit() else None,
-                            sf.get("flavor", ""), sf.get("mode", ""), sf.get("disc_target_dir", ""))
+        n = int(nr) if nr.isdigit() else None
+        return RecordedStop(code, letters.get(letter), n, sf.get("flavor", ""), sf.get("mode", ""),
+                            sf.get("disc_target_dir", ""),
+                            n is not None and sf.get("last_disc", "").startswith(f"#{n} READ-OK,"))
 
     @staticmethod
     def clear_stop() -> None:
@@ -6279,14 +6300,14 @@ def _gripper_place(m: Marker | None, state: NimbieState, text: str) -> tuple[Pla
     return Place("N", next=text), "no marker"
 
 
-def _last_run(letter: Letter, nr: int | None) -> Place:
+def _last_run(letter: Letter, nr: int | None, read: bool = False) -> Place:
     """The Place LETTER of disc NR in STATUS_FILE's last run (`clear_stop` keeps
     its mode and flavor): its flavor, its verb `next` or `batch`, else None (`batch`),
-    and its command line as typed when the file records it."""
+    and its command line as typed when the file records it; READ as Place.read."""
     sf = BatchStatus.read_file()
     mode = sf.get("mode")
     return Place(letter, nr, sf.get("flavor") or None, mode if mode in ("next", "batch") else None,
-                 run=RunLine.of_file(sf))
+                 run=RunLine.of_file(sf), read=read)
 
 
 def _gripper_diag(nimbie: NimbieDevice, when: str) -> None:
@@ -6325,8 +6346,10 @@ def _check_gripper(nimbie: NimbieDevice, settle_s: float, result_file: str) -> N
         _from_place(m0, state, bool(seen))
     if seen:
         if not state["disc_lifted"] and (m0 is None or (m0.step == "HAND" and m0.why == "from-place")):   # d2
-            nr = None if m0 is None else m0.nr
-            place = _last_run("T" if state["tray_out"] else "D", nr)
+            r = recorded_disc()   # no marker: the recorded stop's disc; read when its READ-OK line names it
+            nr = (None if r is None else r.nr) if m0 is None else m0.nr
+            read = r is not None and r.read_ok and r.nr == nr
+            place = _last_run("T" if state["tray_out"] else "D", nr, read)
             remove_marker()
             msg("\n".join([f"  {place.where_text()} ({seen})", *next_lines(place.next_text())]))
             return
@@ -6458,34 +6481,40 @@ def cmd_unmount(_nimbie: NimbieDevice | None, config: configparser.ConfigParser,
             f"  The disc may be in use by another process.\n"
             f"{hint}")
 
-# What plain `eject` and `reject` plan: where `go` drops the disc, and what is not known
-_DROP_PLAN: Final[dict[str, str]] = {
-    "eject": "the front bin, UNVERIFIED: 2.4 does not know whether it was read",
-    "reject": "the space below the Nimbie, UNVERIFIED: 2.4 does not know whether it was read",
+# What plain `eject` and `reject` plan: where `go` drops the disc, and what is known of its read,
+# keyed (verb, read): read when the run's READ-OK line names the recorded disc
+_DROP_PLAN: Final[dict[tuple[str, bool], str]] = {
+    ("eject", False): "the front bin, UNVERIFIED: 2.4 does not know whether it was read",
+    ("reject", False): "the space below the Nimbie, UNVERIFIED: 2.4 does not know whether it was read",
+    ("eject", True): "the front bin, recorded successful: its READ-OK line shows it read before the stop",
+    ("reject", True): "the space below the Nimbie, UNVERIFIED, though its READ-OK line shows it read before the stop",
 }
 
 
-def recorded_nr() -> int | None:
-    """The disc a hand verb means: the recorded stop's N when its letter is
-    D or T (in the drive, on the open tray), else None (`#?`)."""
+def recorded_disc() -> RecordedStop | None:
+    """The stop a hand verb means: the recorded one when its letter is D or
+    T (in the drive, on the open tray), else None (`#?`, not known read)."""
     r = BatchStatus.read_stop()
-    return r.nr if r is not None and r.letter in ("D", "T") else None
+    return r if r is not None and r.letter in ("D", "T") else None
 
 
 def cmd_drop_plan(verb: str) -> None:
     """Plain `eject` and `reject` (VERB): the plan, rc 0. Nothing is opened,
     locked or moved; with a marker the plan adds `<verb> go`'s refusal."""
-    nr = recorded_nr()
-    dbg(f"cmd_drop_plan: {verb}, #{'?' if nr is None else nr}")
+    r = recorded_disc()
+    nr = None if r is None else r.nr
+    read = r is not None and r.read_ok
+    dbg(f"cmd_drop_plan: {verb}, #{'?' if nr is None else nr}, read {read}")
     msg(f"{verb}: the plan, nothing moved: `my-nimbie {verb} go` takes #{'?' if nr is None else nr} from the drive "
-        f"or the open tray to {_DROP_PLAN[verb]}")
+        f"or the open tray to {_DROP_PLAN[verb, read]}")
     m = read_marker()
     if m is not None:
         msg(f"  `my-nimbie {verb} go` refuses while the marker exists: {marker_line(m, time.time())}")
 
 
 def cmd_eject(nimbie: NimbieDevice, config: configparser.ConfigParser, _args: argparse.Namespace) -> None:
-    """`eject go`: #N to the front bin, recorded UNVERIFIED (_drop_by_hand)."""
+    """`eject go`: #N to the front bin, recorded successful when the run's
+    READ-OK line names it, else UNVERIFIED (_drop_by_hand)."""
     dbg("cmd_eject: eject go")
     _drop_by_hand(nimbie, config, accept=True)
 
@@ -6498,11 +6527,15 @@ def cmd_reject(nimbie: NimbieDevice, config: configparser.ConfigParser, _args: a
 
 def _drop_by_hand(nimbie: NimbieDevice, config: configparser.ConfigParser, accept: bool) -> None:
     """`eject go` (ACCEPT) and `reject go` (REJECT) of #N, N the recorded
-    stop's (recorded_nr; none: `#?`): the unmount, eject_accept or
-    eject_reject, then a result line UNVERIFIED and the last line (none
-    under --dry). A motion that was written clears the recorded stop."""
+    stop's (recorded_disc; none: `#?`): the unmount, eject_accept or
+    eject_reject, then a result line and the last line (none under --dry).
+    The line is successful, with the recorded disc_target_dir, for an eject
+    of a disc the run's READ-OK line names; else UNVERIFIED. A motion that
+    was written clears the recorded stop."""
     verb = "eject" if accept else "reject"
-    nr = recorded_nr()
+    r = recorded_disc()
+    nr = None if r is None else r.nr
+    read = r is not None and r.read_ok
     n = f"#{'?' if nr is None else nr}"
     mount_point = config.get("nimbie", "mount_point")
     if mounted(mount_point):
@@ -6516,21 +6549,28 @@ def _drop_by_hand(nimbie: NimbieDevice, config: configparser.ConfigParser, accep
     check_point("200", Place("N"), f"before {verb} go's motion")
     msg(f"{verb} go: {n} to the {'front' if accept else 'lower'} bin...")
     try:
-        (nimbie.eject_accept if accept else nimbie.eject_reject)(nr, False)
+        (nimbie.eject_accept if accept else nimbie.eject_reject)(nr, read)
     finally:
         if nimbie.moved:   # a motion was written: the recorded stop no longer says where a disc is
             BatchStatus.clear_stop()
     if dry_run:
         check_point("201", Place("N"), f"after {verb} go")
         return
-    if accept:
+    successful = accept and read and r is not None
+    reason = f"{verb} go: {'front' if accept else 'lower'} bin"
+    if successful:
+        text = f"{n} is on top of the front bin, recorded successful (read before the stop): " \
+               "empty the front bin before the next run"
+        reason += "; read before the stop (its READ-OK line)"
+    elif accept:
         text = f"{n} is on top of the front bin, UNVERIFIED: take it off now"
     else:
         text = f"{n} dropped below the Nimbie (the gripper is empty), UNVERIFIED: take it out now"
     result_file = config.get("batch", "result_file", fallback=DEFAULT_RESULT_FILE)
-    entry: DiscResult = {"index": "?" if nr is None else nr, "dir_name": "", "size": 0, "elapsed": 0.0,
-                         "total_elapsed": 0.0, "rc": 0, "result": "UNVERIFIED",
-                         "fail_reason": f"{verb} go: {'front' if accept else 'lower'} bin",
+    entry: DiscResult = {"index": "?" if nr is None else nr,
+                         "dir_name": r.disc_target_dir if successful and r is not None else "",
+                         "size": 0, "elapsed": 0.0, "total_elapsed": 0.0, "rc": 0,
+                         "result": "successful" if successful else "UNVERIFIED", "fail_reason": reason,
                          "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
     try:
         append_result_line(result_file, entry)
@@ -7719,9 +7759,12 @@ def end_stopped(status: BatchStatus, collector: _CollectorThread | None, e: Base
     p = rec.place
     if p is not None:
         nr = p.nr if p.nr is not None else status.at_nr
+        d = status.last_disc   # a D or T of the disc this run read: its READ-OK line names it
+        read = (p.letter in _WHERE_READ and isinstance(nr, int) and d is not None and d["index"] == nr
+                and d["result"] == "READ-OK")
         p = dataclasses.replace(p, nr=nr, flavor=p.flavor if p.flavor is not None else status.flavor,
                                 verb=p.verb if p.verb is not None else status.mode,
-                                run=p.run if p.run is not None else status.run)
+                                run=p.run if p.run is not None else status.run, read=read)
         rec = dataclasses.replace(rec, place=p)
     _STOP = rec  # pyright: ignore[reportConstantRedefinition]
     status.stop_line = f"{rec.code} {p.letter if p else '-'} {p.nr if p else '?'}"
@@ -10123,7 +10166,8 @@ def _stopped_case(argv: list[str]) -> None:
     real drops find the disc: load_disc makes drutil show media, bit 3 reads 1
     while the tray is out, LIFT and REJECT answer `OK AT+O`, bit 4 then 0;
     `lift-empty` is `reject-clock` whose LIFT leaves bits 3 and 4 at 0, the
-    tray out; `empty` returns "empty" (the hopper read empty at the first disc), and
+    tray out; `open-stuck` is `reject-clock` whose drutil's `tray eject` leaves
+    the tray in; `empty` returns "empty" (the hopper read empty at the first disc), and
     `empty-after-2` returns LOADED with the disc mounted twice (not disc K where
     <scratch>/no-mount-K exists), its drops as `drop-args`'s, then "empty";
     `empty-after-5` the same with five discs;
@@ -10132,7 +10176,7 @@ def _stopped_case(argv: list[str]) -> None:
     from unittest import mock
     dev = FakeDev()
     loads: list[int] = []   # one entry per load_disc call
-    clocked = argv[0] in ("reject-clock", "lift-empty")
+    clocked = argv[0] in ("reject-clock", "lift-empty", "open-stuck")
     if clocked:   # every wait meets its condition at its first read, the pause wait aside
         idle = IdleDev("000000000", fn=lambda _d, b: b[:3] + ("1" if b[5] == "1" else b[3]) + b[4:])
 
@@ -10157,7 +10201,10 @@ def _stopped_case(argv: list[str]) -> None:
         if argv[0] == "valueerror":
             raise ValueError("the test's load_disc")
         if clocked:   # the disc is in the drive from here on: drutil shows it
-            write_fake_tool(scratch(), "drutil", _LoadRun.DRUTIL_MEDIA)
+            media = _LoadRun.DRUTIL_MEDIA
+            if argv[0] == "open-stuck":
+                media = media.replace("echo out > '{S}/tray'", ":")
+            write_fake_tool(scratch(), "drutil", media)
         loads.append(len(loads) + 1)
         if argv[0] == "empty" or (argv[0] in ("empty-after-2", "empty-after-5") and len(loads) > int(argv[0][-1])):
             return Loaded("empty", "0000011xx")
@@ -15924,6 +15971,23 @@ class TestStop(unittest.TestCase):
         self.assertIn("STOPPED 224", lines[-1])
         self.assertEqual(BatchStatus.read_file().get("stop"), "224 G 1", out[-1500:])
 
+    def test_z_read_ok_stop_keeps_its_own_next(self) -> None:
+        # v2.6 named #1 "not known to be read" beside its own READ-OK line
+        s = scratch()
+        write_fake_tool(s, "reader", _FAKE_TOOLS["reader"] + """for d in '{S}'/out/*/; do echo x > "$d/x"; done\n""")
+        rc, out = self._child("open-stuck", "batch", "--max", "1")
+        self.assertEqual(rc, 1, out[-1500:])
+        flat = " ".join(out[out.index("ERROR 119 [1]"):].split())
+        self.assertTrue(flat.startswith("ERROR 119 [1]: stopped at the tray: #1 in the closed drive, read (its "
+                                        "READ-OK line); "), flat[:300])
+        self.assertIn("#1 was read (READ-OK)", flat)
+        self.assertIn("next: if it does not open: check the drive, nothing else to send; recorded successful once "
+                      "it leaves", flat)
+        self.assertNotIn("eject go", flat)
+        self.assertEqual(BatchStatus.read_file().get("stop"), "119 D 1", out[-1500:])
+        r = BatchStatus.read_stop()
+        self.assertTrue(r is not None and r.read_ok, r)
+
     def test_m_a_places_own_next_is_the_lines_only_next(self) -> None:
         line = Stop("999", "x", 1, "MainThread", Place("D", 3, next="x"), "").line()
         self.assertEqual(line.count("next:"), 1, line)
@@ -18470,6 +18534,31 @@ class TestCheckGripper(_GripperRun):
         self.assertNotIn("wait until", t)
         self.assertNotIn("close-tray", t[:t.index("if ERROR")])
 
+    RUN_205: Final = ("mode=batch", "flavor=readdvd", "state=stopped", "markers=yes", "idx_offset=205", "max_discs=5",
+                      "cli=my-nimbie batch readdvd --offset 205 --max 5 -t /x")
+
+    def _d2(self, *lines: str) -> str:
+        """check-gripper with no marker, the tray in, drutil showing a disc and STATUS_FILE's RUN_205 + LINES."""
+        self._status_file(*self.RUN_205, *lines)
+        self._tray("in")
+        self._drutil(self.DRUTIL_MEDIA)
+        rc, out = self._cg(self._dev())
+        self.assertEqual(rc, 0, out)
+        return self._flat(out)
+
+    def test_zh_d2_names_the_recorded_disc(self) -> None:
+        # v2.6's d2 named `#?` and `--offset <its number - 1>` beside a recorded stop at #207
+        flat = self._d2("stop=149 D 207")
+        self.assertIn("#207 in the closed drive, not known to be read (", flat)
+        self.assertIn("`my-nimbie batch readdvd -t /x --offset 206 --max 4 --use-loaded` reads it again", flat)
+
+    def test_zi_d2_after_a_read_ok_stop_names_read(self) -> None:
+        # v2.6's d2 said "not known to be read" of a disc whose READ-OK line its run wrote
+        flat = self._d2("stop=119 D 207", "last_disc=#207 READ-OK, rc=0, cmd=1m 0s, total=2m 0s, size=4.1 GB")
+        self.assertIn("#207 in the closed drive, read (its READ-OK line) (", flat)
+        self.assertIn("`my-nimbie eject go`: front bin, recorded successful (read before the stop)", flat)
+        self.assertIn("`my-nimbie batch readdvd -t /x --offset 207 --max 3`", flat)
+
     def test_zf_a_collectors_record_raised_as_u_names_the_bootloader(self) -> None:
         import contextlib, io
         TestStop._second_thread_stops()   # pyright: ignore[reportPrivateUsage]
@@ -18654,6 +18743,58 @@ class TestEjectGo(_EjectRun):
         self.assertEqual(Place("T", 7, "readdvd", "next").next_text(),
                          "`my-nimbie eject go` (front bin, UNVERIFIED); or `my-nimbie close-tray`, then "
                          "`my-nimbie next readdvd --offset 6 --use-loaded`")
+
+    READ_OK: Final = ("mode=batch", "flavor=readdvd", "state=stopped", "stop=119 D 207", "markers=yes",
+                      "disc_target_dir=/x/207_DVD", "last_disc=#207 READ-OK, rc=0, cmd=1m 0s, total=2m 0s, size=4.1 GB")
+
+    def test_l_read_ok_disc_is_successful(self) -> None:
+        # v2.6 wrote UNVERIFIED for a disc whose READ-OK line its run wrote before the stop
+        self._status_file(*self.READ_OK)
+        rc, out = self._main(["eject", "go"], self._ready())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("#207 is on top of the front bin, recorded successful (read before the stop): empty the front "
+                      "bin before the next run", self._flat(out))
+        self.assertEqual(len(self._results()), 1, out)
+        self.assertRegex(self._results()[-1], r"#207  successful .* /x/207_DVD  \[eject go: front bin; read before "
+                                              r"the stop \(its READ-OK line\)\]$")
+        self.assertIsNone(BatchStatus.read_stop())
+        self._status_file(*self.READ_OK)   # under reject the read disc stays UNVERIFIED, below the Nimbie
+        rc, out = self._main(["reject", "go"], self._ready())
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(self._results()[-1], r"#207  UNVERIFIED .*\[reject go: lower bin\]$")
+
+    def test_m_the_plan_names_a_read_ok_disc(self) -> None:
+        # v2.6's plan said "does not know whether it was read" beside the disc's READ-OK line
+        self._status_file(*self.READ_OK)
+        rc, out = self._main(["eject"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("`my-nimbie eject go` takes #207 from the drive or the open tray to the front bin, recorded "
+                      "successful: its READ-OK line shows it read before the stop", out)
+        rc, out = self._main(["reject"])
+        self.assertIn("`my-nimbie reject go` takes #207 from the drive or the open tray to the space below the "
+                      "Nimbie, UNVERIFIED, though its READ-OK line shows it read before the stop", out)
+        self._status_file(*[x.replace("#207", "#206") for x in self.READ_OK])   # another disc's line: not read
+        rc, out = self._main(["eject"])
+        self.assertIn("takes #207 from the drive or the open tray to the front bin, UNVERIFIED: 2.4 does not know", out)
+
+    def test_n_the_read_rows(self) -> None:
+        run = RunLine(("my-nimbie", "batch", "readdvd", "--offset", "205", "--max", "5", "-t", "/x"), 206, 5)
+        d = Place("D", 207, run=run, read=True)
+        self.assertEqual(d.where_text(), "#207 in the closed drive, read (its READ-OK line)")
+        self.assertEqual(d.next_text(), "`my-nimbie eject go`: front bin, recorded successful (read before the "
+                                        "stop); then `my-nimbie batch readdvd -t /x --offset 207 --max 3`")
+        t = Place("T", 207, run=run, read=True)
+        self.assertEqual(t.where_text(), "#207 on the open tray, read (its READ-OK line), nothing held")
+        self.assertEqual(t.next_text(), "`my-nimbie eject go` (front bin, recorded successful); then "
+                                        "`my-nimbie batch readdvd -t /x --offset 207 --max 3`")
+        self.assertEqual(Place("D", 207, next="check the drive", read=True).next_text(),
+                         "check the drive; recorded successful once it leaves")
+        own = "find what holds it; then `my-nimbie eject go`: front bin, recorded successful"
+        self.assertEqual(Place("D", 207, next=own, read=True).next_text(), own)
+        for bad in (lambda: Place("G", 207, read=True), lambda: Place("D", None, read=True),
+                    lambda: Place("T", "?", read=True)):
+            with self.assertRaises(ValueError):
+                bad()
 
     def test_j_no_text_names_plain_reject(self) -> None:
         import inspect

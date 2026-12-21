@@ -194,8 +194,8 @@ Look before you fill the hopper:
 | Command | Description |
 |---------|-------------|
 | `load` | Load the next disc from the hopper into the drive |
-| `eject [go]` | Plain: prints the plan, moves nothing. `go`: the disc in the drive (or on the open tray) to the front (accept) bin, a result line UNVERIFIED (#N from the run's recorded stop D or T, else `#?`) |
-| `reject [go]` | Plain: prints the plan, moves nothing. `go`: the disc in the drive (or on the open tray) to the lower (reject) bin, the space below the Nimbie, a result line UNVERIFIED |
+| `eject [go]` | Plain: prints the plan, moves nothing. `go`: the disc in the drive (or on the open tray) to the front (accept) bin, a result line UNVERIFIED (#N from the run's recorded stop D or T, else `#?`); successful, with its recorded folder, when the run's READ-OK line names #N |
+| `reject [go]` | Plain: prints the plan, moves nothing. `go`: the disc in the drive (or on the open tray) to the lower (reject) bin, the space below the Nimbie, a result line UNVERIFIED (the plan says so too for a disc its READ-OK line names) |
 | `unmount` | Unmount the disc from the optical drive (no USB needed) |
 | `status` | Show device state, or batch progress if a batch is running |
 | `next <flavor>` | Process exactly one disc (same setup as batch, for testing) |
@@ -705,6 +705,16 @@ in full, "(hopper empty; if ERROR is lit or flashes: nothing else to send)
 | U | a USB write or read failed (or no Nimbie is enumerated) | the look first; a lit or flashing ERROR: nothing else to send; in bootloader mode `my-nimbie reset --sign-and-reset`; else the LED checks and the replug, then 36 s; then, with a marker, check-gripper, else the command again |
 | N | nothing moved, nothing in hand (1) | fix what the line names; then the command again |
 
+When the run's READ-OK line names the disc of a D or T stop, the disc was read before the
+stop, and the place says so: "#N in the closed drive, read (its READ-OK line)", "#N on the
+open tray, read (its READ-OK line), nothing held". Its next takes it to the front bin and
+starts at the disc after it: "`my-nimbie eject go`: front bin, recorded successful (read
+before the stop); then `my-nimbie <the run> --offset <N> --max <the discs left>`" (T: "(front
+bin, recorded successful)"). A stop whose own next says what to do first -- 119, the tray
+that did not open: "check the drive" -- keeps it and adds "; recorded successful once it
+leaves". Check-gripper's D and T lines, with no marker, name the recorded stop's disc the same
+way.
+
 (1) An N stop after the tray moved says so instead: "the tray went out and back in empty,
 nothing in hand" (134, the hopper empty; 175, 177, 179 and 189, a stop request after the
 empty tray closed), or "the tray is out and empty, nothing in hand" (129, the marker not
@@ -945,7 +955,7 @@ detect a double load.
 ```bash
 my-nimbie status              # Detects crashed process, shows disc location
 my-nimbie <verb> <flavor> --offset <M> --use-loaded   # Read the disc in the drive again (<M>: its number - 1)
-my-nimbie eject go            # Or: the disc to the front bin, recorded UNVERIFIED
+my-nimbie eject go            # Or: the disc to the front bin, UNVERIFIED (read: successful)
 my-nimbie reject go           # Or: the disc to the lower bin, recorded UNVERIFIED
 ```
 
