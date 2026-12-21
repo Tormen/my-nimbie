@@ -1779,7 +1779,7 @@ LOW_NEXT: Final = f"{_HANG_OUT}; then, the tray closed, {CHECK_GRIPPER}: it says
 # 132 when bit 3 = 1 (a disc is on the tray) or bit 4 = 1 (a disc is lifted): never tell the person to take hopper discs out
 TRAY_DISC_NEXT: Final = (
     "a disc is on the open tray (bit 3 reads 1): look at the disc on the open tray and make sure it lies "
-    "flat; then `my-nimbie close-tray` and `my-nimbie status` to see what comes next"
+    "flat; run the command again at a terminal: it says what it sees and asks before closing the tray"
 )
 DRIVE_DISC_NEXT: Final = (
     "a disc is in the drive (bit 3 reads 1, tray closed): look; then `my-nimbie status` to see what comes next"
@@ -6158,15 +6158,18 @@ def cmd_load(nimbie: NimbieDevice, config: configparser.ConfigParser, _args: arg
     poll_interval = config.getfloat("batch", "poll_interval")
     settle_time = config.getfloat("batch", "load_settle_time")
 
-    msg("Loading next disc...")
-    try:
-        loaded = nimbie.load_disc(None, settle_time)
-    finally:
-        if nimbie.moved:   # PLACE was written: the recorded stop no longer says where a disc is
-            BatchStatus.clear_stop()
-    if loaded.hopper == "empty":
-        check_point("177", Place("N", where=_HOPPER_EMPTY_WHERE), "after the empty tray closed")
-        hopper_empty(loaded.raw)
+    if getattr(_args, "tray_closed_disc", False):
+        msg("  Tray closed — waiting for disc to mount...")
+    else:
+        msg("Loading next disc...")
+        try:
+            loaded = nimbie.load_disc(None, settle_time)
+        finally:
+            if nimbie.moved:   # PLACE was written: the recorded stop no longer says where a disc is
+                BatchStatus.clear_stop()
+        if loaded.hopper == "empty":
+            check_point("177", Place("N", where=_HOPPER_EMPTY_WHERE), "after the empty tray closed")
+            hopper_empty(loaded.raw)
     check_point("176", Place("D"), "after the load")
 
     if dry_run:
@@ -6463,54 +6466,88 @@ def _gripper_seen(nimbie: NimbieDevice, state: NimbieState, settle_s: float,
     return state, ""
 
 
-def ask_after_hang(nimbie: NimbieDevice, settle_s: float) -> None:
-    """The first load after a disc hung, a person at the terminal: look where a
-    disc is (_gripper_seen), and with none on the tray, in the drive or in the
-    gripper say so and ask whether to load. `y`: the marker goes, an open tray
-    closes, and the verb goes on. `n`, Esc and `q`: nothing moves, the marker
-    stays, rc 1. A disc seen anywhere but in the hopper: the marker refusal.
-    Without such a marker it does nothing."""
+def ask_after_hang(nimbie: NimbieDevice, settle_s: float, verb: str) -> bool:
+    """The first load after a PLACE stop (hang or disc left on the open tray),
+    a person at the terminal: look where a disc is (_gripper_seen).
+    - Nothing on the tray, in the drive or in the gripper: ask whether to load.
+      `y`: the marker goes, an open tray closes, and the verb loads (returns False).
+    - A disc on the open tray (`tray_out`, `disc_in_tray`, not `disc_lifted`):
+      ask whether it lies flat and hands are clear. `y`: re-check bit 3, close
+      the tray, remove the marker, clear the recorded stop, and return True so
+      the caller skips `load_disc`, `need_loaded_disc` and `_remount` and goes
+      straight to settle + mount + read/mount.
+    - `n`, Esc and `q`: nothing moves, the marker stays, rc 1.
+    - Disc in a closed drive, bit 4 = 1, or any other marker: `refuse_marker`.
+    Without a finished PLACE / HAND `from-place` marker it does nothing (False)."""
     m = read_marker()
     if not after_hang(m):
-        return
+        return False
     assert isinstance(m, Marker)   # marker_rules refused every other one
     state, seen = _gripper_seen(nimbie, nimbie.read_or_stop(m.nr), settle_s)
-    if seen or state["disc_lifted"]:
+    on_tray = bool(seen) and state["tray_out"] and state["disc_in_tray"]
+    if state["disc_lifted"] or (seen and not on_tray):
         dbg(f"ask_after_hang: {seen or 'bit 4 reads 1'} ({state['raw']}): refused")
         refuse_marker(m)
     key: str | None = None
+    n = "a disc" if m.nr is None else f"disc #{m.nr}"
+    action = "mount" if verb == "load" else "read"
     with one_key_mode():   # before the question is printed: a key pressed as it appears counts
-        n = "a disc" if m.nr is None else f"disc #{m.nr}"
-        tell(f"\n >>> The last run stopped when {n} hung in the hopper. What my-nimbie sees now:")
-        tell("       - drive:   " + ("no disc" if state["tray_out"] else "no disc (`drutil status`: No Media)"))
-        tell(f"       - tray:    {'open' if state['tray_out'] else 'closed'}, no disc on it")
-        tell("       - gripper: holds no disc")
-        tell(f"       - hopper:  {'a disc is loaded' if state['disc_available'] else 'no disc'}   [{state['raw']}]")
-        tell("     Is the disc out, or pressed back into place, and nothing stuck below the hopper? Load now?")
-        tell("       y           yes: hands off, the load starts")
+        if on_tray:
+            tell(f"\n >>> The last run stopped at PLACE of {n}, and a disc is on the open tray.")
+            tell("     What my-nimbie sees now:")
+            tell("       - drive:   open tray")
+            tell("       - tray:    open, a disc is on it")
+            tell("       - gripper: holds no disc")
+            tell(f"       - hopper:  {'a disc is loaded' if state['disc_available'] else 'no disc'}   [{state['raw']}]")
+            tell(f"     Does {n} lie flat on the open tray, nothing stuck above it, and hands clear?")
+            tell(f"     Close the tray and {action} {n}?")
+            tell(f"       y           yes: hands off, close the tray and {action} {n}")
+        else:
+            tell(f"\n >>> The last run stopped when {n} hung in the hopper. What my-nimbie sees now:")
+            tell("       - drive:   " + ("no disc" if state["tray_out"] else "no disc (`drutil status`: No Media)"))
+            tell(f"       - tray:    {'open' if state['tray_out'] else 'closed'}, no disc on it")
+            tell("       - gripper: holds no disc")
+            tell(f"       - hopper:  {'a disc is loaded' if state['disc_available'] else 'no disc'}   [{state['raw']}]")
+            tell("     Is the disc out, or pressed back into place, and nothing stuck below the hopper? Load now?")
+            tell("       y           yes: hands off, the load starts")
         tell("       n, Esc, q   no: nothing moves")
         tell(f"     {WAITS} stops too, nothing moves.")
         while True:
             check_point("220", _marker_place(m), "at the question after a hang")
             if key in ("N", "ESC", "Q"):
-                tell("     No: nothing moved. The next load asks again.")
+                tell(f"     No: nothing moved. The next {'start' if on_tray else 'load'} asks again.")
                 dbg(f"ask_after_hang: {key}: {MARKER_FILE} stays: {m.line()}")
                 raise SystemExit(1)
             if key == "Y":
                 state = nimbie.read_or_stop(m.nr)
-                if state["disc_in_tray"] or state["disc_lifted"]:
-                    refuse_marker(m)
-                if state["disc_available"]:
-                    break
-                tell(f"     Not loaded: {NOT_IN_HOPPER}, then y.")
+                if on_tray:
+                    if state["disc_lifted"] or not state["tray_out"]:
+                        refuse_marker(m)
+                    if state["disc_in_tray"]:
+                        break
+                    tell("     The tray's sensor sees no disc on it. Put it flat on the tray, then y (or n).")
+                else:
+                    if state["disc_in_tray"] or state["disc_lifted"]:
+                        refuse_marker(m)
+                    if state["disc_available"]:
+                        break
+                    tell(f"     Not loaded: {NOT_IN_HOPPER}, then y.")
             elif key is not None:
-                tell("     Press y (load) or n (nothing moves).")
+                tell(f"     Press y ({'close the tray and ' + action if on_tray else 'load'}) or n (nothing moves).")
             key = key_typed(HANG_POLL_S)
+    if on_tray:
+        tell(f"     Yes: hands off, closing tray for {n}.")
+        dbg(f"ask_after_hang: y on open tray at {state['raw']}: closing tray and removing {MARKER_FILE}: {m.line()}")
+        nimbie.close_tray(_marker_place(m))
+        remove_marker()
+        BatchStatus.clear_stop()
+        return True
     tell("     Yes: hands off, the load starts.")
     dbg(f"ask_after_hang: y at {state['raw']}: {MARKER_FILE} removed: {m.line()}")
     if state["tray_out"]:
         nimbie.close_tray(_marker_place(m))
     remove_marker()
+    return False
 
 
 def _gripper_place(m: Marker | None, state: NimbieState, text: str) -> tuple[Place, str]:
@@ -8102,8 +8139,9 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
             _collector_thread = _start_status_json_collector(nimbie, status_json)
 
         # Check if a disc is already in the drive (before printing startup info)
+        tray_closed_disc = getattr(args, "tray_closed_disc", False)
         use_loaded = getattr(args, "use_loaded", False)
-        if not dry_run:
+        if not dry_run and not tray_closed_disc:
             look = _detect_disc_in_drive(nimbie)
             if use_loaded:
                 need_loaded_disc(look, Place("N", status.at_nr, status.flavor, "next", run=status.run))
@@ -8122,7 +8160,10 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
 
         status.start_disc_timer()
 
-        if use_loaded:
+        if tray_closed_disc:
+            msg(f"\n  Tray closed for disc #{status.at_nr} — waiting for disc to mount...")
+            loaded = Loaded("more", "")
+        elif use_loaded:
             msg("\n  --use-loaded: processing disc already in drive")
             loaded = Loaded("more", "")  # hopper status unknown, assume more discs
             if not dry_run:
@@ -8416,8 +8457,9 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                      f"tray out{' with a disc on it' if pre_state['disc_in_tray'] else ''} ({pre_state['raw']})")
 
         # Check if a disc is already in the drive (before printing startup info)
+        tray_closed_disc = getattr(args, "tray_closed_disc", False)
         use_loaded = getattr(args, "use_loaded", False)
-        if not dry_run:
+        if not dry_run and not tray_closed_disc:
             look = _detect_disc_in_drive(nimbie)
             if use_loaded:
                 need_loaded_disc(look, Place("N", status.at_nr, status.flavor, "batch", run=status.run))
@@ -8450,7 +8492,8 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         preview_dir_name = build_dir_name(config, 1, mount_point if mounted(mount_point) else None, flavor, cli_naming)
         msg(f"  Dir naming: {preview_dir_name}  (preview for disc #{1 + (effective_offset or 0)})")
 
-        first_disc_use_loaded = use_loaded
+        first_disc_from_tray = tray_closed_disc
+        first_disc_use_loaded = use_loaded and not tray_closed_disc
         in_front = in_lower = 0   # discs this run dropped there since it was empty
         failed: list[int] = []   # the discs that could not be read since the last one that was
         loaded = Loaded("more", "")
@@ -8489,9 +8532,13 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             msg(f"  Disc {disc_label(status.disc_nr, effective_offset)}")
             msg(f"{'=' * 60}")
 
-            # Load — skip if --use-loaded and first disc
+            # Load — skip if disc was just closed from open tray, or --use-loaded and first disc
             status.start_disc_timer()
-            if first_disc_use_loaded:
+            if first_disc_from_tray:
+                msg(f"  Tray closed for disc #{index_val} — waiting for disc to mount...")
+                loaded = Loaded("more", "")
+                first_disc_from_tray = False
+            elif first_disc_use_loaded:
                 msg("  --use-loaded: processing disc already in drive")
                 loaded = Loaded("more", "")  # assume more in hopper; no state read
                 first_disc_use_loaded = False  # only skip loading for first disc
@@ -13480,6 +13527,97 @@ class TestHangingDisc(_LoadRun):
             "  How to go on:", f"    - {Place('D', 12, verb='batch').reread()} reads it again",
             "    - Or `my-nimbie reject go`: below the Nimbie, recorded UNVERIFIED"])
         self.assertEqual(split_parts("a; `b; c` (d; e); f"), ["a", "`b; c` (d; e)", "f"])
+
+    def test_z_place_marker_with_disc_on_open_tray_offers_close_and_read(self) -> None:
+        # run 14, 2026-12-20 15:24: marker #373 PLACE, state 1101011xx, 17 discs in the hopper
+        from unittest import mock
+        m373 = Marker(373, 1_000_000 - 900, "PLACE", "1101011xx", 4242)
+
+        def tray_dev(state: str = "1101001xx") -> IdleDev:
+            return IdleDev(state, lambda _d, b: b if b[5] == "1" else b[:3] + "0" + b[4:])
+
+        # 1. load at a terminal with Y: asks to mount, closes tray once, skips PLACE, removes marker
+        new_scratch()
+        self._mounted()
+        self._tray("out")
+        self._marker(m373)
+        with self._keys(lambda: "Y"):
+            rc, out = self._load(tray_dev())
+        flat = self._flat(out)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("The last run stopped at PLACE of disc #373, and a disc is on the open tray.", flat)
+        self.assertIn("- drive: open tray", flat)
+        self.assertIn("- tray: open, a disc is on it", flat)
+        self.assertIn("- gripper: holds no disc", flat)
+        self.assertIn("- hopper: a disc is loaded [1101011xx]", flat)
+        self.assertIn("Close the tray and mount disc #373?", flat)
+        self.assertIn("Disc loaded and mounted.", out)
+        self.assertNotIn("hopper empty", flat)
+        self.assertEqual(self._tray_moves(), ["drutil -drive 1 tray close"], out)
+        self.assertEqual(self._places(), 0, out)
+        self.assertIsNone(read_marker())
+        self.assertLessEqual(max(len(x) for x in out.splitlines()), 100, out)
+
+        # 2. batch and next at a terminal with Y: asks to read, skips PLACE and _remount, reads #373
+        for argv in (["batch", "--offset", "372", "--max", "1"], ["next", "--offset", "372"]):
+            new_scratch()
+            self._mounted()
+            self._tray("out")
+            self._marker(m373)
+            write_fake_tool(scratch(), "reader", "echo ok > '{S}/out/373 - CD/ok'\n")
+            with self._keys(lambda: "Y"), \
+                    mock.patch.object(sys.modules[__name__], "_start_status_json_collector", return_value=None), \
+                    mock.patch.object(sys.modules[__name__], "_get_mount_size", return_value=2), \
+                    mock.patch.object(NimbieDevice, "eject_accept", return_value=None):
+                rc, out = self._main(argv, tray_dev(), real=True)
+            flat = self._flat(out)
+            self.assertEqual(rc, 0, f"{argv}: {out}")
+            self.assertIn("Close the tray and read disc #373?", flat)
+            self.assertIn("Tray closed for disc #373", flat)
+            self.assertEqual(self._tray_moves(), ["drutil -drive 1 tray close"], f"{argv}: {out}")
+            self.assertEqual(self._places(), 0, f"{argv}: {out}")
+            self.assertIsNone(read_marker())
+
+        # 3. N, ESC, Q move nothing and keep the marker
+        for key in ("N", "ESC", "Q"):
+            new_scratch()
+            self._tray("out")
+            line = self._marker(m373)
+            with self._keys(lambda k=key: k):
+                rc, out = self._load(tray_dev())
+            self.assertEqual(rc, 1, f"{key}: {out}")
+            self.assertIn("No: nothing moved.", out)
+            self.assertEqual(self._content(), line)
+            self.assertEqual(self._tray_moves(), [], out)
+            self.assertEqual(self._places(), 0, out)
+
+        # 4. Disc lifted off tray before Y: refuses to close empty tray until bit 3 reads 1 again
+        new_scratch()
+        self._mounted()
+        self._tray("out")
+        self._marker(m373)
+        dev = tray_dev()
+        with self._keys(self._state(dev, "1100001xx", "Y"), self._state(dev, "1101001xx", "Y")):
+            rc, out = self._load(dev)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("The tray's sensor sees no disc on it.", out)
+        self.assertEqual(self._tray_moves(), ["drutil -drive 1 tray close"], out)
+        self.assertEqual(self._places(), 0, out)
+
+        # 5. Non-terminal is refused with ERROR 105
+        new_scratch()
+        self._tray("out")
+        line = self._marker(m373)
+        self.person = False
+        try:
+            with self._keys():
+                rc, out = self._load(tray_dev())
+        finally:
+            self.person = True
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 105 [1]: stopped at the marker: #373", out)
+        self.assertEqual(self._content(), line)
+        self.assertEqual(self._tray_moves(), [], out)
 
 
 def _hanging_case(argv: list[str]) -> None:
@@ -21656,8 +21794,10 @@ def _main() -> None:
                 "close-tray": cmd_close_tray,
                 "close":      cmd_close_tray,
             }
-            if verb in LOADING_VERBS and not dry_run:
-                ask_after_hang(nimbie, config.getfloat("batch", "load_settle_time"))
+            args.tray_closed_disc = (
+                ask_after_hang(nimbie, config.getfloat("batch", "load_settle_time"), verb)
+                if verb in LOADING_VERBS and not dry_run else False
+            )
             commands[args.command](nimbie, config, args)
         finally:
             if not _SKIP_DISCONNECT:   # a collector's read may be in flight: nothing is closed under it

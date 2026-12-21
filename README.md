@@ -843,11 +843,20 @@ After either the discs taken out can go back into the hopper. PLACE is never rep
 hanging disc, the wait goes on: `R` then opens the tray first, and loads only when no disc is
 seen on it. Ctrl-C stops M with WARNING 219 (rc 130), the marker kept.
 
-**The next start asks.** Under the marker a hang left, `load`, `next` and `batch` at a terminal
-look first: with no disc on the tray, in the drive (`drutil status`) or in the gripper they
-say what each sensor shows and ask whether to load. `y` removes the marker, closes an open
-tray and loads; `n`, Esc and `q` move nothing and keep the marker (rc 1). A disc seen
-anywhere but in the hopper is refused with ERROR 105, as is every start with nobody there.
+**The next start asks.** Under a finished `PLACE` (or `HAND from-place`) marker, `load`,
+`next` and `batch` at a terminal look first:
+
+- With no disc on the tray, in the drive (`drutil status`) or in the gripper: they say what
+  each sensor shows and ask whether to load. `y` removes the marker, closes an open tray and
+  loads; `n`, Esc and `q` move nothing and keep the marker (rc 1).
+- With a disc on the open tray (`bit 3 = 1`, `bit 5 = 1`, `bit 4 = 0`): no need to empty the
+  hopper. They show what each sensor sees (including the hopper) and ask whether the disc lies
+  flat and hands are clear. `y` re-checks the tray sensor, closes the tray, removes the marker,
+  waits `load_settle_time` for the drive to mount that disc and reads it (or mounts it for
+  `load`), skipping a second `PLACE`; `n`, Esc, `q` or Ctrl-C move nothing and keep the marker.
+
+A disc seen in a closed drive, held by the gripper (`bit 4 = 1`), any other marker, or a start
+with nobody at the terminal is refused with ERROR 105.
 
 With nobody there (a batch under `nohup` or `&`, a script) the run stops with ERROR 132, whose
 next names the same steps. `status` under that marker says "A disc may hang in the
@@ -858,7 +867,8 @@ hopper, above the OPEN (or CLOSED) tray": the bits read as in an empty machine.
 2.4 closes the tray by itself only with bit 4 just read 0 (or 1 explained by a
 marker) and bit 3 0, or 1 for the disc it just placed or opened out: in `load` once
 the hopper read empty and after `AT+S07`; in `eject go` and `reject go` after the
-lift, before the drop; in `batch --use-loaded`'s remount; and at a stop request
+lift, before the drop; in `batch --use-loaded`'s remount; on `y` at the open-tray
+prompt under a PLACE marker; and at a stop request
 between the open and PLACE. Every other close is `my-nimbie close-tray`, your act.
 
 ### Bit 4
