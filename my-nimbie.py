@@ -4948,12 +4948,13 @@ class NimbieDevice:
                 time.sleep(1)
         dbg(f"load_disc: step 1: closed, nothing seen, bit 4 reads 0 ({state['raw']})")
 
-    def _eject(self, nr: int | None, accept: bool, read: bool) -> None:
+    def _eject(self, nr: int | None, accept: bool, read: bool, settle_s: float = 0.0) -> None:
         """`eject` (ACCEPT) and `reject` (REJECT) of #NR (None: `#?`), READ
         when #NR was read: the decision table's a-rows a0 and a3-a7 for
         `eject go` (a1 and a2, the marker's, refused before USB), then b1-b6
-        and b10 (_lift), then b3's close and the drop. Closed: `drutil status` asked once, unless bit 3 reads
-        1 (a wrong "no media" is a4's N: nothing moves)."""
+        and b10 (_lift), then b3's close and the drop. Closed: bit 5 = 0 held
+        for SETTLE_S (reads 1 s apart; bit 3 reading 1 ends the wait), then
+        `drutil status` twice 1 s apart before stopping 136."""
         verb = "eject" if accept else "reject"
         assert read_marker() is None, "a verb that moves meets no marker here (main's refusal, a1 and a2)"
         state = self.read_or_stop(nr)
@@ -4966,16 +4967,22 @@ class NimbieDevice:
                      f"the tray is out and empty ({state['raw']})")
             dbg(f"{verb}: a6: the tray is out with a disc on it ({state['raw']})")
         else:
-            seen = "bit 3 reads 1 with the tray closed" if state["disc_in_tray"] else ""
-            if not seen:
-                media = drutil_media()
-                seen = f"`drutil status` shows {media}" if media else ""
-            if not seen:   # a4
-                stop("136", verb, Place("N", nr, next=f"if one is there: `my-nimbie open-tray`, then `my-nimbie {verb} go`"),
-                     f"the drive shows no disc ({state['raw']}; `drutil status`: No Media)")
-            dbg(f"{verb}: a5: {seen} ({state['raw']}): the open")
-            vrb("  Opening tray...")
-            self.open_tray(Place("D", nr, next="if it does not open: check the drive, nothing else to send"))
+            state, seen = _gripper_seen(self, state, settle_s, nr)
+            if state["disc_lifted"]:   # a3 during settle
+                _, evidence = hand_marker(state["raw"], f"bit 4 reads 1 before LIFT ({state['raw']})", nr)
+                stop("135", verb, Place("H", nr), evidence)
+            if state["tray_out"]:
+                if not seen:   # a7
+                    stop("137", verb, Place("N", nr, next=f"if a disc may be held: `my-nimbie close-tray`, then {CHECK_GRIPPER}"),
+                         f"the tray is out and empty ({state['raw']})")
+                dbg(f"{verb}: a6: the tray is out with a disc on it ({state['raw']})")
+            else:
+                if not seen:   # a4
+                    stop("136", verb, Place("N", nr, next=f"if one is there: `my-nimbie open-tray`, then `my-nimbie {verb} go`"),
+                         f"the drive shows no disc ({state['raw']}; `drutil status`: No Media)")
+                dbg(f"{verb}: a5: {seen} ({state['raw']}): the open")
+                vrb("  Opening tray...")
+                self.open_tray(Place("D", nr, next="if it does not open: check the drive, nothing else to send"))
         time.sleep(PRE_LIFT_S)
         done = self._lift(nr, verb, read, accept)
         # b3: the close (the LIFT completed, the marker refreshed before it), then the drop
@@ -5062,17 +5069,17 @@ class NimbieDevice:
         dbg(f"_lift: {n} lifted: bit 3 reads 0, bit 4 reads 1 ({state['raw']})")
         return done
 
-    def eject_accept(self, nr: int | None, read: bool) -> None:
+    def eject_accept(self, nr: int | None, read: bool, settle_s: float = 0.0) -> None:
         """#NR (None: `#?`) from the drive or the open tray to the front
         (accept) bin (_eject); READ when #NR was read."""
         dbg(f"eject_accept: #{'?' if nr is None else nr}")
-        self._eject(nr, True, read)
+        self._eject(nr, True, read, settle_s)
 
-    def eject_reject(self, nr: int | None, read: bool) -> None:
+    def eject_reject(self, nr: int | None, read: bool, settle_s: float = 0.0) -> None:
         """#NR (None: `#?`) from the drive or the open tray to the lower
         (reject) bin (_eject); READ when #NR was read."""
         dbg(f"eject_reject: #{'?' if nr is None else nr}")
-        self._eject(nr, False, read)
+        self._eject(nr, False, read, settle_s)
 
 # ---------------------------------------------------------------------------
 # Dry-run stub
@@ -5162,10 +5169,10 @@ class NimbieDeviceDryRun(NimbieDevice):
         self._send_command(cmd, f"{label} (drop lifted disc to {bin_name} bin)")
         self._send_command(CMD_GET_STATE, "GET_STATE (verify gripper empty)")
 
-    def eject_accept(self, nr: int | None, read: bool) -> None:
+    def eject_accept(self, nr: int | None, read: bool, settle_s: float = 0.0) -> None:
         self._dry_eject(True)
 
-    def eject_reject(self, nr: int | None, read: bool) -> None:
+    def eject_reject(self, nr: int | None, read: bool, settle_s: float = 0.0) -> None:
         self._dry_eject(False)
 
 
@@ -6309,7 +6316,8 @@ def cmd_close_tray(nimbie: NimbieDevice, _config: configparser.ConfigParser, _ar
     check_point("197", Place("N"), "after the tray verb")
 
 
-def _gripper_seen(nimbie: NimbieDevice, state: NimbieState, settle_s: float) -> tuple[NimbieState, str]:
+def _gripper_seen(nimbie: NimbieDevice, state: NimbieState, settle_s: float,
+                  nr: int | None = None) -> tuple[NimbieState, str]:
     """check-gripper's *seen*, from STATE (its first read): the tray out, bit
     3; closed, bit 5 = 0 held for SETTLE_S (reads 1 s apart; bit 3 reading 1,
     or the tray reading out, ends the wait), then `drutil status` twice 1 s
@@ -6325,7 +6333,7 @@ def _gripper_seen(nimbie: NimbieDevice, state: NimbieState, settle_s: float) -> 
         if now - since >= settle_s:
             break
         time.sleep(1)
-        state = nimbie.read_or_stop()
+        state = nimbie.read_or_stop(nr)
     for i in (1, 2):
         media = drutil_media()
         if media:
@@ -6644,9 +6652,10 @@ def _drop_by_hand(nimbie: NimbieDevice, config: configparser.ConfigParser, accep
                 err("040", text)
             err("041", text)
     check_point("200", Place("N"), f"before {verb} go's motion")
+    settle_time = config.getfloat("batch", "load_settle_time")
     msg(f"{verb} go: {n} to the {'front' if accept else 'lower'} bin...")
     try:
-        (nimbie.eject_accept if accept else nimbie.eject_reject)(nr, read)
+        (nimbie.eject_accept if accept else nimbie.eject_reject)(nr, read, settle_time)
     finally:
         if nimbie.moved:   # a motion was written: the recorded stop no longer says where a disc is
             BatchStatus.clear_stop()
@@ -19058,6 +19067,48 @@ class TestEjectGo(_EjectRun):
         self._status_file(*[x.replace("#207", "#206") for x in self.READ_OK])   # another disc's line: not read
         rc, out = self._main(["eject"])
         self.assertIn("takes #207 from the drive or the open tray to the front bin, UNVERIFIED: 2.4 does not know", out)
+
+    def test_n_eject_and_reject_go_wait_for_drive_to_settle_before_136(self) -> None:
+        # 2026-12-20 run9: eject go right after close-tray stopped 136 while the drive had not read the disc yet
+        from unittest import mock
+        for verb in ("eject", "reject"):
+            new_scratch()
+            self._stopped()
+            self._tray("in")
+            dev = self._in_drive()
+            self._lifts(dev)
+            self._drops(dev)
+            times: list[float] = []
+
+            def media_on_second(_t: list[float] = times) -> str:
+                _t.append(self.clock.now)
+                return "" if len(_t) == 1 else "DVD+R"
+
+            t0 = self.clock.now
+            with mock.patch.object(sys.modules[__name__], "drutil_media", side_effect=media_on_second):
+                rc, out = self._main([verb, "go"], dev)
+            self.assertEqual(rc, 0, f"{verb} go: {out}")
+            self.assertEqual(len(times), 2, f"{verb} go must ask drutil twice before 136: {times}")
+            self.assertGreaterEqual(times[0] - t0, 5.0, f"{verb} go must hold bit 5=0 for load_settle_time: {times}")
+            self.assertGreaterEqual(times[1] - times[0], 1.0, f"{verb} go must wait 1 s between drutil reads: {times}")
+
+            # Genuinely empty drive: waits load_settle_time + asks drutil twice, then stops 136
+            new_scratch()
+            self._stopped()
+            self._tray("in")
+            empty_times: list[float] = []
+
+            def always_empty(_t: list[float] = empty_times) -> str:
+                _t.append(self.clock.now)
+                return ""
+
+            t0 = self.clock.now
+            with mock.patch.object(sys.modules[__name__], "drutil_media", side_effect=always_empty):
+                rc, out = self._main([verb, "go"], IdleDev("0000001xx"))
+            self.assertEqual(rc, 1, f"{verb} go empty: {out}")
+            self.assertIn("ERROR 136 [1]", out)
+            self.assertEqual(len(empty_times), 2, f"{verb} go empty must ask drutil twice: {empty_times}")
+            self.assertGreaterEqual(empty_times[0] - t0, 5.0, f"{verb} go empty must wait load_settle_time: {empty_times}")
 
     def test_n_the_read_rows(self) -> None:
         run = RunLine(("my-nimbie", "batch", "readdvd", "--offset", "205", "--max", "5", "-t", "/x"), 206, 5)
