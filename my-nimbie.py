@@ -2586,9 +2586,10 @@ def _start_status_json_collector(nimbie: StateSource, status_json_path: str, int
 
     Collects hardware state + batch progress and appends each snapshot as a JSON
     object to status_json_path (one per line, NDJSON).  Read with: my-nimbie monitor
-    Its "hw" carries the raw state string; a snapshot whose string differs from
-    the last one written carries "changed" (bit_changes); the first is the
-    baseline, and a failed read keeps the baseline it had.
+    Each snapshot carries "usb" ("normal"|"bootloader"|"offline") and "hw" (with
+    the raw state string); a snapshot whose string differs from the last one
+    written carries "changed" (bit_changes); the first is the baseline, and a
+    failed read keeps the baseline it had.
     """
     import threading
     import json
@@ -2616,6 +2617,7 @@ def _start_status_json_collector(nimbie: StateSource, status_json_path: str, int
                 try:
                     state = nimbie.get_state()
                     raw = state["raw"]
+                    snapshot["usb"] = "normal"
                     snapshot["hw"] = {
                         "disc_available": state.get("disc_available"),
                         "disc_in_tray":   state.get("disc_in_tray"),
@@ -2626,6 +2628,7 @@ def _start_status_json_collector(nimbie: StateSource, status_json_path: str, int
                     if before is not None and raw != before:
                         snapshot["changed"] = bit_changes(before, raw)
                 except Exception as e:
+                    snapshot["usb"] = usb_bus_mode()
                     snapshot["hw"] = {"error": str(e)}
                 snapshot["ts"] = _ts()
 
@@ -4184,6 +4187,23 @@ def usb_find(vid: int, pid: int) -> UsbDevice | None:
     dbg(f"usb_find: {vid:04x}:{pid:04x}")
     import usb.core  # pyright: ignore[reportMissingTypeStubs] -- typed by the Protocols above
     return cast("UsbDevice | None", usb.core.find(idVendor=vid, idProduct=pid))  # pyright: ignore[reportUnknownMemberType] -- pyusb is unannotated; the Protocols above state its types
+
+
+UsbMode = Literal["normal", "bootloader", "offline"]
+
+
+def usb_bus_mode(vid: int = NIMBIE_VID, pid: int = NIMBIE_PID) -> UsbMode:
+    """Read-only USB bus enumeration (never opens, claims or writes to any
+    device): 'normal' when VID:PID is on the bus, else 'bootloader' when
+    04D8:000B is on the bus, else 'offline'. Uses usb_find."""
+    try:
+        if usb_find(vid, pid) is not None:
+            return "normal"
+        if usb_find(BL_VID, BL_PID) is not None:
+            return "bootloader"
+    except Exception:
+        pass
+    return "offline"
 
 
 def _blocked_unless_fake(dev: UsbDevice, what: str) -> bool:
@@ -9602,6 +9622,80 @@ class TestMonitorBitChange(unittest.TestCase):
         lines = self._monitor([IDLE_STATE, IDLE_STATE, IDLE_STATE])
         self.assertEqual([ln for ln in lines if "BIT CHANGE bit" in ln], [])
         self.assertGreaterEqual(len([ln for ln in lines if "#7" in ln]), 3, "the entries themselves are shown")
+
+
+class TestMonitorUsbWatch(TestMonitorBitChange):
+    """monitor watches the USB bus at 0.1 s (read-only enumeration, never a
+    write) and collector entries carry 'usb': 'normal'|'bootloader'|'offline'."""
+
+    def test_a_monitor_prints_usb_offline_bootloader_normal_with_fake_bus(self) -> None:
+        import contextlib, io
+        from unittest import mock
+        log = os.path.join(scratch(), "no-batch-yet.json")
+        config = configparser.ConfigParser()
+        config["batch"] = {"status_json": log}
+        bus_states: list[set[tuple[int, int]]] = [
+            set(),                           # tick 0: unplugged -> offline
+            {(BL_VID, BL_PID)},              # tick 1: bootloader on bus -> bootloader
+            {(NIMBIE_VID, NIMBIE_PID)},      # tick 2: normal device on bus -> normal
+        ]
+        tick = 0
+        lookups: list[tuple[int, int, int]] = []
+        sleeps: list[float] = []
+
+        def fake_find(vid: int, pid: int) -> object | None:
+            lookups.append((tick, vid, pid))
+            return object() if (vid, pid) in bus_states[tick] else None
+
+        def fake_sleep(secs: float) -> None:
+            nonlocal tick
+            sleeps.append(secs)
+            tick += 1
+            if tick >= len(bus_states):
+                raise KeyboardInterrupt
+
+        out = io.StringIO()
+        with mock.patch.object(sys.modules[__name__], "usb_find", side_effect=fake_find), \
+                mock.patch("time.sleep", side_effect=fake_sleep), \
+                contextlib.redirect_stdout(out):
+            cmd_monitor(None, config, argparse.Namespace())
+        text = out.getvalue()
+        self.assertIn("usb offline", text)
+        self.assertIn("usb bootloader", text)
+        self.assertIn("usb normal", text)
+        # bootloader ids looked up when normal is missing (ticks 0 and 1), not when normal is present (tick 2)
+        self.assertIn((0, BL_VID, BL_PID), lookups)
+        self.assertIn((1, BL_VID, BL_PID), lookups)
+        self.assertNotIn((2, BL_VID, BL_PID), lookups)
+        self.assertEqual(sleeps, [0.1, 0.1, 0.1])
+
+    def test_b_collector_entries_carry_usb_field(self) -> None:
+        from unittest import mock
+        log = os.path.join(scratch(), "usb-collector.json")
+        snaps = _collect_script([IDLE_STATE], log)
+        self.assertEqual(snaps[0].get("usb"), "normal")
+
+        # Failing get_state: bootloader on bus vs unplugged
+        cases: tuple[tuple[set[tuple[int, int]], str], ...] = (
+            ({(BL_VID, BL_PID)}, "bootloader"),
+            (set(), "offline"),
+        )
+        for present, want in cases:
+            p = os.path.join(scratch(), f"usb-{want}.json")
+
+            def _find(v: int, pid: int, _p: set[tuple[int, int]] = present) -> object | None:
+                return object() if (v, pid) in _p else None
+
+            with mock.patch.object(sys.modules[__name__], "usb_find", side_effect=_find):
+                err_snaps = _collect_script([RuntimeError("USB transient")], p)
+            self.assertEqual(err_snaps[0].get("usb"), want, err_snaps)
+
+    def test_c_monitor_displays_usb_on_collector_entries(self) -> None:
+        lines = self._monitor([IDLE_STATE, "0010001xx"])
+        entry_lines = [ln for ln in lines if "#7" in ln and "BIT CHANGE" not in ln]
+        self.assertGreaterEqual(len(entry_lines), 2, lines)
+        for ln in entry_lines:
+            self.assertIn("usb normal", ln)
 
 
 class TestMonitorCommandParser(unittest.TestCase):
@@ -19552,12 +19646,17 @@ def _fmt_status_json_line(entry: dict[str, Any]) -> str:
     """Format one status-log.json entry as a compact human-readable line.
 
     Shared by cmd_monitor (live stream) and cmd_status (tail section).
-    Format: HH:MM:SS.mm  T ■ A ■ L □ O □   phase      #disc   progress...
+    Format: HH:MM:SS.mm  usb <mode>      T ■ A ■ L □ O □   phase      #disc   progress...
     """
     def _b(v: object) -> str:
         return "■" if v else "□"
 
-    hw = entry.get("hw", {})
+    usb_mode = entry.get("usb")
+    hw = entry.get("hw")
+    if not hw:
+        if usb_mode:
+            return f"{_status_json_time(entry)}  usb {usb_mode}"
+        return f"{_status_json_time(entry)}"
     err_str = hw.get("error", "")
     if err_str:
         hw_str = "T ? A ? L ? O ?" if "transient" in err_str else f"ERR: {err_str[:40]}"
@@ -19566,7 +19665,8 @@ def _fmt_status_json_line(entry: dict[str, Any]) -> str:
                   f"A {_b(hw.get('disc_available'))} "
                   f"L {_b(hw.get('disc_lifted'))} "
                   f"O {_b(hw.get('tray_out'))}")
-    return f"{_status_json_time(entry)}  {hw_str:<20}{_status_json_where(entry)}"
+    usb_str = f"usb {usb_mode:<10}  " if usb_mode else ""
+    return f"{_status_json_time(entry)}  {usb_str}{hw_str:<20}{_status_json_where(entry)}"
 
 
 def _status_json_time(entry: dict[str, Any]) -> str:
@@ -19616,56 +19716,29 @@ def _fmt_bit_change_lines(entry: dict[str, Any]) -> list[str]:
 
 
 def cmd_monitor(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
-    """Read the status-log.json written by batch/next and display it in real time.
+    """Read the status-log.json written by batch/next and watch USB bus state at 0.1 s.
 
-    No USB calls — reads the file the batch collector thread already writes.
-    Safe to run at any time; cannot interfere with a running batch.
+    Read-only USB bus enumeration (normal / bootloader / offline) — never opens,
+    claims, or writes to the device. Safe to run at any time alongside a batch.
     """
     import json as _json
     import time as _time
 
     status_json = status_log_path(config)
+    vid = int(config.get("nimbie", "vid", fallback=hex(NIMBIE_VID)), 16)
+    pid = int(config.get("nimbie", "pid", fallback=hex(NIMBIE_PID)), 16)
 
     # ── header ───────────────────────────────────────────────────────────────
     msg("")
     msg("  my-nimbie monitor")
     msg(f"  File : {status_json}")
     msg(f"  Keys : T=tray_in  A=disc_avail  L=disc_lifted  O=tray_out   ■=yes  □=no")
-    msg(f"  Cols : TIME        T A L O   PHASE #DISC   PROGRESS")
+    msg(f"  Cols : TIME        USB             T A L O   PHASE #DISC   PROGRESS")
     msg(f"  BIT CHANGE: a state bit that reads other than in the read before (README \"The status log\")")
     msg("  " + "─" * 70)
     msg("")
 
     _fmt = _fmt_status_json_line   # use module-level formatter
-
-    # ── wait for file ─────────────────────────────────────────────────────────
-    waited = 0
-    while not os.path.exists(status_json):
-        if waited == 0:
-            msg(f"  Waiting for {status_json} ...")
-        _time.sleep(0.5)
-        waited += 0.5
-        if waited > 60:
-            err("063", f"Status log not found after 60s: {status_json}\n\n"
-                f"  Start a batch first:  my-nimbie batch readdvd\n"
-                f"  The collector writes to this file automatically.")
-
-    # ── show last few lines for context, then follow ──────────────────────────
-    CONTEXT_LINES = 5
-    try:
-        recent = [l.strip() for l in _status_log_tail(status_json, CONTEXT_LINES) if l.strip()]
-        if recent:
-            msg(f"  (last {len(recent)} entries from existing log)")
-            for line in recent:
-                try:
-                    entry = _json.loads(line)
-                except _json.JSONDecodeError:
-                    continue
-                for shown in [_fmt(entry), *_fmt_bit_change_lines(entry)]:
-                    msg("  " + shown)
-            msg("  " + "─" * 70)
-    except OSError:
-        pass
 
     # ── status block helper ───────────────────────────────────────────────────
     def _print_status_block() -> None:
@@ -19700,58 +19773,95 @@ def cmd_monitor(_nimbie: NimbieDevice | None, config: configparser.ConfigParser,
         msg(f"  Keys : T=disc_in_tray  A=disc_avail  L=disc_lifted  O=tray_out   ■=yes  □=no")
         msg(f"  {'─' * 70}")
 
-    # ── follow new entries ────────────────────────────────────────────────────
-    _prev_phase = None
-    _prev_disc_nr = None
-    _print_status_block()   # show current status before live stream begins
-    _f = open(status_json)
-    try:
-        _f.seek(0, 2)  # seek to end
-        while True:
-            line = _f.readline()
-            if not line and _status_log_rotated(status_json, _f):
-                try:
-                    _new = open(status_json)
-                except FileNotFoundError:   # between the rotation and the new file: wait
-                    _time.sleep(0.1)
-                    continue
-                _f.close()
-                _f = _new
-                msg(f"  new run: {status_json} was rotated to .OLD; reading the new one from its start")
-                _print_status_block()
-                continue
-            if line:
-                line = line.strip()
-                if line:
+    # ── show last few lines for context if log already exists ─────────────────
+    CONTEXT_LINES = 5
+    _f: TextIO | None = None
+    if os.path.exists(status_json):
+        try:
+            recent = [l.strip() for l in _status_log_tail(status_json, CONTEXT_LINES) if l.strip()]
+            if recent:
+                msg(f"  (last {len(recent)} entries from existing log)")
+                for line in recent:
                     try:
                         entry = _json.loads(line)
-                        batch = entry.get("batch", {})
-                        phase = _status_json_phase(entry)
-                        disc_nr = batch.get("disc_nr") if batch else None
-
-                        # Print status block when disc_nr changes (new disc started)
-                        if disc_nr is not None and disc_nr != _prev_disc_nr:
-                            if _prev_disc_nr is not None:
-                                _print_status_block()
-                            _prev_disc_nr = disc_nr
-
-                        # Print blank separator when phase changes within same disc
-                        if phase and phase != _prev_phase:
-                            if _prev_phase is not None and disc_nr == _prev_disc_nr:
-                                msg("")
-                            _prev_phase = phase
-
-                        msg(_fmt(entry))
-                        for change in _fmt_bit_change_lines(entry):
-                            msg(change)
                     except _json.JSONDecodeError:
-                        msg(f"  (unparseable: {line[:80]})")
-            else:
-                _time.sleep(0.1)
+                        continue
+                    for shown in [_fmt(entry), *_fmt_bit_change_lines(entry)]:
+                        msg("  " + shown)
+                msg("  " + "─" * 70)
+        except OSError:
+            pass
+        _print_status_block()
+        _f = open(status_json)
+        _f.seek(0, 2)  # seek to end
+    else:
+        msg(f"  Waiting for {status_json} (watching USB bus at 0.1 s)...")
+
+    # ── follow new entries + 0.1 s read-only USB bus watch ────────────────────
+    _prev_phase: str | None = None
+    _prev_disc_nr: object = None
+    _prev_usb: UsbMode | None = None
+    try:
+        while True:
+            if _f is None and os.path.exists(status_json):
+                try:
+                    _f = open(status_json)
+                    _print_status_block()
+                except OSError:
+                    _f = None
+            if _f is not None:
+                line = _f.readline()
+                if not line and _status_log_rotated(status_json, _f):
+                    try:
+                        _new = open(status_json)
+                    except FileNotFoundError:   # between the rotation and the new file: wait
+                        _time.sleep(0.1)
+                        continue
+                    _f.close()
+                    _f = _new
+                    msg(f"  new run: {status_json} was rotated to .OLD; reading the new one from its start")
+                    _print_status_block()
+                    continue
+                if line:
+                    line = line.strip()
+                    if line:
+                        try:
+                            entry = _json.loads(line)
+                            if "usb" not in entry:
+                                entry["usb"] = usb_bus_mode(vid, pid)
+                            _prev_usb = entry["usb"]
+                            batch = entry.get("batch", {})
+                            phase = _status_json_phase(entry)
+                            disc_nr = batch.get("disc_nr") if batch else None
+
+                            # Print status block when disc_nr changes (new disc started)
+                            if disc_nr is not None and disc_nr != _prev_disc_nr:
+                                if _prev_disc_nr is not None:
+                                    _print_status_block()
+                                _prev_disc_nr = disc_nr
+
+                            # Print blank separator when phase changes within same disc
+                            if phase and phase != _prev_phase:
+                                if _prev_phase is not None and disc_nr == _prev_disc_nr:
+                                    msg("")
+                                _prev_phase = phase
+
+                            msg(_fmt(entry))
+                            for change in _fmt_bit_change_lines(entry):
+                                msg(change)
+                        except _json.JSONDecodeError:
+                            msg(f"  (unparseable: {line[:80]})")
+                    continue
+            mode = usb_bus_mode(vid, pid)
+            if mode != _prev_usb:
+                msg(_fmt({"ts": _ts(), "usb": mode}))
+                _prev_usb = mode
+            _time.sleep(0.1)
     except (KeyboardInterrupt, SystemExit):
         pass
     finally:
-        _f.close()
+        if _f is not None:
+            _f.close()
 
     msg("")
     msg("  Monitor stopped.")
@@ -20457,14 +20567,16 @@ line can come up to 125 s late, during PLACE's USB read.""")
                    formatter_class=_NimbieFormatter,
                    help=argparse.SUPPRESS,
                    description=f"""\
-Continuous live stream of batch/next progress — no USB calls, leave open.
+Continuous live stream of batch/next progress and USB bus state (0.1 s).
 
   status   — one-time snapshot (call it repeatedly yourself)
   monitor  — continuous live stream, auto-updating (run once, leave open)
 
 batch and next automatically write the status-JSON file:
   {DEFAULT_STATUS_JSON}
-This command simply reads that file — no USB connection required.
+This command reads that file and performs read-only USB bus enumeration
+(normal / bootloader 04D8:000B / offline) — no USB writes, never opens or
+claims the device, safe to run alongside a batch.
 
 Shows the last 5 entries for context, then follows new entries as they arrive.
 Prints a STATUS block at the start and every time a new disc begins.

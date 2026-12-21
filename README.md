@@ -525,7 +525,8 @@ Beside a run that moves, a second such verb refuses with ERROR 087, its line end
 when that run is stopped by Ctrl-Z, "`kill -CONT <pid>` lets it go on"); beside a
 read-only verb, a verb that moves refuses with ERROR 088; `status` prints the status file and skips its USB look ("USB look
 skipped: a live run <pid> (<verb>)"). `--dry` takes no lock but refuses the same.
-`monitor` reads files only and holds no lock. `my-nimbie cancel` sends SIGINT to
+`monitor` reads files and performs read-only USB bus enumeration (no writes,
+no device open/claim), holding no lock. `my-nimbie cancel` sends SIGINT to
 the run that holds `run`, when it is the invoking user's (ERROR 064 when nothing
 holds it); `accept`, `retry` and `stop` answer only a paused run that still holds
 it (ERROR 095 otherwise, no command written). `reject` answers no paused run.
@@ -548,9 +549,13 @@ The marker, its exits and `reset --check-gripper` are in "Error Recovery".
 every 0.1 s and appends one JSON line per read to `status-log.json`, or the file
 `[batch] status_json` names (the run before is kept as `<file>.OLD`); `status` and
 `monitor` read the same file, from its end. Each line holds `ts` (when the read
-returned), `hw` (the four named bits and `raw`, the state string between the braces),
+returned), `usb` (`normal`, `bootloader` when `04D8:000B` is enumerated, or
+`offline`), `hw` (the four named bits and `raw`, the state string between the braces),
 `batch` (the status file's `state`, `current` and `disc_nr`) and the `progress` line
-at that moment. A `monitor` left running across runs follows the new run: when the
+at that moment. When no batch is writing, `monitor` polls USB bus enumeration every
+0.1 s (read-only, never opening or writing the device) and prints `usb normal`,
+`usb bootloader` or `usb offline` on every change. A `monitor` left running across
+runs follows the new run: when the
 file it reads was renamed to `.OLD` (or cut shorter), it says
 `new run: <file> was rotated to .OLD; reading the new one from its start` and goes on
 in the new file.
