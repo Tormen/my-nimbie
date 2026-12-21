@@ -3302,6 +3302,15 @@ def add_evidence(text: str) -> None:
         _STOP = dataclasses.replace(_STOP, evidence=f"{_STOP.evidence}; {text}" if _STOP.evidence else text)  # pyright: ignore[reportConstantRedefinition]
 
 
+def record_read_ok(status: BatchStatus, nr: int, dir_name: str, source_size: int, elapsed: float,
+                   total_elapsed: float, why: str) -> None:
+    """#NR was read, then a stop (WHY) came before its drop: its result line
+    READ-OK, and the recorded stop's evidence says so (record_accept's
+    analogue for a read that did not reach the front bin)."""
+    status.record_disc(nr, dir_name, source_size, elapsed, 0, "READ-OK", total_elapsed=total_elapsed, fail_reason=why)
+    add_evidence(f"#{nr} was read (READ-OK)")
+
+
 def ddbg(text: str) -> None:
     if deepdebug:
         if _debug_log_fh:
@@ -8032,9 +8041,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
             nimbie.eject_accept(index_val, True)
         except BaseException as e:
             st = as_stopped(e)
-            status.record_disc(index_val, dir_name, source_size, elapsed, 0, "READ-OK",
-                               total_elapsed=total_elapsed, fail_reason="eject stopped")
-            add_evidence(f"#{index_val} was read (READ-OK)")
+            record_read_ok(status, index_val, dir_name, source_size, elapsed, total_elapsed, "eject stopped")
             raise st
         status.record_accept(index=index_val, dir_name=dir_name, source_size=source_size,
                              elapsed=elapsed, total_elapsed=total_elapsed)
@@ -8399,9 +8406,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 nimbie.eject_accept(index_val, True)
             except BaseException as e:
                 st = as_stopped(e)
-                status.record_disc(index_val, dir_name, source_size, elapsed, 0, "READ-OK",
-                                   total_elapsed=total_elapsed, fail_reason="eject stopped")
-                add_evidence(f"#{index_val} was read (READ-OK)")
+                record_read_ok(status, index_val, dir_name, source_size, elapsed, total_elapsed, "eject stopped")
                 raise st
             status.record_accept(index=index_val, dir_name=dir_name, source_size=source_size,
                                  elapsed=elapsed, total_elapsed=total_elapsed)
