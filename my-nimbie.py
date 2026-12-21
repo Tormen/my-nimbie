@@ -4986,31 +4986,25 @@ class NimbieDevice:
         verb = "eject" if accept else "reject"
         assert read_marker() is None, "a verb that moves meets no marker here (main's refusal, a1 and a2)"
         state = self.read_or_stop(nr)
+        if not state["disc_lifted"] and not state["tray_out"]:
+            state, seen = _gripper_seen(self, state, settle_s, nr)
+        else:
+            seen = f"bit 3 reads 1 with the tray out ({state['raw']})" if state["disc_in_tray"] else ""
         if state["disc_lifted"]:   # a3
             _, evidence = hand_marker(state["raw"], f"bit 4 reads 1 before LIFT ({state['raw']})", nr)
             stop("135", verb, Place("H", nr), evidence)
         if state["tray_out"]:
-            if not state["disc_in_tray"]:   # a7
+            if not seen:   # a7
                 stop("137", verb, Place("N", nr, next=f"if a disc may be held: `my-nimbie close-tray`, then {CHECK_GRIPPER}"),
                      f"the tray is out and empty ({state['raw']})")
             dbg(f"{verb}: a6: the tray is out with a disc on it ({state['raw']})")
         else:
-            state, seen = _gripper_seen(self, state, settle_s, nr)
-            if state["disc_lifted"]:   # a3 during settle
-                _, evidence = hand_marker(state["raw"], f"bit 4 reads 1 before LIFT ({state['raw']})", nr)
-                stop("135", verb, Place("H", nr), evidence)
-            if state["tray_out"]:
-                if not seen:   # a7
-                    stop("137", verb, Place("N", nr, next=f"if a disc may be held: `my-nimbie close-tray`, then {CHECK_GRIPPER}"),
-                         f"the tray is out and empty ({state['raw']})")
-                dbg(f"{verb}: a6: the tray is out with a disc on it ({state['raw']})")
-            else:
-                if not seen:   # a4
-                    stop("136", verb, Place("N", nr, next=f"if one is there: `my-nimbie open-tray`, then `my-nimbie {verb} go`"),
-                         f"the drive shows no disc ({state['raw']}; `drutil status`: No Media)")
-                dbg(f"{verb}: a5: {seen} ({state['raw']}): the open")
-                vrb("  Opening tray...")
-                self.open_tray(Place("D", nr, next="if it does not open: check the drive, nothing else to send"))
+            if not seen:   # a4
+                stop("136", verb, Place("N", nr, next=f"if one is there: `my-nimbie open-tray`, then `my-nimbie {verb} go`"),
+                     f"the drive shows no disc ({state['raw']}; `drutil status`: No Media)")
+            dbg(f"{verb}: a5: {seen} ({state['raw']}): the open")
+            vrb("  Opening tray...")
+            self.open_tray(Place("D", nr, next="if it does not open: check the drive, nothing else to send"))
         time.sleep(PRE_LIFT_S)
         done = self._lift(nr, verb, read, accept)
         # b3: the close (the LIFT completed, the marker refreshed before it), then the drop
@@ -15026,6 +15020,34 @@ class TestRunTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr[-400:])
         self.assertEqual(r.stdout.splitlines(), ["1..0"])
 
+    def test_static_source_audits_are_listed_and_run_by_title(self) -> None:
+        # source-wide AST audits must carry the `the suite:` prefix so my-rollout's gate
+        # selects them even when no touched definition matches (task D)
+        want = (
+            ("the suite: TestChildEnv.test_every_env_in_a_test_class_comes_from_test_env",
+             "test_every_env_in_a_test_class_comes_from_test_env"),
+            ("the suite: TestErrCodes.test_every_err_call_carries_its_own_three_digit_code",
+             "test_every_err_call_carries_its_own_three_digit_code"),
+            ("the suite: TestToolCalls.test_every_tool_named_is_a_tools_key",
+             "test_every_tool_named_is_a_tools_key"),
+            ("the suite: TestToolCalls.test_no_ismount_outside_mounted",
+             "test_no_ismount_outside_mounted"),
+            ("the suite: TestToolCalls.test_no_subprocess_call_names_a_tool",
+             "test_no_subprocess_call_names_a_tool"),
+        )
+        listed = self._run("--run-tests", "--list")
+        self.assertEqual(listed.returncode, 0, listed.stderr[-400:])
+        lines = listed.stdout.splitlines()
+        known_titles = {ln.split("\t")[0] for ln in lines}
+        for base in _STATIC_AUDIT_TESTS:
+            self.assertIn(f"the suite: {base}", known_titles)
+        for title, method in want:
+            self.assertIn(f"{title}\t{method}", lines)
+        r = self._titles(*(title for title, _ in want))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr[-400:])
+        self.assertEqual(r.stdout.splitlines(),
+                         [f"1..{len(want)}"] + [f"ok {i} - {title}" for i, (title, _) in enumerate(want, 1)])
+
 
 class TestVersionLine(unittest.TestCase):
     """`my-rollout release my-nimbie` said ERROR 00248: 0 lines state my-nimbie's number v2.2
@@ -19756,9 +19778,27 @@ class TestToolCalls(unittest.TestCase):
         self.assertEqual(hits, [], "not a TOOLS key:\n  " + "\n  ".join(hits))
 
 
+# Source-wide static audits: listed with the `the suite:` prefix so my-rollout's
+# commit gate (`changed_pick`) runs them on every change, even with no matching
+# touched definition.
+_STATIC_AUDIT_TESTS: Final[frozenset[str]] = frozenset({
+    "TestChildEnv.test_every_env_in_a_test_class_comes_from_test_env",
+    "TestOneOwner.test_a_how_to_end_a_v23_run_is_written_once",
+    "TestOneOwner.test_b_the_check_gripper_next_is_written_once",
+    "TestOneOwner.test_c_the_power_cycle_and_the_replug_are_written_once",
+    "TestDebugCalls.test_each_listed_unit_calls_dbg",
+    "TestErrCodes.test_every_err_call_carries_its_own_three_digit_code",
+    "TestToolCalls.test_every_tool_named_is_a_tools_key",
+    "TestToolCalls.test_no_ismount_outside_mounted",
+    "TestToolCalls.test_no_subprocess_call_names_a_tool",
+})
+
+
 def _test_titles() -> list[tuple[str, unittest.TestCase]]:
     """The run list, in the suite's order: every test method of every TestCase
-    defined in this file (class by class, as defined), titled `Class.method`.
+    defined in this file (class by class, as defined), titled `Class.method`
+    — or `the suite: Class.method` for source-wide static audits in
+    _STATIC_AUDIT_TESTS so my-rollout's gate selects them on every change.
     Derived, never listed by hand, so no test can be left out of it."""
     loader = unittest.TestLoader()
     cases: list[tuple[str, unittest.TestCase]] = []
@@ -19766,7 +19806,9 @@ def _test_titles() -> list[tuple[str, unittest.TestCase]]:
         if isinstance(cls, type) and issubclass(cls, unittest.TestCase) and cls.__module__ == __name__:
             for t in loader.loadTestsFromTestCase(cls):
                 assert isinstance(t, unittest.TestCase)
-                cases.append((f"{cls.__name__}.{t._testMethodName}", t))
+                base = f"{cls.__name__}.{t._testMethodName}"
+                title = f"the suite: {base}" if base in _STATIC_AUDIT_TESTS else base
+                cases.append((title, t))
     return cases
 
 
