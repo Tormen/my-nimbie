@@ -1775,6 +1775,18 @@ HANG_NEXT: Final = (f"{_HANG_OUT}; press it back into place between the three wh
                     "before anything moves")
 # a disc below the hopper's sensor (AT+S14 after bit 1 read 1): its marker is not a hang's, so the next load refuses
 LOW_NEXT: Final = f"{_HANG_OUT}; then, the tray closed, {CHECK_GRIPPER}: it says what comes next"
+# 132 when bit 3 = 1 (a disc is on the tray) or bit 4 = 1 (a disc is lifted): never tell the person to take hopper discs out
+TRAY_DISC_NEXT: Final = (
+    "a disc is on the open tray (bit 3 reads 1): look at the disc on the open tray and make sure it lies "
+    "flat; then `my-nimbie close-tray` and `my-nimbie status` to see what comes next"
+)
+DRIVE_DISC_NEXT: Final = (
+    "a disc is in the drive (bit 3 reads 1, tray closed): look; then `my-nimbie status` to see what comes next"
+)
+LIFTED_NEXT: Final = (
+    "a disc is held by the gripper (bit 4 reads 1): look in the machine; with the tray out, "
+    f"`my-nimbie close-tray`; then {CHECK_GRIPPER}: it says what it sees and what comes next"
+)
 HANG_POLL_S: Final = 0.5   # between two state reads while a person frees a hanging disc
 NOT_IN_HOPPER: Final = "the hopper's sensor sees no disc. Press it into place"
 # The two ways on from a hang, a key each at the terminal (_freed_by_hand)
@@ -4044,6 +4056,19 @@ def place_state_text(state: NimbieState | Malformed | None) -> str:
     return f"then the state {state['raw']}: bit 1 reads {b1}, bit 3 reads {b3}"
 
 
+def place_stop_next(state: NimbieState | Malformed | None) -> str:
+    """132's next steps, chosen by the state read after PLACE's AT+ reply:
+    bit 3 = 1 names the disc on the open tray (or closed drive) without
+    telling the person to take hopper discs out; bit 4 = 1 names the gripper;
+    otherwise HANG_NEXT."""
+    if state is not None and not isinstance(state, Malformed):
+        if state["disc_lifted"]:
+            return LIFTED_NEXT
+        if state["disc_in_tray"]:
+            return TRAY_DISC_NEXT if state["tray_out"] else DRIVE_DISC_NEXT
+    return HANG_NEXT
+
+
 def state_of(bits: str) -> NimbieState:
     """The named bits of a GET_STATE's `{..}`."""
     def bit(pos: int) -> bool:
@@ -4844,11 +4869,14 @@ class NimbieDevice:
         ok, what = write_or_note(dataclasses.replace(place, motion=None), what)
         if (ok and reply == AT_NO_DISC and person_here() and after_place is not None
                 and not isinstance(after_place, Malformed) and after_place["tray_out"]
-                and not after_place["disc_lifted"]):
+                and not after_place["disc_lifted"] and not after_place["disc_in_tray"]):
             tell(f"\n >>> The disc HANGS in the hopper, it did not reach the tray (PLACE answered {' '.join(packets)}).")
             return None
-        nxt = wait_part(None if ok else read_marker()) + HANG_NEXT
-        stop("132", "PLACE_DISC", Place("M", nr, next=nxt), f"{what}; {after}; the tray is out")
+        nxt = wait_part(None if ok else read_marker()) + place_stop_next(after_place)
+        tray_where = ("the tray is closed"
+                      if after_place is not None and not isinstance(after_place, Malformed) and not after_place["tray_out"]
+                      else "the tray is out")
+        stop("132", "PLACE_DISC", Place("M", nr, next=nxt), f"{what}; {after}; {tray_where}")
 
     def _freed_by_hand(self, nr: int | None) -> str | None:
         """Disc #NR hangs above the open tray: tell the person at the terminal
@@ -12868,6 +12896,28 @@ class TestLoadDisc(_LoadRun):
         rc, out = self._main(["close-tray"], IdleDev("0000001xx"))   # no young marker refuses it
         self.assertNotIn("wait until", self._flat(out))
 
+    def test_r2_place_stop_with_bit3_1_names_tray_disc_and_not_hopper_hang(self) -> None:
+        # run 14, 2026-12-20 15:24: PLACE stop with state 1101011xx, 17 discs still in the hopper
+        from unittest import mock
+        for at_terminal in (False, True):
+            new_scratch()
+            dev = IdleDev("0100001xx")
+            def _set_state(_d: IdleDev = dev) -> None:
+                _d.state = "1101001xx"
+
+            dev.script(CMD_PLACE_DISC, FakeRead(b"OK"), FakeRead(b"AT+S00", hook=_set_state))
+            with mock.patch.object(sys.modules[__name__], "person_here", return_value=at_terminal):
+                rc, out = self._load(dev)
+            flat = self._flat(out)
+            self.assertEqual(rc, 1, f"terminal={at_terminal}: {out}")
+            self.assertIn("ERROR 132 [1]: stopped at PLACE_DISC: #? may be in the mechanism", flat)
+            self.assertIn("1101011xx", flat)
+            self.assertIn("a disc is on the open tray", flat)
+            self.assertNotIn("take out every other disc above it", flat)
+            self.assertNotIn("hangs in the hopper", flat)
+            self.assertNotIn("The disc HANGS", flat)
+            self.assertNotIn("hopper empty", flat)
+
 
 class TestHangingDisc(_LoadRun):
     """A disc that hangs at PLACE with a person at the terminal, and what
@@ -13276,14 +13326,16 @@ class TestHangingDisc(_LoadRun):
         def mode() -> Generator[None]:
             seen.append("one key at a time")
             yield
-        for marker, dev, key, asked in ((self.M372, self._seated(), "N", "Load now?"),
-                                        (None, self._hang("0001001xx"), "O", "Then press a key")):
+        hang = self._hang()
+        for marker, dev, keys, asked in ((self.M372, self._seated(), (lambda: "N",), "Load now?"),
+                                         (None, hang, (self._state(hang, "0001001xx"), lambda: "O"),
+                                          "Then press a key")):
             new_scratch()
             seen.clear()
             self._mounted()
             if marker is not None:
                 self._marker(marker)
-            with self._keys(lambda k=key: k), mock.patch.multiple(
+            with self._keys(*keys), mock.patch.multiple(
                     sys.modules[__name__], one_key_mode=mode, tell=seen.append):
                 self._load(dev)
             at = [i for i, x in enumerate(seen) if asked in x]
