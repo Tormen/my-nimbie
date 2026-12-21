@@ -12508,7 +12508,7 @@ class TestLoadDisc(_LoadRun):
 
         def times_out(name: str, *args: str, **kw: Any) -> subprocess.CompletedProcess[str]:
             if "tray" in args and "eject" in args:
-                raise subprocess.TimeoutExpired(["drutil", *args], 15)
+                raise subprocess.TimeoutExpired([name, *args], 15)
             return real(name, *args, **kw)
         bit5 = r"the tray did not open: bit 5 did not read 1 at two reads 1 s apart within \d+ s \(last \d+\); "
         for form, tray, patch, said in (
@@ -14873,11 +14873,11 @@ class TestGlobalFlags(unittest.TestCase):
     rc 2 (the bare -L was moved in front alone and took `batch` as its FILE)."""
 
     @staticmethod
-    def _child(*args: str, py: tuple[str, ...] = (), env: dict[str, str] | None = None
+    def _child(*args: str, py: tuple[str, ...] = (), added: dict[str, str] | None = None
                ) -> subprocess.CompletedProcess[str]:
-        """The tool with ARGS in a child, PY its interpreter flags, ENV added to the test environment."""
+        """The tool with ARGS in a child, PY its interpreter flags, ADDED added to the test environment."""
         return subprocess.run([sys.executable, "-B", *py, os.path.realpath(__file__), *args],
-                              capture_output=True, text=True, timeout=120, env=test_env(scratch(), {**os.environ, **(env or {})}))
+                              capture_output=True, text=True, timeout=120, env=test_env(scratch(), {**os.environ, **(added or {})}))
 
     @staticmethod
     def _logged(path: str) -> str:
@@ -14951,7 +14951,7 @@ class TestGlobalFlags(unittest.TestCase):
 
     def test_f_refuses_PYTHONOPTIMIZE(self) -> None:
         # the venv re-exec passes sys.argv, not -O: only PYTHONOPTIMIZE reaches the child
-        r = self._child("--config", os.path.join(scratch(), "conf"), "--dry", "status", env={"PYTHONOPTIMIZE": "1"})
+        r = self._child("--config", os.path.join(scratch(), "conf"), "--dry", "status", added={"PYTHONOPTIMIZE": "1"})
         self.assertEqual(r.returncode, 1, (r.stdout + r.stderr)[-800:])
         self.assertIn("ERROR 226 [1]: my-nimbie runs without -O", r.stderr)
 
