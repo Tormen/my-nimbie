@@ -4542,13 +4542,19 @@ class NimbieDevice:
         """Open the drive's tray (drutil tray eject). With PLACE (the caller's
         stop, for a tray that does not open): TRAY_OPEN_OK, bit 5 reads 1 at two
         reads 1 s apart within TRAY_OPEN_S, each read through read_or_stop
-        (119 at PLACE when it does not); without one, v2.3's poll (027)."""
+        (119 at PLACE when it does not, naming what drutil answered: the owner
+        checks the drive by it); without one, v2.3's poll (027)."""
         drive = self._find_drutil_drive()
         vrb(f"  Opening tray (drutil drive {drive})...")
+        cmd = ["drutil", "-drive", drive, "tray", "eject"]
         try:
-            run_tool("drutil", "-drive", drive, "tray", "eject", timeout=15)
+            r = run_tool(*cmd, timeout=15)
+            said = f"`{shlex.join(cmd)}` rc {r.returncode}"
+            if r.returncode:
+                said += f": {(r.stderr.splitlines() or ['no stderr'])[0]}"
         except Exception as e:
             warn(f"drutil tray eject failed: {e}")
+            said = f"`{shlex.join(cmd)}` failed: {e}"
         if place is None:
             self.poll_state(lambda s: s["tray_out"], "tray to open", timeout=15)
             return
@@ -4562,7 +4568,7 @@ class NimbieDevice:
             before = state["tray_out"]
             if time.monotonic() + 1 > end:
                 stop("119", "the tray", place, f"the tray did not open: bit 5 did not read 1 at two reads 1 s apart "
-                     f"within {TRAY_OPEN_S:.0f} s (last {state['raw']})")
+                     f"within {TRAY_OPEN_S:.0f} s (last {state['raw']}); {said}")
             time.sleep(1)
 
     def close_tray(self, place: Place | None = None) -> None:
@@ -12266,7 +12272,8 @@ class TestTableA(_EjectRun):
         EjectCase("a5/eject", "bit 3 with the tray closed", state="000100000", media=False),
         EjectCase("a5/eject", "the open fails", rig="no-open", code="119",
                   text="stopped at the tray: #7 in the closed drive, not known to be read; the tray did not open: "
-                  "bit 5 did not read 1 at two reads 1 s apart within 15 s (last 000000000); next: if it does not "
+                  "bit 5 did not read 1 at two reads 1 s apart within 15 s (last 000000000); `drutil -drive 1 tray "
+                  "eject` rc 0; next: if it does not "
                   "open: check the drive, nothing else to send", lifts=0, drops=0, moves=("eject",)),
         EjectCase("a6/eject", "tray out, a disc on it", state="000100000", tray="out", media=False, moves=("close",)),
         EjectCase("a7/eject", "tray out, empty", tray="out", media=False, rig="empty-tray", code="137",
@@ -12492,6 +12499,34 @@ class TestLoadDisc(_LoadRun):
         self.assertIn("ERROR 130 [1]: stopped at PLACE_DISC: #? may be in the mechanism", self._flat(out))
         self.assertNotIn("drutil -drive 1 tray close", calls(scratch()))
         self.assertIsInstance(read_marker(), Marker)
+
+    def test_t_119_names_drutil_rc(self) -> None:
+        # v2.7's 119 said bit 5 did not read 1, not what drutil answered when asked to open the tray
+        from unittest import mock
+        eject = """  *" tray eject "*) echo out > '{S}/tray' ;;"""
+        real = run_tool
+
+        def times_out(name: str, *args: str, **kw: Any) -> subprocess.CompletedProcess[str]:
+            if "tray" in args and "eject" in args:
+                raise subprocess.TimeoutExpired(["drutil", *args], 15)
+            return real(name, *args, **kw)
+        bit5 = r"the tray did not open: bit 5 did not read 1 at two reads 1 s apart within \d+ s \(last \d+\); "
+        for form, tray, patch, said in (
+                ("rc 1", """  *" tray eject "*) echo 'drutil: the tray did not move' >&2; exit 1 ;;""", {},
+                 "`drutil -drive 1 tray eject` rc 1: drutil: the tray did not move; "),
+                ("rc 0", """  *" tray eject "*) ;;""", {}, "`drutil -drive 1 tray eject` rc 0; "),
+                ("raise", """  *" tray eject "*) ;;""", {"run_tool": times_out},
+                 "`drutil -drive 1 tray eject` failed: Command '['drutil', '-drive', '1', 'tray', 'eject']' "
+                 "timed out after 15 seconds; ")):
+            new_scratch()
+            self._drutil(_FAKE_TOOLS["drutil"].replace(eject, tray))
+            with mock.patch.dict(globals(), patch):
+                rc, out = self._load(IdleDev())
+            self.assertEqual(rc, 1, form + out)
+            flat = self._flat(out)
+            self.assertIn("ERROR 119 [1]: stopped at the tray:", flat, form)
+            self.assertRegex(flat, bit5 + re.escape(said), form)
+            self.assertEqual(self._places(), 0, form + out)
 
     def test_s_129_names_the_open_tray(self) -> None:
         from unittest import mock

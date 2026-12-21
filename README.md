@@ -755,6 +755,12 @@ PLACE marker and sends PLACE once (again only at a person's `R`, below), reading
 removes the marker and closes the tray; `AT+S00` with a person at the terminal starts
 the guide below; anything else stops M, the marker kept and the tray out.
 
+Each verb's tray opens by `drutil tray eject`, then bit 5 must read 1 at two reads
+1 s apart within 15 s; when it does not, the verb stops at the tray (ERROR 119)
+and the line names what drutil answered after the bits: "`drutil -drive 1 tray
+eject` rc 0", "... rc 1: <its first stderr line>", or "... failed: <why>" (a
+timeout, drutil missing).
+
 `eject go` and `reject go` then poll bit 3 for 5 s (no disc: G, a HAND marker),
 write the LIFT marker and send LIFT. `AT+O` with bit 3 then reading 0 and bit 4
 reading 1 lifted the disc: the tray closes, the drop follows (ACCEPT to the front
