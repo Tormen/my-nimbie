@@ -554,7 +554,7 @@ _my-nimbie() {
         'status:Show Nimbie device state or batch progress'
         'next:Process exactly one disc (same setup as batch, for testing)'
         'batch:Batch mode — load, process, accept/reject, repeat'
-        'accept:Tell paused batch/next to accept the disc'
+        'accept:Tell paused batch/next to accept the disc if it passes the read check'
         'retry:Tell paused batch/next to retry the command'
         'stop:tell a paused batch or next to stop; the disc stays in the drive'
         'pause:Pause running batch/next (suspends command, stops before next disc)'
@@ -5401,6 +5401,17 @@ def _get_dir_size(path: str):
     return total
 
 
+# A paused read's `accept` still goes through _verify_disc_read: a folder that fails it stops 148/149 D.
+PAUSE_ACCEPT: Final = "my-nimbie accept   — accept the disc if its folder passes the read check (else it is a failed read)"
+
+
+def pause_accepted(rc: int, is_pause_cmd: bool) -> str:
+    """The ACCEPTING line's why for a disc accepted at the pause (printed only once the read check passed)."""
+    if is_pause_cmd:
+        return "accepted at the pause (on_load is `pause`), the read check passed"
+    return f"accepted at the pause after the reader exited {rc}, the read check passed"
+
+
 def _verify_disc_read(mount_point: str | None, dir_name: str, source_size: int, strict: bool=False):
     """Verify that the on_load command wrote all expected bytes to dir_name.
 
@@ -8017,17 +8028,19 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
         # Pause-on-error (or "pause" command): keep disc in drive, wait for command
         is_pause_cmd = on_load.strip().lower() == "pause"
         answered = ""
+        how = "command succeeded"   # the ACCEPTING line's why
         while rc != 0 and (getattr(args, "pause_on_err", False) or is_pause_cmd):
             msg(f"\n  COMMAND FAILED (exit code {rc}) — disc kept in drive (--pause-on-err)")
             msg(f"  Disc is still mounted at: {mount_point}")
             msg(f"  Output directory: {dir_name}")
             msg(f"\n  Waiting for command from another terminal:")
             msg(f"    my-nimbie retry    — re-run the command")
-            msg(f"    my-nimbie accept   — accept the disc anyway")
+            msg(f"    {PAUSE_ACCEPT}")
             msg(f"    my-nimbie stop     — stop the run; the disc stays in the drive")
             answer = _wait_for_pause_command(status)
             if answer == "accept":
                 msg("  Received ACCEPT")
+                how = pause_accepted(rc, is_pause_cmd)
                 rc = 0
             elif answer == "retry":
                 msg("  Received RETRY — re-running command...")
@@ -8062,7 +8075,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
         total_elapsed = status.get_disc_total_elapsed()
         cmd_time = f"{int(elapsed // 60)}m {int(elapsed % 60):02d}s"
         total_time = f"{int(total_elapsed // 60)}m {int(total_elapsed % 60):02d}s"
-        msg(f"  ACCEPTING disc #{index_val} (command succeeded, {_format_size(source_size)}, "
+        msg(f"  ACCEPTING disc #{index_val} ({how}, {_format_size(source_size)}, "
             f"cmd={cmd_time}, total={total_time})")
         status.update("ejecting — accepting")
         try:
@@ -8379,17 +8392,19 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
 
             # Pause-on-error (or "pause" command): keep disc in drive, wait for command
             answered = ""
+            how = "command succeeded"   # the ACCEPTING line's why
             while rc != 0 and (args.pause_on_err or is_pause_cmd):
                 msg(f"\n  COMMAND FAILED (exit code {rc}) — disc kept in drive (--pause-on-err)")
                 msg(f"  Disc #{index_val} is still mounted at: {mount_point}")
                 msg(f"  Output directory: {dir_name}")
                 msg(f"\n  Waiting for command from another terminal:")
                 msg(f"    my-nimbie retry    — re-run the command")
-                msg(f"    my-nimbie accept   — accept the disc anyway")
+                msg(f"    {PAUSE_ACCEPT}")
                 msg(f"    my-nimbie stop     — stop the batch; the disc stays in the drive")
                 answer = _wait_for_pause_command(status)
                 if answer == "accept":
                     msg("  Received ACCEPT")
+                    how = pause_accepted(rc, is_pause_cmd)
                     rc = 0
                 elif answer == "retry":
                     msg("  Received RETRY — re-running command...")
@@ -8428,7 +8443,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             total_elapsed = status.get_disc_total_elapsed()
             cmd_time = BatchStatus.fmt_elapsed(elapsed)
             total_time = BatchStatus.fmt_elapsed(total_elapsed)
-            msg(f"  Disc #{index_val}: ACCEPTING (command succeeded, "
+            msg(f"  Disc #{index_val}: ACCEPTING ({how}, "
                 f"{_format_size(source_size)}, cmd={cmd_time}, total={total_time})")
             try:
                 nimbie.eject_accept(index_val, True)
@@ -17420,6 +17435,35 @@ class TestFailedRead(unittest.TestCase):
                 poll.join()
         self.assertEqual(seen[:3], [], f"{len(seen)} half-read answers")
 
+    def test_f_accept_names_the_failed_reader_and_the_read_check(self) -> None:
+        # v2.8's pause offered 'accept the disc anyway' and its ACCEPTING line said 'command succeeded'
+        s = scratch()
+        write_fake_tool(s, "reader", _FAKE_TOOLS["reader"] + self.WRITES + "exit 2\n")
+        for verb in self.VERBS:
+            empty_out(s)
+            _, out = self.answered("mounted", "accept", *verb, "--pause-on-err")   # the case's eject then stops 136
+            self.assertNotIn(f"ERROR {self.CODES[verb[0]]} ", out, verb)
+            self.assertIn("    my-nimbie accept   — accept the disc if its folder passes the read check "
+                          "(else it is a failed read)\n", out, verb)
+            self.assertIn("ACCEPTING (accepted at the pause after the reader exited 2, the read check passed, "
+                          if verb[0] == "batch" else
+                          "ACCEPTING disc #1 (accepted at the pause after the reader exited 2, the read check passed, ",
+                          out, verb)
+            self.assertNotIn("command succeeded", out, verb)
+            self.assertNotIn("anyway", out, verb)
+
+    def test_g_accept_of_a_folder_that_fails_the_read_check_stops_d(self) -> None:
+        # the owner, 2026-12-21 (#10): accept keeps the read check
+        s = scratch()
+        write_fake_tool(s, "reader", _FAKE_TOOLS["reader"] + "exit 2\n")
+        for verb in self.VERBS:
+            empty_out(s)
+            log0 = len(fakedev_log(s))
+            rc, out = self.answered("mounted", "accept", *verb, "--pause-on-err")
+            self._check_d(verb, rc, out, log0)
+            self.assertIn("READ VERIFICATION FAILED", out, verb)
+            self.assertNotIn("ACCEPTING", out, verb)
+
     def test_h_unmount_failure_stops_225(self) -> None:
         # v2.6 ignored unmount_disc's False and went on to eject a mounted disc
         s = scratch()
@@ -20280,9 +20324,11 @@ drive tray state from drutil.""")
                         description="""\
 Signal a paused batch/next job to accept the current disc.
 
-When batch/next is paused (e.g. after --pause-on-err or awaiting user
-confirmation), this command sends an "accept" signal: the job accepts
-the disc (moves to done bin) and continues to the next disc.""")
+When batch/next is paused (after a failed read with --pause-on-err, or
+with on_load `pause`), this command sends an "accept" signal: the job
+checks the disc's folder as after a good read (the read check). Passed,
+the disc is accepted and the job goes on; failed, it is a failed read
+(next stops 148; batch counts it as failed, as with any failed read).""")
     _p.epilog = _GLOBAL_EPILOG
 
     _p = sub.add_parser("retry",

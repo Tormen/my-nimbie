@@ -200,7 +200,7 @@ Look before you fill the hopper:
 | `status` | Show device state, or batch progress if a batch is running |
 | `next <flavor>` | Process exactly one disc (same setup as batch, for testing) |
 | `batch <flavor>` | Batch mode: load and read disc after disc until the hopper is empty; a disc it read goes to the front bin, one it cannot read drops below the Nimbie |
-| `accept` | Tell a paused batch/next to accept the current disc |
+| `accept` | Tell a paused batch/next to accept the current disc if its folder passes the read check (else it is a failed read) |
 | `retry` | Tell a paused batch/next to retry the command |
 | `stop` | Tell a paused batch or next to stop; the disc stays in the drive |
 | `cancel` | Cancel a running batch/next (sends SIGINT to the process) |
