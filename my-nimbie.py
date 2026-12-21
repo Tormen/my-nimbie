@@ -6218,7 +6218,9 @@ def _from_place(m: Marker, state: NimbieState, seen: bool) -> NoReturn:
     SEEN on the tray or in the drive: that disc taken off too)."""
     text = ("a disc may be in the dropper: look at the dropper and the cam wheels, take out by hand what you see; "
             "leave a disc on the tray or in the drive where it is" + reader_check(m)
-            + "; then (tray out) `my-nimbie close-tray`, and " + CHECK_GRIPPER)
+            + "; then (tray out) `my-nimbie close-tray` (`open-tray` and `close-tray` leave the marker in place "
+              "and only end its `motion=`), and " + CHECK_GRIPPER
+            + " (the one command that removes a PLACE or HAND marker)")
     if state["disc_lifted"] and seen:
         text += " and take that disc off the tray or out of the drive (`my-nimbie open-tray` first)"
     evidence = f"{MARKER_FILE}: {m.line()}"
@@ -15395,7 +15397,8 @@ class TestNoStaleText(unittest.TestCase):
                             "twice (a paused v2.3 batch", "do not touch its switch or the cable; 2.4 cannot clear this",
                             "(its `on_load` command)", "before every PLACE_DISC retry", "RETAINER WHEEL",
                             "reject the disc and stop", "reject the current disc and stop", "will be REJECTED",
-                            "ERROR: OFF", "wait 5s, reconnect"]
+                            "ERROR: OFF", "wait 5s, reconnect",
+                            "`open-tray` and `close-tray` are the marker's exits"]
     # in any case, on word boundaries; in README only above the protocol reference,
     # which records what was done, dated
     FALSIFIED_ANY_CASE: list[str] = ["switch off", "turn off", "turning off", "power cycle if needed",
@@ -17928,8 +17931,9 @@ class TestTableC(_MarkerRun):
         TrayCase("c2/close", "under PLACE", "close-tray", "out", marker=PLACE7, rc=1, code="156",
                  text=(f"stopped at the marker: {M7}; ", f"/disc-in-mechanism: {PLACE7.line()}; next: a disc may be in "
                        "the dropper: look at the dropper and the cam wheels, take out by hand what you see; leave a disc "
-                       f"on the tray or in the drive where it is; then (tray out) `my-nimbie close-tray`, and "
-                       f"{CHECK_GRIPPER}",),
+                       "on the tray or in the drive where it is; then (tray out) `my-nimbie close-tray` (`open-tray` "
+                       "and `close-tray` leave the marker in place and only end its `motion=`), and "
+                       f"{CHECK_GRIPPER} (the one command that removes a PLACE or HAND marker)",),
                  after=(7, "HAND", "from-place", False, None, None, None), second=(0, "Tray closed.")),
         TrayCase("c2/close", "incomplete: reply=AT+S03", "close-tray", "out", marker=_lift(reply="AT+S03"), rc=1,
                  code="157", text=(f"stopped at the marker: {M7}; the last motion of #7 did not complete "
@@ -18266,6 +18270,33 @@ class TestTrayVerbs(_MarkerRun):
         self.assertIn("ERROR 021 [1]", out)
         self.assertNotIn("no Nimbie is enumerated", out)
         self.assertIsNone(read_marker())
+
+    def test_p_d1_and_tray_verbs_keep_marker_until_check_gripper(self) -> None:
+        """open-tray / close-tray under a PLACE marker stop 156 first, then move
+        while leaving the HAND marker in place (ending only `motion=`); both
+        ERROR 156 and README.md ("The marker") say so and name
+        `reset --check-gripper` with the hopper empty as the one removal."""
+        self._marker(TestTableC.PLACE7)
+        self._tray("in")
+        rc, out = self._main(["open-tray"], IdleDev("000000000"))
+        self.assertEqual(rc, 1, out)
+        flat = " ".join(out.split())
+        self.assertIn("ERROR 156 [1]", flat)
+        self.assertIn("`open-tray` and `close-tray` leave the marker in place and only end its `motion=`", flat)
+        self.assertIn(f"{CHECK_GRIPPER} (the one command that removes a PLACE or HAND marker)", flat)
+        self.assertEqual(marker_view(read_marker()), (7, "HAND", "from-place", False, None, None, None))
+        rc, out = self._main(["open-tray"], IdleDev("000000000"))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(marker_view(read_marker()), (7, "HAND", "from-place", False, None, None, None))
+        rc, out = self._main(["close-tray"], IdleDev("000000000"))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(marker_view(read_marker()), (7, "HAND", "from-place", False, None, None, None))
+        readme = readme_or_skip(self)
+        section = readme.split("### The marker", 1)[1].split("### ", 1)[0]
+        flat_readme = " ".join(section.split())
+        self.assertIn("leave the marker in place and only end its `motion=`", flat_readme)
+        self.assertIn("`reset --check-gripper` with the hopper empty is the one command that removes a PLACE or HAND marker",
+                      flat_readme)
 
 
 class GripperDev(IdleDev):

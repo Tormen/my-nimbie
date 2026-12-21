@@ -541,7 +541,7 @@ reader to suspend (<why>)"), rc 0. Both act only on the invoking user's run (ERR
 099 otherwise). In 2.4 `pause` holds before the next load only: the disc just read
 is still dropped; touch a bin only once the batch prints `*** BATCH PAUSED ***`.
 
-The marker, its exits and `reset --check-gripper` are in "Error Recovery".
+The marker, `open-tray` and `close-tray` under it, and `reset --check-gripper` are in "Error Recovery".
 
 ### The status log
 
@@ -897,16 +897,19 @@ asks the look once (ERROR 106) and sends at the next call; it writes a HAND `#?`
 marker when there is none and marks the marker `motion=RESET` at its RESET_DEVICE,
 which the next verb's first state read ends.
 
-`open-tray` and `close-tray` are the marker's exits. A failed state read stops U, a
-reply out of shape M. Under a PLACE marker they move nothing: the marker becomes
-HAND `from-place` and ERROR 156 asks the look at the dropper; the next call moves.
+`open-tray` and `close-tray` move the tray under a marker: they leave the marker
+in place and only end its `motion=` once the tray moved (which also clears the last
+run's recorded stop). `reset --check-gripper` with the hopper empty is the one
+command that removes a PLACE or HAND marker. A failed state read stops U, a reply
+out of shape M. Under a PLACE marker they move nothing: the marker becomes HAND
+`from-place` and ERROR 156 asks the look at the dropper; the next call moves.
 Under a marker whose last motion may not have completed they ask the look once
 (ERROR 157) and move at the next call; `close-tray` with a disc on the open tray
 then stops G (ERROR 158), the marker HAND `seen`. Bit 4 reading 1 with no marker
 writes HAND `#?` first. Each rewrites the marker with `motion=OPEN` or
-`motion=CLOSE` before `drutil tray` and drops it once the tray moved, which also
-clears the last run's recorded stop. With a marker and no Nimbie enumerated, a verb
-that connects to the Nimbie stops U (ERROR 152), the marker kept.
+`motion=CLOSE` before `drutil tray` and drops `motion=` (not the marker) once the
+tray moved. With a marker and no Nimbie enumerated, a verb that connects to the
+Nimbie stops U (ERROR 152), the marker kept.
 
 ### `reset --check-gripper`
 
