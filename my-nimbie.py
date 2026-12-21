@@ -7330,7 +7330,9 @@ def cmd_reset(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, a
             msg(f"  State bits:     {{{bits}}}")
             msg("")
             msg(f"    Bit 0: {bits[0]}   (unknown)")
-            msg(f"    Bit 1: {bits[1]}   disc_available   — {'YES: discs in input hopper' if state['disc_available'] else 'no: hopper empty'}")
+            msg(f"    Bit 1: {bits[1]}   disc_available   — "
+                + ("YES: discs in input hopper" if state["disc_available"]
+                   else f"0 ({bits}): the hopper looks empty; {FLAT_TOO}"))
             msg(f"    Bit 2: {bits[2]}   (unknown)")
             msg(f"    Bit 3: {bits[3]}   disc_in_tray     — {'YES: disc sitting on ejected tray' if state['disc_in_tray'] else 'no: tray empty'}")
             if state["disc_lifted"]:
@@ -7351,7 +7353,7 @@ def cmd_reset(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, a
             if state["disc_available"]:
                 msg("    READY: GREEN (solid) — discs available")
             else:
-                msg("    READY: GREEN (blinking) — hopper empty")
+                msg(f"    READY: GREEN (blinking) — bit 1 reads 0 ({bits}): the hopper looks empty; {FLAT_TOO}")
             msg("    ERROR: not readable over USB (README \"ERROR LED State — Not Yet Readable\")")
             msg("    LINK:  GREEN (solid) — USB connected")
             msg("")
@@ -7752,9 +7754,9 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
 
     msg(f"\n  Stage: {stage}")
     if avail:
-        msg(f"         Hopper has discs available")
+        msg(f"         Hopper: bit 1 reads 1 ({state['raw']}): discs available")
     else:
-        msg(f"         Hopper is EMPTY")
+        msg(f"         Hopper: bit 1 reads 0 ({state['raw']}): the hopper looks empty; {FLAT_TOO}")
     msg(f"\n{advice}")
 
     # Show command progress if available (from next or batch)
@@ -18922,6 +18924,27 @@ class TestCheckGripper(_GripperRun):
         self.assertIn("ERROR 152 [1]", out)
         self.assertIn("switch it on", out)
         self.assertEqual(TestNoPowerCycle._any_case(out), [], out)   # pyright: ignore[reportPrivateUsage]
+
+
+class TestStatusBit1(_MarkerRun):
+    """status, status -V and reset --diagnostics with bit 1 = 0 name the raw
+    state and FLAT_TOO (design be90a5 U18): never 'Hopper is EMPTY' or
+    'hopper empty' from bit 1 alone."""
+
+    def test_bit1_zero_names_raw_state_and_flat_too(self) -> None:
+        for argv in (["status"], ["status", "-V"], ["reset", "--diagnostics"]):
+            new_scratch()
+            dev = IdleDev("0000001xx")
+            if argv[0] == "status":
+                self._tray("out")
+            else:
+                dev = IdleDev("0000011xx", fn=lambda _d, b: b)
+            rc, out = self._main(argv, dev)
+            self.assertEqual(rc, 0, f"{argv}: {out}")
+            self.assertIn("0000011xx", out, f"{argv}: {out}")
+            self.assertIn(FLAT_TOO, out, f"{argv}: {out}")
+            self.assertNotIn("Hopper is EMPTY", out, f"{argv}: {out}")
+            self.assertNotIn("hopper empty", out, f"{argv}: {out}")
 
 
 class TestCheckGripperBeside(_HeldRun):
