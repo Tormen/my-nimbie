@@ -5669,13 +5669,24 @@ def in_a_row(failed: list[int]) -> str:
 def drop_unreadable(nimbie: NimbieDevice, status: BatchStatus, nr: int, why: str, rc: int, dir_name: str = "",
                     size: int = 0, elapsed: float = 0.0) -> None:
     """Disc #NR cannot be read (WHY): its folder set aside, the disc dropped below
-    the Nimbie and recorded FAILED. So the front bin holds only discs that were
-    read, and the batch goes on."""
+    the Nimbie and recorded FAILED. When the unmount fails, stops 227 D before
+    the REJECT, keeping the disc in the closed drive while macOS still holds it
+    mounted. So the front bin holds only discs that were read, and the batch goes on."""
     warn(f"Disc #{nr} cannot be read: {why}")
-    msg(f"  Disc #{nr}: REJECTING (it drops below the Nimbie, the batch goes on)")
     folder = set_aside(dir_name)
-    unmount_disc(status.mount_point)
     total = status.get_disc_total_elapsed()
+    unmount_err = unmount_disc(status.mount_point)
+    if unmount_err is not None:
+        p = Place("D", nr, flavor=status.flavor, verb=status.mode, run=status.run, read=False)
+        held = f"find what holds {status.mount_point} (`lsof +D {status.mount_point}`) and end it; then "
+        try:
+            stop("227", "the unmount", dataclasses.replace(p, next=held + p.next_text()), unmount_err)
+        except Stopped:
+            status.record_disc(nr, folder, size, elapsed, rc, "FAILED", total_elapsed=total,
+                               fail_reason=f"{why}; unmount failed")
+            add_evidence(f"#{nr} could not be read: {why}")
+            raise
+    msg(f"  Disc #{nr}: REJECTING (it drops below the Nimbie, the batch goes on)")
     try:
         nimbie.eject_reject(nr, False)
     except BaseException as e:
@@ -17702,6 +17713,28 @@ class TestFailedRead(unittest.TestCase):
             self.assertTrue(r is not None and r.read_ok, r)
             for w in self.MOVES:
                 self.assertNotIn(w, fakedev_log(s)[log0:], f"{verb}: {out[-1500:]}")
+
+    def test_i_failed_read_unmount_failure_stops_227_before_reject(self) -> None:
+        # v2.8's drop_unreadable ignored unmount_disc's error and rejected a mounted disc
+        s = scratch()
+        mp = os.path.join(s, "mnt")
+        write_fake_tool(s, "reader", _FAKE_TOOLS["reader"] + self.WRITES + "exit 2\n")
+        write_fake_tool(s, "diskutil", TestFirstRun.DISSENTED)
+        empty_out(s)
+        rc, out = TestStop._child("drop-args", "batch", "--max", "1")   # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc, 1, out[-1500:])
+        flat = " ".join(out[out.index("ERROR 227 [1]") if "ERROR 227 [1]" in out else 0:].split())
+        self.assertIn("ERROR 227 [1]: stopped at the unmount: #1 in the closed drive, not known to be read; "
+                      f"`diskutil unmount force {mp}` rc 1: Unmount of disk4 failed: at least one volume could not "
+                      "be unmounted: dissented by PID 77; #1 could not be read: the reader exited 2; next: find what "
+                      f"holds {mp} (`lsof +D {mp}`) and end it; then ", flat)
+        self.assertNotIn("REJECTING", out)
+        lines = _read_lines(DEFAULT_RESULT_FILE)
+        self.assertRegex(lines[-2], r"#\s+1  FAILED ", out[-1500:])
+        self.assertIn("STOPPED 227", lines[-1])
+        self.assertEqual(BatchStatus.read_file().get("stop"), "227 D 1", out[-1500:])
+        drop_file = os.path.join(s, "drop-args")
+        self.assertEqual(_read_lines(drop_file) if os.path.exists(drop_file) else [], [], out[-1500:])
 
 
 class _ScriptedDev(IdleDev):
