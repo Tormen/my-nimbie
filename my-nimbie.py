@@ -5077,7 +5077,10 @@ class NimbieDeviceDryRun(NimbieDevice):
         msg("  [DRY-RUN] Would disconnect from Nimbie device")
 
     def _send_command(self, cmd_tuple: tuple[int, ...], description: str="") -> None:
-        msg(f"  [DRY-RUN] Would send {description or cmd_tuple}")
+        pkt = bytearray(8)
+        for i, b in enumerate(cmd_tuple):
+            pkt[2 + i] = b
+        msg(f"  [DRY-RUN] USB EP {EP_OUT:#04x}: {pkt.hex()}  {description or cmd_tuple}")
 
     def _read_responses(self, timeout: int=3000, max_reads: int=20, wait_for_at: bool=False) -> list[str]:
         return []
@@ -5092,7 +5095,7 @@ class NimbieDeviceDryRun(NimbieDevice):
         }
 
     def get_state(self) -> NimbieState:
-        msg("  [DRY-RUN] Would query device state")
+        self._send_command(CMD_GET_STATE, "GET_STATE")
         return self._state()
 
     def poll_state(self, condition_fn: Callable[[NimbieState], bool], description: str, timeout: float=30,
@@ -5100,28 +5103,50 @@ class NimbieDeviceDryRun(NimbieDevice):
         return self._state()
 
     def read_state(self) -> NimbieState | Malformed | None:
-        msg("  [DRY-RUN] Would query device state")
+        self._send_command(CMD_GET_STATE, "GET_STATE")
         return self._state()
 
     def open_tray(self, place: Place | None = None) -> None:
-        msg("  [DRY-RUN] Would open the tray")
+        msg("  [DRY-RUN] Would open tray (drutil tray eject)")
+        self._send_command(CMD_GET_STATE, "GET_STATE (poll until tray reads open)")
         self._tray_out = True
 
     def close_tray(self, place: Place | None = None) -> None:
-        msg("  [DRY-RUN] Would close the tray")
+        msg("  [DRY-RUN] Would close tray (drutil tray close)")
+        self._send_command(CMD_GET_STATE, "GET_STATE (poll until tray reads closed)")
         self._tray_out = False
 
     def load_disc(self, nr: int | None, settle_s: float, flavor: str | None = None,
                   verb: str | None = None, run: RunLine | None = None) -> Loaded:
         self._load_count += 1
-        msg(f"  [DRY-RUN] Would load next disc from hopper (demo disc {self._load_count}/{self._max_demo_discs})")
+        if verb is not None:
+            msg(f"  [DRY-RUN] Would load next disc from hopper (demo disc {self._load_count}/{self._max_demo_discs})")
+        self._send_command(CMD_GET_STATE, f"GET_STATE (drive closed/empty {settle_s:g}s, then drutil status)")
+        self.open_tray(Place("N", nr))
+        self._send_command(CMD_GET_STATE, "GET_STATE (check open tray empty and hopper sensor)")
+        self._send_command(CMD_PLACE_DISC, "PLACE_DISC (drop disc from hopper onto open tray)")
+        self._send_command(CMD_GET_STATE, "GET_STATE (verify disc on tray and gripper empty)")
+        self.close_tray(Place("T", nr))
         return Loaded("more" if self._load_count < self._max_demo_discs else "last", "")
 
+    def _dry_eject(self, accept: bool) -> None:
+        cmd, label, bin_name = (
+            (CMD_ACCEPT, "ACCEPT_DISC", "accept (done)") if accept else (CMD_REJECT, "REJECT_DISC", "reject")
+        )
+        msg(f"  [DRY-RUN] Would eject disc to {bin_name} bin")
+        self._send_command(CMD_GET_STATE, "GET_STATE (check drive state)")
+        self.open_tray()
+        self._send_command(CMD_LIFT_DISC, "LIFT_DISC (lift disc from open tray into gripper)")
+        self._send_command(CMD_GET_STATE, "GET_STATE (verify disc lifted)")
+        self.close_tray()
+        self._send_command(cmd, f"{label} (drop lifted disc to {bin_name} bin)")
+        self._send_command(CMD_GET_STATE, "GET_STATE (verify gripper empty)")
+
     def eject_accept(self, nr: int | None, read: bool) -> None:
-        msg("  [DRY-RUN] Would eject disc to accept (done) bin")
+        self._dry_eject(True)
 
     def eject_reject(self, nr: int | None, read: bool) -> None:
-        msg("  [DRY-RUN] Would eject disc to reject bin")
+        self._dry_eject(False)
 
 
 def _make_device(config: configparser.ConfigParser, ctx: Ctx) -> NimbieDevice:
@@ -5999,13 +6024,16 @@ def cmd_load(nimbie: NimbieDevice, config: configparser.ConfigParser, _args: arg
         hopper_empty(loaded.raw)
     check_point("176", Place("D"), "after the load")
 
-    if not dry_run:
-        vrb(f"  Waiting {settle_time}s for disc to settle...")
-        time.sleep(settle_time)
+    if dry_run:
+        msg(f"  [DRY-RUN] Would wait {settle_time:g}s to settle, then wait for mount at {mount_point} (timeout {mount_timeout:g}s)")
+        return
 
-        if not wait_for_mount(mount_point, mount_timeout, poll_interval):
-            check_point("178", Place("D"), "during the wait for the mount")
-            stop("075", "the mount", Place("D"), unmounted_evidence(mount_point, mount_timeout))
+    vrb(f"  Waiting {settle_time}s for disc to settle...")
+    time.sleep(settle_time)
+
+    if not wait_for_mount(mount_point, mount_timeout, poll_interval):
+        check_point("178", Place("D"), "during the wait for the mount")
+        stop("075", "the mount", Place("D"), unmounted_evidence(mount_point, mount_timeout))
 
     msg("  Disc loaded and mounted.")
 
@@ -14845,7 +14873,33 @@ class TestDryRunCommands(unittest.TestCase):
     """--dry runs every hardware command to its end: `my-nimbie --dry open-tray` died on
     TypeError: NimbieDeviceDryRun.get_state() got an unexpected keyword argument 'fatal'."""
 
-    COMMANDS = ("open-tray", "close-tray", "eject", "reject", "eject go", "reject go", "next", "status", "batch")
+    COMMANDS = ("load", "open-tray", "close-tray", "eject", "reject", "eject go", "reject go", "next", "status", "batch")
+
+    def test_dry_load_lists_real_usb_sequence_without_demo_or_loaded(self) -> None:
+        s = scratch()
+        r = subprocess.run([sys.executable, "-B", os.path.realpath(__file__), "--config", os.path.join(s, "conf"),
+                            "--dry", "load"], capture_output=True, text=True, timeout=120, env=test_env(s))
+        both = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, both[-800:])
+        self.assertNotIn("demo disc", both)
+        self.assertNotIn("Disc loaded and mounted.", both)
+        self.assertEqual(_read_lines(os.path.join(s, "blocked")), [])
+        seq = (
+            "0000430000000000  GET_STATE",
+            "drutil tray eject",
+            "0000430000000000  GET_STATE",
+            "0000430000000000  GET_STATE",
+            "0000520100000000  PLACE_DISC",
+            "0000430000000000  GET_STATE",
+            "drutil tray close",
+            "0000430000000000  GET_STATE",
+            "wait for mount",
+        )
+        pos = 0
+        for item in seq:
+            idx = both.find(item, pos)
+            self.assertNotEqual(idx, -1, f"missing {item!r} after offset {pos} in:\n{both}")
+            pos = idx + len(item)
 
     def test_dry_reset_is_refused_before_it_looks_for_a_device(self) -> None:
         s = scratch()
