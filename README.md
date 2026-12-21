@@ -771,6 +771,15 @@ it to (the front bin; the lower bin for `reject go`), then `my-nimbie close-tray
 and `my-nimbie reset --check-gripper`. It names the disc "read: its READ-OK line"
 only when it was read. The three filmed runs of 2026-12-20 all read bit 4 1.
 
+After a good read, `batch` and `next` unmount the disc (`diskutil unmount force`
+when the plain unmount is refused). When that fails too, they stop D (ERROR 225)
+before anything moves: the disc stays in the closed drive and its READ-OK line is
+written. The line names diskutil's answer: "stopped at the unmount: #N in the closed
+drive, read (its READ-OK line); `diskutil unmount force <mount point>` rc 1: <its
+first stderr line>; #N was read (READ-OK); next: find what holds <mount point>
+(`lsof +D <mount point>`) and end it; then `my-nimbie eject go`: front bin, recorded
+successful (read before the stop); then `my-nimbie <the run> --offset <N> ...`".
+
 `batch` does not start with the tray out (ERROR 159: look, then `my-nimbie
 close-tray`). A run's start asks `drutil status` when the tray is in and bit 3
 sees no disc; its failure stops N (ERROR 127) before anything moves. Under

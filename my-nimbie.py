@@ -5231,8 +5231,10 @@ def _rotate_run_files(status_json: str | None=None) -> None:
         _rotate_file(status_json)
 
 
-def unmount_disc(mount_point: str, force: bool = True):
-    """Unmount the disc before mechanical eject.
+def unmount_disc(mount_point: str, force: bool = True) -> str | None:
+    """Unmount the disc before mechanical eject: None once it is not mounted,
+    else the failure in words (the last diskutil's command, rc and first
+    stderr line, or its timeout).
 
     Tries a normal unmount first.  If macOS loginwindow (or Finder) dissents
     the unmount and FORCE is set, retries with 'diskutil unmount force' —
@@ -5241,28 +5243,49 @@ def unmount_disc(mount_point: str, force: bool = True):
     """
     if not mounted(mount_point):
         dbg(f"Not mounted: {mount_point}")
-        return True
+        return None
 
     vrb(f"  Unmounting {mount_point}...")
+    cmd = ["diskutil", "unmount", mount_point]
     try:
-        result = run_tool("diskutil", "unmount", mount_point, timeout=30)
+        result = run_tool(*cmd, timeout=30)
         if result.returncode == 0:
             vrb(f"  Unmounted successfully")
-            return True
+            return None
         stderr = result.stderr.strip()
         warn(f"Unmount failed: {stderr}")
         # loginwindow or Finder holds the volume — retry with force
         if force and ("dissented" in stderr or "failed to unmount" in stderr.lower()):
             vrb(f"  Retrying with force unmount...")
-            result2 = run_tool("diskutil", "unmount", "force", mount_point, timeout=30)
-            if result2.returncode == 0:
+            cmd = ["diskutil", "unmount", "force", mount_point]
+            result = run_tool(*cmd, timeout=30)
+            if result.returncode == 0:
                 vrb(f"  Force unmount succeeded")
-                return True
-            warn(f"Force unmount also failed: {result2.stderr.strip()}")
-        return False
+                return None
+            stderr = result.stderr.strip()
+            warn(f"Force unmount also failed: {stderr}")
+        return f"`{shlex.join(cmd)}` rc {result.returncode}: {(stderr.splitlines() or ['no stderr'])[0]}"
     except subprocess.TimeoutExpired:
         warn(f"Unmount timed out for {mount_point}")
-        return False
+        return f"`{shlex.join(cmd)}` timed out after 30 s"
+
+
+def unmount_read(status: BatchStatus, mount_point: str, nr: int, dir_name: str, source_size: int,
+                 elapsed: float) -> None:
+    """Unmount #NR after its good read; when the unmount fails, stop 225 D,
+    read: the disc stays in the closed drive and its READ-OK line is written
+    (record_read_ok), so its next takes it to the front bin, recorded
+    successful, once what holds the mount has ended."""
+    why = unmount_disc(mount_point)
+    if why is None:
+        return
+    p = Place("D", nr, flavor=status.flavor, verb=status.mode, run=status.run, read=True)
+    held = f"find what holds {mount_point} (`lsof +D {mount_point}`) and end it; then "
+    try:
+        stop("225", "the unmount", dataclasses.replace(p, next=held + p.next_text()), why)
+    except Stopped:
+        record_read_ok(status, nr, dir_name, source_size, elapsed, status.get_disc_total_elapsed(), "unmount failed")
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -6481,7 +6504,7 @@ def cmd_unmount(_nimbie: NimbieDevice | None, config: configparser.ConfigParser,
     if not mounted(mount_point):
         msg(f"Not mounted: {mount_point}")
         return
-    if unmount_disc(mount_point, force=False):
+    if unmount_disc(mount_point, force=False) is None:
         msg(f"Unmounted {mount_point}")
     else:
         hint = "\n".join(wrap_kept(f"a reader a v2.3 run left may read it: {V23_READER_CHECK}; when none is listed: "
@@ -6549,7 +6572,7 @@ def _drop_by_hand(nimbie: NimbieDevice, config: configparser.ConfigParser, accep
     mount_point = config.get("nimbie", "mount_point")
     if mounted(mount_point):
         msg(f"Unmounting {mount_point}...")
-        if not unmount_disc(mount_point):
+        if unmount_disc(mount_point) is not None:
             text = (f"Cannot unmount {mount_point} — disc may be in use\n\n  Try: diskutil unmount force {mount_point}\n"
                     f"  Then: my-nimbie {verb} go")
             if accept:
@@ -8026,11 +8049,10 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
         if rc != 0:   # a failed read is never rejected: the disc stays in the drive
             stop("148", "the read", Place("D"), (verify_fail_reason or read_failure(rc, limit)) + answered)
 
-        dbg(f"cmd_next: unmounting disc before eject")
-        unmount_disc(mount_point)
-
         index_val = disc_nr + (effective_offset or 0)
         status.at_nr = index_val
+        dbg(f"cmd_next: unmounting disc before eject")
+        unmount_read(status, mount_point, index_val, dir_name, source_size, elapsed)
         total_elapsed = status.get_disc_total_elapsed()
         cmd_time = f"{int(elapsed // 60)}m {int(elapsed % 60):02d}s"
         total_time = f"{int(total_elapsed // 60)}m {int(total_elapsed % 60):02d}s"
@@ -8395,7 +8417,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 in_lower += 1
                 continue
 
-            unmount_disc(mount_point)
+            unmount_read(status, mount_point, index_val, dir_name, source_size, elapsed)
 
             total_elapsed = status.get_disc_total_elapsed()
             cmd_time = BatchStatus.fmt_elapsed(elapsed)
@@ -14497,7 +14519,7 @@ exit 1
                 pass
         import contextlib, io
         with contextlib.redirect_stderr(io.StringIO()):
-            self.assertFalse(unmount_disc(mp))
+            self.assertIsNotNone(unmount_disc(mp))
         self.assertIn(f"diskutil unmount force {mp}", calls(s))
 
     # the crashed run: `run` present, no marker, an unfinished status file
@@ -17362,6 +17384,34 @@ class TestFailedRead(unittest.TestCase):
                 done.set()
                 poll.join()
         self.assertEqual(seen[:3], [], f"{len(seen)} half-read answers")
+
+    def test_h_unmount_failure_stops_225(self) -> None:
+        # v2.6 ignored unmount_disc's False and went on to eject a mounted disc
+        s = scratch()
+        mp = os.path.join(s, "mnt")
+        write_fake_tool(s, "reader", _FAKE_TOOLS["reader"] + self.WRITES)
+        write_fake_tool(s, "diskutil", TestFirstRun.DISSENTED)
+        for verb in self.VERBS:
+            empty_out(s)
+            log0 = len(fakedev_log(s))
+            rc, out = TestStop._child("mounted", *verb)   # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(rc, 1, f"{verb}: {out[-1500:]}")
+            flat = " ".join(out[out.index("ERROR 225 [1]") if "ERROR 225 [1]" in out else 0:].split())
+            self.assertIn("ERROR 225 [1]: stopped at the unmount: #1 in the closed drive, read (its READ-OK line); "
+                          f"`diskutil unmount force {mp}` rc 1: Unmount of disk4 failed: at least one volume could not "
+                          "be unmounted: dissented by PID 77; #1 was read (READ-OK); next: find what holds "
+                          f"{mp} (`lsof +D {mp}`) and end it; then `my-nimbie eject go`: front bin, recorded "
+                          "successful (read before the stop); then ", flat, verb)
+            self.assertEqual(flat.count("eject go"), 1, flat)
+            self.assertNotIn("once it leaves", flat)
+            lines = _read_lines(DEFAULT_RESULT_FILE)
+            self.assertRegex(lines[-2], r"#\s+1  READ-OK ", f"{verb}: {out[-1500:]}")
+            self.assertIn("STOPPED 225", lines[-1])
+            self.assertEqual(BatchStatus.read_file().get("stop"), "225 D 1", f"{verb}: {out[-1500:]}")
+            r = BatchStatus.read_stop()
+            self.assertTrue(r is not None and r.read_ok, r)
+            for w in self.MOVES:
+                self.assertNotIn(w, fakedev_log(s)[log0:], f"{verb}: {out[-1500:]}")
 
 
 class _ScriptedDev(IdleDev):
