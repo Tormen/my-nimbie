@@ -505,6 +505,7 @@ import datetime
 import errno
 import fcntl
 import grp
+import io
 import math
 import pwd
 import select
@@ -2677,6 +2678,32 @@ def _start_status_json_collector(nimbie: StateSource, status_json_path: str, int
 
 
 
+def _redirect_output() -> None:
+    """Point fds 1 and 2 at `_log_path` (O_WRONLY | O_APPEND), else `/dev/null`,
+    using async-signal-safe os.open / os.dup2 / os.close only so signal_handler
+    (SIGHUP) and _on_broken_pipe share one owner."""
+    for path in (_log_path, os.devnull):
+        if path is None:
+            continue
+        try:
+            flags = os.O_WRONLY | os.O_APPEND | (os.O_CREAT if path is _log_path else 0)
+            fd = os.open(path, flags, 0o666)
+        except OSError:
+            continue
+        try:
+            os.dup2(fd, 1)
+            os.dup2(fd, 2)
+        except OSError:
+            pass
+        os.close(fd)
+        break
+
+
+def _signal_name() -> str:
+    """Name of the signal that requested a stop (`_signal_nr`), else 'a signal'."""
+    return signal.Signals(_signal_nr).name if _signal_nr is not None else "a signal"
+
+
 def signal_handler(signum: int, _frame: FrameType | None) -> None:
     """The one handler of SIGINT, SIGTERM and SIGHUP (main installs it). In a
     verb that moves (`_mover`) a signal is a stop request: it sets
@@ -2692,20 +2719,7 @@ def signal_handler(signum: int, _frame: FrameType | None) -> None:
         print("", file=sys.stderr)
         sys.exit(130)
     if signum == signal.SIGHUP:
-        for path in (_log_path, os.devnull):
-            if path is None:
-                continue
-            try:
-                fd = os.open(path, os.O_WRONLY | os.O_APPEND)
-            except OSError:
-                continue
-            try:
-                os.dup2(fd, 1)
-                os.dup2(fd, 2)
-            except OSError:
-                pass
-            os.close(fd)
-            break
+        _redirect_output()
     if interrupted:
         return
     interrupted = True
@@ -2726,7 +2740,7 @@ def check_point(code: str, place: Place, when: str) -> None:
     raise_recorded()
     if not interrupted:
         return
-    name = signal.Signals(_signal_nr).name if _signal_nr is not None else "a signal"
+    name = _signal_name()
     dbg(f"check_point: {name} asked for a stop; it stops here, {when}: {code} at {place.letter}")
     stop(code, "the stop request", place, f"INTERRUPTED: {name} {when}", rc=130)
 
@@ -3417,6 +3431,68 @@ def _setup_log_tee(logpath: str) -> None:
 
     except Exception as e:
         warn(f"Could not start log tee to {logpath}: {e}")
+
+
+_PIPE_LOCK = threading.Lock()
+
+
+def _on_broken_pipe() -> None:
+    """Handle a closed stdout/stderr pipe in a moving verb: redirect fds 1 and 2
+    to `-L` (or `/dev/null`) and raise a SIGPIPE stop request once."""
+    global interrupted, _signal_nr
+    with _PIPE_LOCK:
+        _redirect_output()
+        if _mover and not interrupted:
+            interrupted = True
+            _signal_nr = signal.SIGPIPE
+            what = ("the read: its reader is ended, the disc stays in the drive" if _active_cmd_proc is not None
+                    else _motion_name or "the current step")
+            with contextlib.suppress(OSError):
+                os.write(2, f"\n  stop requested: finishing {what}\n".encode())
+
+
+class _PipeSafeStream:
+    """Text stream wrapper that turns a BrokenPipeError on stdout/stderr into a
+    SIGPIPE stop request and flushes the pending line to the redirected target."""
+
+    def __init__(self, stream: TextIO) -> None:
+        self._stream = stream
+
+    def write(self, s: str) -> int:
+        try:
+            return self._stream.write(s)
+        except BrokenPipeError:
+            _on_broken_pipe()
+            with contextlib.suppress(OSError):
+                self._stream.flush()
+            return len(s)
+
+    def writelines(self, lines: Iterable[str]) -> None:
+        for line in lines:
+            self.write(line)
+
+    def flush(self) -> None:
+        try:
+            self._stream.flush()
+        except BrokenPipeError:
+            _on_broken_pipe()
+            with contextlib.suppress(OSError):
+                self._stream.flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+def _install_output_guard() -> None:
+    """Line-buffer stdout/stderr and wrap them in `_PipeSafeStream` so a closed
+    pipe stops cleanly with SIGPIPE instead of crashing with BrokenPipeError."""
+    for attr in ("stdout", "stderr"):
+        stream: object = getattr(sys, attr)
+        if isinstance(stream, _PipeSafeStream):
+            continue
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(line_buffering=True)
+            setattr(sys, attr, cast(TextIO, _PipeSafeStream(cast(TextIO, stream))))
 
 
 # ---------------------------------------------------------------------------
@@ -5965,7 +6041,7 @@ def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: s
         dbg(f"run_command: exit code {proc.returncode}, elapsed {elapsed:.1f}s")
         if interrupted:   # before the rc: a read a signal ended is no failed read
             stop("079", "the read", Place("D"),
-                 f"INTERRUPTED: a signal ended the reader (rc {proc.returncode})", rc=130)
+                 f"INTERRUPTED: {_signal_name()} ended the reader (rc {proc.returncode})", rc=130)
         vrb(f"  Command exited with code {proc.returncode} in {int(elapsed // 60)}m {int(elapsed % 60):02d}s")
         return READER_TOO_LONG if too_long.is_set() and proc.returncode != 0 else proc.returncode, elapsed
     except KeyboardInterrupt:
@@ -10278,14 +10354,18 @@ def run_child_case(name: str, argv: list[str]) -> NoReturn:
     sys.exit(0)
 
 
-def start_child_case(name: str, *argv: str) -> subprocess.Popen[bytes]:
+def start_child_case(name: str, *argv: str, pipe: bool = False) -> subprocess.Popen[bytes]:
     """Start the case NAME in a child of its own session, in test mode on the
     current scratch, its stdout and stderr in <scratch>/out.log (a pipe fills at
-    64 KB under a chatty -D child; child_output() reads the file); signal it
-    with os.killpg(child.pid, sig)."""
+    64 KB under a chatty -D child; child_output() reads the file; PIPE=True
+    attaches a real stdout/stderr pipe so a test can close its read end);
+    signal it with os.killpg(child.pid, sig)."""
+    cmd = [sys.executable, "-I", "-B", "-c", _CHILD_LAUNCH, os.path.realpath(__file__), name, *argv]
+    if pipe:
+        return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                start_new_session=True, env=test_env(scratch()))
     with open(os.path.join(scratch(), "out.log"), "ab") as out:
-        return subprocess.Popen([sys.executable, "-I", "-B", "-c", _CHILD_LAUNCH, os.path.realpath(__file__), name,
-                                 *argv], stdout=out, stderr=subprocess.STDOUT,
+        return subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT,
                                 start_new_session=True, env=test_env(scratch()))
 
 
@@ -17287,7 +17367,7 @@ class TestReaderInterrupt(unittest.TestCase):
                 self.assertNotIn(w, fakedev_log(s)[log0:], f"{verb}: {out[-1500:]}")
             self.assertEqual(rc, 130, f"{verb}: {out[-1500:]}")
             self.assertIn("WARNING 079 [130]: stopped at the read: #1 in the closed drive, not known to be read; "
-                          "INTERRUPTED: a signal ended the reader (rc 143)", out)
+                          "INTERRUPTED: SIGINT ended the reader (rc 143)", out)
             self.assertTrue(_read_lines(DEFAULT_RESULT_FILE)[-1].endswith("  STOPPED 079"), out[-1500:])
 
     def test_c_a_signal_leaves_the_log_whole(self) -> None:
@@ -17321,6 +17401,73 @@ class TestReaderInterrupt(unittest.TestCase):
                 if not gone():
                     os.killpg(pgid, signal.SIGKILL)
             self.assertEqual(rc, 130, f"{verb}: {out[-1500:]}")
+
+    def _run_closed_pipe(self, *verb: str) -> tuple[int, int]:
+        """Run VERB in the `mounted` case over a real stdout/stderr pipe; once
+        the reader has started and printed a line, close the read end of the
+        pipe and return (child rc, reader pgid)."""
+        import contextlib
+        s = scratch()
+        for name in ("started", "pgid"):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(os.path.join(s, name))
+        reader = ("/bin/ps -o pgid= -p $$ > {S}/pgid\necho $$ > {S}/started\n"
+                  "i=0\nwhile [ $i -lt 300 ]; do echo \"reading line $i\"; i=$((i+1)); sleep 0.05; done\n")
+        write_fake_tool(s, "reader", reader)
+        empty_out(s)
+        child = start_child_case("stopped", "mounted", *verb, pipe=True)
+        assert child.stdout is not None
+        try:
+            self._wait_for(lambda: os.path.exists(os.path.join(s, "started")), f"{verb}'s reader")
+            # Drain until the pipe carries at least one line (e.g. head -n 3), then close it
+            line = child.stdout.readline()
+            self.assertTrue(line, "expected output on stdout pipe before closing")
+            child.stdout.close()
+            child.wait(timeout=30)
+        finally:
+            with contextlib.suppress(OSError):
+                child.stdout.close()
+            if child.poll() is None:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+        with open(os.path.join(s, "pgid")) as f:
+            pgid = int(f.read().strip())
+        return child.returncode, pgid
+
+    def _assert_pgid_gone(self, pgid: int) -> None:
+        def gone() -> bool:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return True
+            return False
+        try:
+            self._wait_for(gone, "the reader's group to end after SIGPIPE", 5.0)
+        finally:
+            if not gone():
+                os.killpg(pgid, signal.SIGKILL)
+
+    def test_d_closed_stdout_pipe_stops_079_sigpipe_and_logs_to_L(self) -> None:
+        s = scratch()
+        log = os.path.join(s, "tests", "sigpipe.log")
+        rc, pgid = self._run_closed_pipe("-L", log, "batch", "--max", "1")
+        self._assert_pgid_gone(pgid)
+        log_text = "\n".join(_read_lines(log))
+        self.assertEqual(rc, 130, log_text[-1500:])
+        self.assertIn("WARNING 079 [130]: stopped at the read", log_text)
+        self.assertIn("INTERRUPTED: SIGPIPE ended the reader", log_text)
+        self.assertNotIn("Traceback", log_text)
+        self.assertNotIn("ERROR 074", log_text)
+        self.assertTrue(_read_lines(DEFAULT_RESULT_FILE)[-1].endswith("  STOPPED 079"), log_text[-1500:])
+
+    def test_e_closed_stdout_pipe_without_L_stops_079_sigpipe(self) -> None:
+        rc, pgid = self._run_closed_pipe("batch", "--max", "1")
+        self._assert_pgid_gone(pgid)
+        self.assertEqual(rc, 130)
+        rec = BatchStatus.read_stop()
+        assert rec is not None
+        self.assertEqual((rec.code, rec.letter, rec.nr, rec.verb), ("079", "D", 1, "batch"))
+        self.assertTrue(_read_lines(DEFAULT_RESULT_FILE)[-1].endswith("  STOPPED 079"))
 
 
 def _landing_case(argv: list[str]) -> None:
@@ -21331,6 +21478,8 @@ def _main() -> None:
         if deepdebug:
             global _debug_log_fh
             _debug_log_fh = open(_logpath, "a")  # noqa: SIM115
+    if _mover:
+        _install_output_guard()
 
     # config — no USB needed, shows config info
     if args.command == "config":

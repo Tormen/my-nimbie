@@ -659,7 +659,7 @@ command on a machine: "Upgrading from 2.3".
 | 0 | done |
 | 1 | a stop or an error (its `ERROR <code> [1]` line) |
 | 2 | usage: a verb, flag or value my-nimbie does not take |
-| 130 | a signal: Ctrl-C, SIGTERM, SIGHUP or `my-nimbie cancel` (below) |
+| 130 | a signal: Ctrl-C, SIGTERM, SIGHUP, SIGPIPE (closed pipe) or `my-nimbie cancel` (below) |
 
 ### Running with -O
 
@@ -682,8 +682,20 @@ Ctrl-C (or `my-nimbie cancel`, which sends SIGINT to the run) during a read
 ends the reader and leaves the disc in the closed drive: the reader runs in its
 own session, so the signal reaches only the run, which sends SIGTERM to the
 reader's process group, and SIGKILL 10 s later if any of it still runs. The run
-then stops with `WARNING 079 [130]: stopped at the read`; the disc is not rejected.
+then stops with `WARNING 079 [130]: stopped at the read`, naming the signal
+(`SIGINT`, `SIGTERM`, `SIGHUP`, or `SIGPIPE`); the disc is not rejected.
 While the reader runs, a second Ctrl-C does not cut that short.
+
+**Closed stdout/stderr pipe:** if a verb that moves (`batch`, `next`, `load`,
+`eject go`, `reject go`, `open-tray`, `close-tray`) writes to a pipe whose
+downstream reader exits (`my-nimbie batch readdvd -L run.log 2>&1 | head -n 3`),
+stdout and stderr are line-buffered and redirected on the first `BrokenPipeError`
+to the `-L` log file (appending directly, since `tee` exits on `SIGPIPE`) or to
+`/dev/null` when no `-L` log is active. `my-nimbie` then treats the closed pipe
+as a `SIGPIPE` stop request: any in-flight motion finishes cleanly, a running
+reader's process group is ended by the watchdog, the run stops with `WARNING 079
+[130]` (during a read) or at its next check point (rc 130) naming `SIGPIPE`, and
+the stop line still reaches `-L`.
 
 **A pause has no time limit.** Wherever my-nimbie waits for a person (a hanging disc, the
 question after one, a full bin, `my-nimbie pause`, a failed read under `--pause-on-err`) it
