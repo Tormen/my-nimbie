@@ -5492,6 +5492,15 @@ def pause_accepted(rc: int, is_pause_cmd: bool) -> str:
     return f"accepted at the pause after the reader exited {rc}, the read check passed"
 
 
+def pause_header(rc: int, is_pause_cmd: bool) -> str:
+    """The banner line for the pause loop of cmd_next and cmd_batch: names
+    `on_load = pause` when no command ran, else the reader's exit code and
+    `--pause-on-err`."""
+    if is_pause_cmd:
+        return "\n  PAUSED — command is 'pause', disc loaded and mounted (kept in drive)"
+    return f"\n  COMMAND FAILED (exit code {rc}) — disc kept in drive (--pause-on-err)"
+
+
 def _verify_disc_read(mount_point: str | None, dir_name: str, source_size: int, strict: bool=False):
     """Verify that the on_load command wrote all expected bytes to dir_name.
 
@@ -7964,7 +7973,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
     # Pre-flight checks (same as batch)
     dbg("cmd_next: pre-flight checks starting")
     cmd_binary = on_load.split()[0] if on_load else ""
-    if cmd_binary and not cmd_binary.startswith("$"):
+    if cmd_binary and not cmd_binary.startswith("$") and on_load.strip().lower() != "pause":
         cmd_binary_expanded = os.path.expanduser(os.path.expandvars(cmd_binary))
         resolved = shutil.which(cmd_binary_expanded)
         dbg(f"cmd_next: command binary '{cmd_binary}' → which: {resolved}")
@@ -8101,11 +8110,9 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
                 trash_dir(dir_name)
 
         # Check if command is "pause" — skip command, go straight to pause loop
-        if on_load.strip().lower() == "pause":
-            msg(f"\n  PAUSED — command is 'pause', disc loaded and mounted")
-            msg(f"  Disc is mounted at: {mount_point}")
-            msg(f"  Output directory: {dir_name}")
-            rc = 1  # trigger pause loop
+        is_pause_cmd = on_load.strip().lower() == "pause"
+        if is_pause_cmd:
+            rc = 1  # enter pause loop
             elapsed = 0.0
         else:
             # Run command
@@ -8124,15 +8131,15 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
                 dbg(f"cmd_next: on_validate not run (configured: {bool(on_validate)}, rc={rc})")
 
         # Pause-on-error (or "pause" command): keep disc in drive, wait for command
-        is_pause_cmd = on_load.strip().lower() == "pause"
         answered = ""
         how = "command succeeded"   # the ACCEPTING line's why
         while rc != 0 and (getattr(args, "pause_on_err", False) or is_pause_cmd):
-            msg(f"\n  COMMAND FAILED (exit code {rc}) — disc kept in drive (--pause-on-err)")
+            msg(pause_header(rc, is_pause_cmd))
             msg(f"  Disc is still mounted at: {mount_point}")
             msg(f"  Output directory: {dir_name}")
             msg(f"\n  Waiting for command from another terminal:")
-            msg(f"    my-nimbie retry    — re-run the command")
+            if not is_pause_cmd:
+                msg(f"    my-nimbie retry    — re-run the command")
             msg(f"    {PAUSE_ACCEPT}")
             msg(f"    my-nimbie stop     — stop the run; the disc stays in the drive")
             answer = _wait_for_pause_command(status)
@@ -8141,6 +8148,9 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
                 how = pause_accepted(rc, is_pause_cmd)
                 rc = 0
             elif answer == "retry":
+                if is_pause_cmd:
+                    warn("Cannot retry: command is 'pause' (expected: accept/stop)")
+                    continue
                 msg("  Received RETRY — re-running command...")
                 check_point("183", Place("D"), "before the reader")
                 rc, elapsed = run_command(on_load, mount_point, disc_nr, target_dir, dir_name, status=status, limit_min=limit)
@@ -8250,8 +8260,8 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
 
     # 1. Command binary must exist (check first word of the command)
     cmd_binary = on_load.split()[0] if on_load else ""
-    # Expand ~ and env vars but skip if it contains $VAR (runtime variable)
-    if cmd_binary and not cmd_binary.startswith("$"):
+    # Expand ~ and env vars but skip if it contains $VAR (runtime variable) or special "pause"
+    if cmd_binary and not cmd_binary.startswith("$") and on_load.strip().lower() != "pause":
         cmd_binary_expanded = os.path.expanduser(os.path.expandvars(cmd_binary))
         if not shutil.which(cmd_binary_expanded):
             err("057", f"Command not found: {cmd_binary}\n\n"
@@ -8475,7 +8485,6 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             # Check if command is "pause"
             is_pause_cmd = on_load.strip().lower() == "pause"
             if is_pause_cmd:
-                msg(f"\n  PAUSED — command is 'pause', disc loaded and mounted")
                 rc = 1
                 elapsed = 0.0
             else:
@@ -8492,11 +8501,12 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             answered = ""
             how = "command succeeded"   # the ACCEPTING line's why
             while rc != 0 and (args.pause_on_err or is_pause_cmd):
-                msg(f"\n  COMMAND FAILED (exit code {rc}) — disc kept in drive (--pause-on-err)")
+                msg(pause_header(rc, is_pause_cmd))
                 msg(f"  Disc #{index_val} is still mounted at: {mount_point}")
                 msg(f"  Output directory: {dir_name}")
                 msg(f"\n  Waiting for command from another terminal:")
-                msg(f"    my-nimbie retry    — re-run the command")
+                if not is_pause_cmd:
+                    msg(f"    my-nimbie retry    — re-run the command")
                 msg(f"    {PAUSE_ACCEPT}")
                 msg(f"    my-nimbie stop     — stop the batch; the disc stays in the drive")
                 answer = _wait_for_pause_command(status)
@@ -8505,6 +8515,9 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                     how = pause_accepted(rc, is_pause_cmd)
                     rc = 0
                 elif answer == "retry":
+                    if is_pause_cmd:
+                        warn("Cannot retry: command is 'pause' (expected: accept/stop)")
+                        continue
                     msg("  Received RETRY — re-running command...")
                     check_point("193", Place("D"), "before the reader")
                     rc, elapsed = run_command(on_load, mount_point, status.disc_nr, target_dir, dir_name, status=status, limit_min=limit)
@@ -17735,6 +17748,24 @@ class TestFailedRead(unittest.TestCase):
         self.assertEqual(BatchStatus.read_file().get("stop"), "227 D 1", out[-1500:])
         drop_file = os.path.join(s, "drop-args")
         self.assertEqual(_read_lines(drop_file) if os.path.exists(drop_file) else [], [], out[-1500:])
+
+    def test_j_on_load_pause_prints_no_command_failed_or_pause_on_err(self) -> None:
+        # v2.8 set rc = 1 for on_load = pause and entered the shared pause loop, printing
+        # 'COMMAND FAILED (exit code 1) — disc kept in drive (--pause-on-err)'
+        s = scratch()
+        conf = os.path.join(s, "conf")
+        with open(conf) as f:
+            text = f.read()
+        text = re.sub(r"(?m)^    on_load_DEFAULT = .*$", "    on_load_DEFAULT = pause", text)
+        with open(conf, "w") as f:
+            f.write(text)
+        for verb in (("next",), ("batch", "--max", "1")):
+            empty_out(s)
+            rc, out = self.answered("mounted", "stop", *verb)
+            self.assertEqual(rc, 1, f"{verb}: {out[-1500:]}")
+            self.assertIn("PAUSED — command is 'pause'", out, verb)
+            self.assertNotIn("COMMAND FAILED", out, f"{verb}: {out[-1500:]}")
+            self.assertNotIn("--pause-on-err", out, f"{verb}: {out[-1500:]}")
 
 
 class _ScriptedDev(IdleDev):
