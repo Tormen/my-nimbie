@@ -890,6 +890,9 @@ DEFAULT_CONFIG = {
         # the avfoundation device whose name STARTS WITH the value; empty audio: no sound
         "video_device": "USB Camera",
         "audio_device": "Unknown USB Audio Device",
+        # capture mode (empty: omit flag and let avfoundation pick)
+        "video_size": "1600x1200",
+        "framerate": "5",
     },
 }
 
@@ -3706,6 +3709,10 @@ def generate_example_config():
     video_device = USB Camera   # default: USB Camera
     # Empty: film without sound
     audio_device = Unknown USB Audio Device   # default: Unknown USB Audio Device
+    # Capture mode (empty: let avfoundation pick).  Example for OBSBOT Tiny 3:
+    # video_size = 1920x1080, framerate = 30
+    video_size = 1600x1200      # default: 1600x1200
+    framerate = 5               # default: 5
 """
 
 
@@ -19838,6 +19845,7 @@ case " $* " in
 [AVFoundation indev @ 0x1] [0] FaceTime HD Camera
 [AVFoundation indev @ 0x1] [1] USB Camera VID:1133 PID:2449
 [AVFoundation indev @ 0x1] [2] Capture screen 0
+[AVFoundation indev @ 0x1] [3] OBSBOT Tiny 3 StreamCamera
 [AVFoundation indev @ 0x1] AVFoundation audio devices:
 [AVFoundation indev @ 0x1] [0] MacBook Pro Microphone
 [AVFoundation indev @ 0x1] [1] ZoomAudioDevice
@@ -19926,7 +19934,7 @@ class TestCamera(unittest.TestCase):
         jpgs = self._films(".jpg")
         self.assertEqual(len(jpgs), 1)
         self.assertIn(f"  camera: {jpgs[0]} (0 KB, ffmpeg [0])", r.stdout)
-        self.assertIn(" -i 1:2 -frames:v 10 ", self._calls())
+        self.assertIn(" -i 1:2 -ss 2 -frames:v 1 ", self._calls())
         self.assertIn("devices: video 1 audio 2", _read_text(jpgs[0][:-4] + ".log"))
         self.assertEqual(self._films(".times"), [], "a still has no times")
 
@@ -19986,6 +19994,86 @@ class TestCamera(unittest.TestCase):
             comp = _read_text(os.path.join(home, ".zsh", "completions", "_my-nimbie"))
         self.assertIn("'camera:Film the Nimbie: a still, --seconds N, or -- <command> while it runs'", comp)
         self.assertRegex(comp, r"camera\)\n\s+_arguments -s : \\\n\s+'--seconds\[")
+
+    def test_mode_config_keys_and_still_by_time(self) -> None:
+        conf = os.path.join(self.s, "conf")
+        base_conf = _read_text(conf)
+        obsbot = re.sub(r"(?m)^(    video_device =).*$", r"\g<1> OBSBOT Tiny 3 StreamCamera", base_conf)
+        obsbot = re.sub(r"(?m)^(    audio_device =).*$", r"\g<1>", obsbot)
+        obsbot = re.sub(r"(?m)^(    video_size =).*$", r"\g<1> 1920x1080", obsbot)
+        obsbot = re.sub(r"(?m)^(    framerate =).*$", r"\g<1> 30", obsbot)
+        with open(conf, "w") as f:
+            f.write(obsbot)
+        r = self._cam("camera")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("-framerate 30 -video_size 1920x1080 -pixel_format uyvy422 -i 3:none -ss 2 -frames:v 1 ",
+                      self._calls())
+        r = self._cam("camera", "--seconds", "1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("-framerate 30 -video_size 1920x1080 -pixel_format uyvy422 -i 3:none -c:v libx264 ",
+                      self._calls())
+        # empty video_size / framerate omit those flags
+        with open(os.path.join(self.s, "calls"), "w"):
+            pass
+        empty_mode = re.sub(r"(?m)^(    video_size =).*$", r"\g<1>", obsbot)
+        empty_mode = re.sub(r"(?m)^(    framerate =).*$", r"\g<1>", empty_mode)
+        with open(conf, "w") as f:
+            f.write(empty_mode)
+        r = self._cam("camera")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("-video_size", self._calls())
+        self.assertNotIn("-framerate", self._calls())
+        # invalid values are usage/config errors before starting ffmpeg
+        for key, val, code in (("video_size", "1080p", "228"), ("framerate", "0", "229")):
+            bad = re.sub(rf"(?m)^(    {key} =).*$", rf"\g<1> {val}", empty_mode)
+            with open(conf, "w") as f:
+                f.write(bad)
+            r = self._cam("camera")
+            self.assertEqual(r.returncode, 2, f"{key}={val}: {r.stdout}{r.stderr}")
+            self.assertIn(f"ERROR {code} [2]:", r.stderr)
+
+    def test_error_208_quotes_ffmpeg_reason_past_supported_modes_list(self) -> None:
+        modes = "\n".join(f"[avfoundation @ 0x1]   {w}x{h}@[{fps}.000000 {fps}.000000]fps"
+                          for w, h in ((640, 360), (1280, 720), (1920, 1080), (3840, 2160))
+                          for fps in (15, 20, 24, 25, 30, 60))
+        bad_ff = f"""case " $* " in
+  *" -list_devices true "*)
+    cat >&2 <<'EOF'
+[AVFoundation indev @ 0x1] AVFoundation video devices:
+[AVFoundation indev @ 0x1] [0] FaceTime HD Camera
+[AVFoundation indev @ 0x1] [1] OBSBOT Tiny 3 StreamCamera
+[AVFoundation indev @ 0x1] AVFoundation audio devices:
+EOF
+    exit 1 ;;
+esac
+cat >&2 <<'EOF'
+[avfoundation @ 0x1] Selected video size (1600x1200) is not supported by the device.
+[avfoundation @ 0x1] Supported modes:
+{modes}
+[in#0 @ 0x2] Error opening input: Input/output error
+Error opening input file 1:none.
+Error opening input files: Input/output error
+EOF
+exit 251
+"""
+        write_fake_tool(self.s, "ffmpeg", bad_ff)
+        conf = os.path.join(self.s, "conf")
+        text = re.sub(r"(?m)^(    video_device =).*$", r"\g<1> OBSBOT Tiny 3 StreamCamera", _read_text(conf))
+        text = re.sub(r"(?m)^(    audio_device =).*$", r"\g<1>", text)
+        with open(conf, "w") as f:
+            f.write(text)
+        r = self._cam("camera")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        flat = " ".join(r.stderr.split())
+        self.assertIn("ERROR 208 [1]: camera: the film ended before its first frame: "
+                      "Selected video size (1600x1200) is not supported by the device.", flat)
+        self.assertEqual(
+            ff_error_reason("[avfoundation @ 0x1] Selected framerate (5.000000) is not supported by the device.\n"
+                            "[avfoundation @ 0x1] Supported modes:\n"),
+            "Selected framerate (5.000000) is not supported by the device.")
+        self.assertEqual(
+            ff_error_reason("[in#0 @ 0x2] Error opening input: Operation not permitted\n"),
+            "Error opening input: Operation not permitted")
 
 
 class TestErrCodes(unittest.TestCase):
@@ -20440,11 +20528,23 @@ CAMERA_APP_FILES: Final[dict[str, tuple[str, int]]] = {
 """, 0o644),
     "Contents/MacOS/NimbieCam": ('#!/bin/dash\nexec /bin/dash "$1"\n', 0o755),
 }
-# the one recipe: 1600x1200 at 5 fps is the camera's sharpest mode, and keeps its sound
-# (README, "Filming the Nimbie")
-CAMERA_INPUT: Final = "-framerate 5 -video_size 1600x1200 -pixel_format uyvy422"
+# Capture input defaults (README, "Filming the Nimbie"): [camera] video_size and framerate
+# pick the camera's mode; pixel format uyvy422 is supported across AVFoundation cameras.
+CAMERA_PIXEL_FORMAT: Final = "uyvy422"
 CAMERA_FILM: Final = "-c:v libx264 -preset ultrafast -crf 20 -pix_fmt yuv420p -c:a aac -b:a 96k"
-CAMERA_STILL_FRAME: Final = 10   # the camera's first frames are dark: a still is the 10th
+CAMERA_STILL_SECONDS: Final = 2   # lets exposure and autofocus settle at any framerate
+
+
+def _camera_input_args(video_size: str, framerate: str) -> str:
+    """ffmpeg's avfoundation input flags from `[camera] video_size` and `framerate`
+    (either may be empty to omit it and let avfoundation pick)."""
+    parts: list[str] = []
+    if framerate:
+        parts += ["-framerate", framerate]
+    if video_size:
+        parts += ["-video_size", video_size]
+    parts += ["-pixel_format", CAMERA_PIXEL_FORMAT]
+    return " ".join(parts)
 
 
 def camera_app() -> str:
@@ -20479,16 +20579,19 @@ def camera_app() -> str:
     return app
 
 
-def camera_job(base: str, video: str, audio: str, seconds: int | None, out: str) -> str:
+def camera_job(base: str, video: str, audio: str, video_size: str, framerate: str,
+               seconds: int | None, out: str) -> str:
     """The dash script NimbieCam.app runs: picks the devices whose names start
-    with VIDEO and AUDIO (empty: no sound) from ffmpeg's list, films into OUT --
-    a still when OUT ends in .jpg, else an mp4 of SECONDS or, without, until
-    <base>.stop exists or this my-nimbie is gone -- and writes ffmpeg's rc into
-    <base>.ended ("none": it never started). A TERM ends the film cleanly; an
-    ffmpeg still running 10 s after it is killed."""
+    with VIDEO and AUDIO (empty: no sound) from ffmpeg's list, captures with
+    VIDEO_SIZE and FRAMERATE (either empty to omit), and films into OUT --
+    a still at CAMERA_STILL_SECONDS in when OUT ends in .jpg, else an mp4 of
+    SECONDS or, without, until <base>.stop exists or this my-nimbie is gone --
+    and writes ffmpeg's rc into <base>.ended ("none": it never started). A TERM
+    ends the film cleanly; an ffmpeg still running 10 s after it is killed."""
     q = shlex.quote
+    inp = _camera_input_args(video_size, framerate)
     if out.endswith(".jpg"):
-        enc = f"-frames:v {CAMERA_STILL_FRAME} -update 1 -q:v 2"
+        enc = f"-ss {CAMERA_STILL_SECONDS} -frames:v 1 -update 1 -q:v 2"
     else:
         enc = CAMERA_FILM + (f" -t {seconds}" if seconds is not None else "")
     return f"""#!/bin/dash
@@ -20532,7 +20635,7 @@ if [ -n "$AUDIO" ]; then
 	fi
 fi
 printf 'devices: video %s audio %s\\n' "$V" "$A"
-"$FF" -nostdin -hide_banner -f avfoundation {CAMERA_INPUT} -i "$V:$A" {enc} -y {q(out)} &
+"$FF" -nostdin -hide_banner -f avfoundation {inp} -i "$V:$A" {enc} -y {q(out)} &
 F=$!
 (
 	# a TERM, not an INT: a background job of a script ignores SIGINT
@@ -20569,6 +20672,35 @@ def ff_start_uptime(log: str) -> float | None:
     names it not yet."""
     m = _FF_START.search(log)
     return float(m.group(1)) if m else None
+
+
+_FF_PREFIX = re.compile(r"^\[[^\]]+ @ 0x[0-9a-fA-F]+\]\s*")
+_FF_AVFOUNDATION = re.compile(r"^\[avfoundation\b[^\]]*\]\s*(.+)$", re.IGNORECASE)
+_FF_MODE_LINE = re.compile(
+    r"^(?:Supported (?:modes|pixel formats):|\d+x\d+@|[a-z0-9_]+$|Overriding selected "
+    r"|Configuration of .* falling back|AVFoundation (?:video|audio) devices:|\[\d+\] )"
+)
+
+
+def ff_error_reason(log: str) -> str | None:
+    """The first line of ffmpeg's LOG that explains why the capture failed
+    (ignoring the `Supported modes:` list that pushes it out of _camera_tail's
+    15-line tail), or None when the log names none."""
+    lines = [ln.strip() for ln in log.replace("\r", "\n").splitlines() if ln.strip()]
+    for ln in lines:
+        if ln.startswith(("no video device whose name starts with ", "no audio device whose name starts with ")):
+            return ln.split("; ffmpeg lists:", 1)[0]
+    for ln in lines:
+        m = _FF_AVFOUNDATION.match(ln)
+        if m:
+            msg_part = m.group(1).strip()
+            if msg_part and not _FF_MODE_LINE.match(msg_part):
+                return msg_part
+    for ln in lines:
+        body = _FF_PREFIX.sub("", ln).strip()
+        if body.startswith(("Error ", "Invalid ", "Unrecognized ", "Option ", "No such ", "Cannot ")):
+            return body
+    return None
 
 
 def _camera_tail(base: str) -> None:
@@ -20634,8 +20766,11 @@ def _camera_wait_frame(base: str, opener: subprocess.Popen[bytes], opened: float
             if now - input_seen > 2:
                 return input_seen, "ffmpeg's log names no start: when its input opened"
         elif os.path.exists(base + ".ended") or opener.poll() is not None:
+            text = _read_text(base + ".log")   # re-read after .ended so the final error line is seen
             _camera_tail(base)
-            err("208", f"camera: the film ended before its first frame (job {base}.job, ended "
+            reason = ff_error_reason(text)
+            why = f": {reason}" if reason else ""
+            err("208", f"camera: the film ended before its first frame{why} (job {base}.job, ended "
                 f"[{_read_text(base + '.ended').strip() or '-'}], open [{opener.poll()}])", rc=1)
         if now - opened > 120:
             _camera_tail(base)
@@ -20667,8 +20802,16 @@ def cmd_camera(config: configparser.ConfigParser, args: argparse.Namespace) -> i
         err("207", f"camera: --seconds {seconds}: a film lasts 1 second or more", rc=2)
     video = config.get("camera", "video_device", fallback="").strip()
     audio = config.get("camera", "audio_device", fallback="").strip()
+    video_size = config.get("camera", "video_size", fallback="").strip()
+    framerate = config.get("camera", "framerate", fallback="").strip()
     if not video:
         err("216", "camera: [camera] video_device is empty: name the camera (`my-nimbie help config`)",
+            rc=2)
+    if video_size and not re.fullmatch(r"[1-9][0-9]*x[1-9][0-9]*", video_size):
+        err("228", f"camera: [camera] video_size {video_size!r}: expected WIDTHxHEIGHT (e.g. 1920x1080) or empty",
+            rc=2)
+    if framerate and not (re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", framerate) and float(framerate) > 0):
+        err("229", f"camera: [camera] framerate {framerate!r}: expected a positive number (e.g. 30) or empty",
             rc=2)
     app = camera_app()
     now = datetime.datetime.now()
@@ -20681,7 +20824,7 @@ def cmd_camera(config: configparser.ConfigParser, args: argparse.Namespace) -> i
     base = f"{base}{'' if n == 1 else f'-{n}'}"
     still = seconds is None and not run
     out = base + (".jpg" if still else ".mp4")
-    _replace_file(base + ".job", camera_job(base, video, audio, seconds, out), 0o755)
+    _replace_file(base + ".job", camera_job(base, video, audio, video_size, framerate, seconds, out), 0o755)
     opened = time.time()
     opener = start_tool("open", "-n", "-W", app, "--args", base + ".job", log=base + ".open")
     rc = 0
@@ -20745,7 +20888,7 @@ Config sections:
   [target_dirs] output directories   (rip_dvd, rip_audiocd, read_dvd)
   [naming]      per-disc name pattern (name_prefix, name, name_postfix)
   [batch]       batch settings        (max_discs, mount_timeout, result_file, ...)
-  [camera]      what `camera` films with (video_device, audio_device: name prefixes)
+  [camera]      what `camera` films with (video_device, audio_device, video_size, framerate)
 
 Variables in [commands] ($VAR or ${{VAR}} syntax):
   $MOUNT_POINT  — disc mount point (from [nimbie] mount_point)
@@ -21148,14 +21291,15 @@ The status_json path can be configured in the config file under [batch] status_j
                         description=f"""\
 Film the Nimbie with the Mac's USB camera, with sound; moves nothing, opens no USB.
 
-  camera                  a still: <base>.jpg (the {CAMERA_STILL_FRAME}th frame; the first are dark)
+  camera                  a still: <base>.jpg ({CAMERA_STILL_SECONDS} s in; lets exposure and autofocus settle)
   camera --seconds N      a film of N seconds: <base>.mp4
   camera -- <command>     a film of <command> run on this terminal, ending 2 s after
                           it; exits with the command's rc. <base>.times says when the
                           film starts and from when to when the command ran in it
 
 <base> is {STATE_DIR_HELP}/films/<YYYY-MM-DD>/<HHMMSS>; beside it .log (ffmpeg's
-output) and .devices (the devices ffmpeg lists). 1600x1200 at 5 fps, H.264 + AAC.
+output) and .devices (the devices ffmpeg lists). Mode from [camera] video_size and
+framerate (default 1600x1200 at 5 fps), H.264 + AAC.
 
 macOS gives the camera only to an app that asks for it, so the film is made by
 {STATE_DIR_HELP}/{CAMERA_APP}, which camera builds and signs ad hoc itself

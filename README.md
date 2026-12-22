@@ -367,12 +367,14 @@ Available variables in commands (`$VAR` or `${VAR}` syntax):
     # result_file = $DATA_BASE_DIR/<user>/my-nimbie/result   (unset: that path)
 ```
 
-**`[camera]`** -- what `camera` films with: the first device whose name starts with the value:
+**`[camera]`** -- what `camera` films with (devices by name prefix, plus capture mode):
 
 ```ini
 [camera]
-    video_device = USB Camera                  # the Logitech: "USB Camera VID:1133 PID:2449"
+    video_device = USB Camera                  # e.g. "OBSBOT Tiny 3 StreamCamera"
     audio_device = Unknown USB Audio Device    # its microphone; empty: no sound
+    video_size = 1600x1200                     # e.g. 1920x1080 for OBSBOT Tiny 3; empty: avfoundation default
+    framerate = 5                              # e.g. 30 for OBSBOT Tiny 3; empty: avfoundation default
 ```
 
 ## State and log files
@@ -593,7 +595,7 @@ nothing and opens no USB, so it can film any other verb:
 
 | Call | Makes |
 |------|-------|
-| `my-nimbie camera` | a still, `<base>.jpg` (the 10th frame: the first are dark) |
+| `my-nimbie camera` | a still, `<base>.jpg` (2 s in: lets exposure and autofocus settle) |
 | `my-nimbie camera --seconds N` | a film of N seconds, `<base>.mp4` |
 | `my-nimbie camera -- <command> [<arg>...]` | a film of the command, run on this terminal and ended 2 s after it; exits with the command's rc |
 
@@ -624,14 +626,19 @@ microphone, so run that one at the Mac or over Screen Sharing.
 camera's index swaps with the USB camera's. So the job lists the devices on every run
 and takes the first whose name starts with `[camera] video_device` and `audio_device`.
 The Logitech 046D:0991 shows up as `USB Camera VID:1133 PID:2449`, and its microphone
-as `Unknown USB Audio Device`. An empty `audio_device` films without sound. A name that
-is not found ends the run with ERROR 208 and prints the list.
+as `Unknown USB Audio Device`; the OBSBOT Tiny 3 shows up as `OBSBOT Tiny 3 StreamCamera`.
+An empty `audio_device` films without sound. A name not found or an unsupported mode ends
+the run with ERROR 208, quoting ffmpeg's own reason line (so a long list of supported modes
+in `.log` never hides it).
 
-**The recipe:** 1600x1200 at 5 fps, `uyvy422`, H.264 (`ultrafast`, CRF 20) and AAC at
-96 kb/s. This is the camera's sharpest mode; 960x720 runs at up to 15 fps. vid-run6
+**The recipe:** capture mode comes from `[camera] video_size` and `framerate` (defaults
+`1600x1200` and `5` for the Logitech; e.g. `1920x1080` and `30` for the OBSBOT Tiny 3;
+leave either empty to omit the flag), `uyvy422`, H.264 (`ultrafast`, CRF 20) and AAC at
+96 kb/s. Stills skip the first 2 s (`-ss 2 -frames:v 1`) so auto-exposure and autofocus
+settle at any framerate. vid-run6
 (2026-12-20 01:58, 200 s, `,archive/hardware-runs-2026-12-20.local/camera/vid-run6.log`)
-gave 999 frames and kept the 16 kHz sound without `-use_wallclock_as_timestamps`. The
-camera has no focus or exposure control: focus is set only by its distance.
+gave 999 frames at 1600x1200 5 fps and kept the 16 kHz sound without
+`-use_wallclock_as_timestamps`.
 
 **Timing:** ffmpeg's log names its input's `start:` in seconds of host uptime. That is
 the earliest stream's start; in vid-run6 the sound's, 0.07 s before the first video
