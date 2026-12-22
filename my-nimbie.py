@@ -5927,26 +5927,28 @@ READER_KILL_S: Final = 10.0   # SIGTERM to the reader's group, then SIGKILL this
 
 def _end_reader(proc: subprocess.Popen[str]) -> None:
     """End the reader PROC's process group (its own session: pgid = its pid):
-    SIGTERM, then SIGKILL READER_KILL_S later while any of the group still runs."""
+    SIGTERM, then SIGKILL READER_KILL_S later while any of the group still runs.
+    On macOS XNU, killpg() returns EPERM (PermissionError) when only a zombie
+    or exiting process remains in the group; treat it like ProcessLookupError."""
     pgid = proc.pid
     dbg(f"_end_reader: SIGTERM to the reader's group {pgid}")
     try:
         os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         return
     deadline = time.monotonic() + READER_KILL_S
     while time.monotonic() < deadline:
         proc.poll()   # reaps the shell: a zombie leader does not count as running
         try:
             os.killpg(pgid, 0)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             dbg(f"_end_reader: the reader's group {pgid} ended after SIGTERM")
             return
         time.sleep(0.1)
     dbg(f"_end_reader: SIGKILL to the reader's group {pgid}: it still ran {READER_KILL_S:g} s after SIGTERM")
     try:
         os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
 
 
@@ -12329,10 +12331,9 @@ class _LoadRun(_MarkerRun):
         child = start_child_case("loaded", *argv)
 
         def end() -> None:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            if child.poll() is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(child.pid, signal.SIGKILL)
             child.wait()
         self.addCleanup(end)
         return child
@@ -16866,10 +16867,9 @@ class TestFrontBin(unittest.TestCase):
         child = start_child_case("stopped", "empty-after-5", "batch", *argv)
 
         def end() -> None:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            if child.poll() is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(child.pid, signal.SIGKILL)
             child.wait()
         self.addCleanup(end)
         return child
@@ -17537,14 +17537,15 @@ class TestReaderInterrupt(unittest.TestCase):
             def gone() -> bool:
                 try:
                     os.killpg(pgid, 0)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     return True
                 return False
             try:
                 self._wait_for(gone, "the reader's group to end", 3.0)
             finally:
                 if not gone():
-                    os.killpg(pgid, signal.SIGKILL)
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(pgid, signal.SIGKILL)
             self.assertEqual(rc, 130, f"{verb}: {out[-1500:]}")
 
     def _run_closed_pipe(self, *verb: str) -> tuple[int, int]:
@@ -17583,14 +17584,15 @@ class TestReaderInterrupt(unittest.TestCase):
         def gone() -> bool:
             try:
                 os.killpg(pgid, 0)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 return True
             return False
         try:
             self._wait_for(gone, "the reader's group to end after SIGPIPE", 5.0)
         finally:
             if not gone():
-                os.killpg(pgid, signal.SIGKILL)
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(pgid, signal.SIGKILL)
 
     def test_d_closed_stdout_pipe_stops_079_sigpipe_and_logs_to_L(self) -> None:
         s = scratch()
@@ -17613,6 +17615,26 @@ class TestReaderInterrupt(unittest.TestCase):
         assert rec is not None
         self.assertEqual((rec.code, rec.letter, rec.nr, rec.verb), ("079", "D", 1, "batch"))
         self.assertTrue(_read_lines(DEFAULT_RESULT_FILE)[-1].endswith("  STOPPED 079"))
+
+    def test_f_end_reader_treats_macos_zombie_eperm_as_ended(self) -> None:
+        # macOS XNU killpg(pgid, 0) returns EPERM when only a zombie/exiting process remains
+        from unittest import mock
+        seen: list[tuple[int, int]] = []
+
+        def fake_killpg(pgid: int, sig: int) -> None:
+            seen.append((pgid, sig))
+            if sig == 0:
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+
+        class _FakeProc:
+            pid = 42424
+
+            def poll(self) -> int:
+                return -15
+
+        with mock.patch.object(os, "killpg", fake_killpg):
+            _end_reader(cast(subprocess.Popen[str], _FakeProc()))
+        self.assertEqual(seen, [(42424, signal.SIGTERM), (42424, 0)])
 
 
 def _landing_case(argv: list[str]) -> None:
@@ -17661,10 +17683,9 @@ class TestStopRequest(_LoadRun):
         child = start_child_case("landing", mode, *argv)
 
         def end() -> None:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            if child.poll() is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(child.pid, signal.SIGKILL)
             child.wait()
         self.addCleanup(end)
         self._wait_place(child)
@@ -17769,10 +17790,9 @@ class TestStopRequest(_LoadRun):
         child = start_child_case("stopped", *argv)
 
         def end() -> None:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            if child.poll() is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(child.pid, signal.SIGKILL)
             child.wait()
         self.addCleanup(end)
         return child
@@ -18490,10 +18510,9 @@ class TestTrayVerbs(_MarkerRun):
                 _real_sleep(0.05)
             os.killpg(child.pid, signal.SIGKILL)
         finally:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            if child.poll() is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(child.pid, signal.SIGKILL)
             child.wait(timeout=30)
         self.assertEqual(marker_view(read_marker()), (7, "LIFT", None, False, "CLOSE", None, None))
         rc, out = self._main(["open-tray"], IdleDev("000000000"))
