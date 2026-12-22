@@ -1927,9 +1927,12 @@ protocol implementation.
 ### Operation manual (the vendor's)
 
 "Operation Manual, Nimbie USB Plus, Model # NB21 Series", version 1.2, February 2012, 28 pages. It is
-for this machine: its part number is `711-NT21-9AC6-1`, the label on the device says
+for this machine: its part number is `711-NT21-9AC6-1`, the label by the LEDs says
 `749-NT21-1P02-1`, and over USB the device calls itself `NT21`. Kept as
 `,archive/nb21-operation-manual-v1.2.local.pdf`, not published (Acronova's copyright).
+
+A second label, at the hopper, says `749-NT11-1P01-2` (read by camera, 2026-12-23 00:41). Probably that
+part was taken over from the older NB11: a guess, stated nowhere read.
 
 #### 2026-12-22 23:41  #FROM:<https://disc.acronova.com/file/2/download.html> (page <https://disc.acronova.com/download/file/2.html>)
 
