@@ -1347,6 +1347,16 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
   status` still read No Media. 40 s later the same command ejected the disc.
 - **Next** (the owner): the front feet go back down, and rims are looked at before a disc goes in.
 
+#### 2026-12-22 19:25 to 19:30  #FROM:two filmed `load` runs (v2.8, no read) with a stack in the hopper, each disc then sent to the front bin by `eject go`; evidence in `,archive/hardware-runs-2026-12-22.local/`
+
+- **Both discs landed at the first PLACE:** `AT+O` after 11.8 s and 11.9 s, then `{1101011xx}`; both
+  mounted, and both `eject go` ended with the disc in the front bin.
+- **The first film with all three wheels, the whole disc and the LEDs in one picture.** The stack stays
+  flat all through PLACE and turns clockwise, by about 76° in the first run; LINK, USB3.0 and READY stay lit.
+- **The sound of a landing repeats:** in the second run the loud knocks came 2.5 s and 7.8 s after
+  PLACE's write, where runs 5 and 6 had them. The first run's sound was filtered away by the camera and
+  shows none of them.
+
 #### 2026-12-20 20:34  #FROM:a filmed `reject go` of M1-391, nine discs in the hopper; evidence in `,archive/hardware-runs-2026-12-20.local/`
 
 - **`REJECT` (`52 03`) with a disc in the gripper drops it below the Nimbie:** `OK`, then `AT+O` after
