@@ -9993,13 +9993,16 @@ class TestCommandHelpDescriptions(unittest.TestCase):
         self.assertIn("--debug", p.epilog or "")
 
     def test_help_and_readme_name_the_problem_disc_checks(self) -> None:
-        # the owner, 2026-12-20: both checks in the README and in my-nimbie --help
-        epilog = build_parser().epilog or ""
-        readme = readme_or_skip(self)
-        for text in (epilog, readme):
+        # the owner, 2026-12-20 & vendor manual, 2026-12-22: all four checks in README and --help
+        epilog = " ".join((build_parser().epilog or "").split())
+        readme_att = " ".join(readme_or_skip(self).split("**ATTENTION: discs that do not fall**", 1)[1]
+                              .split("---", 1)[0].split())
+        for text in (epilog, readme_att):
             self.assertIn("in front of each of the three", text)
             self.assertIn("Feel the rims of your discs", text)
             self.assertIn("one at a time", text)
+            self.assertIn("Loosen the discs from each other before filling the hopper", text)
+            self.assertIn("do not mix brands", text)
 
 
 
@@ -21016,6 +21019,9 @@ ATTENTION -- DISCS THAT DO NOT FALL (look before you fill the hopper):
      load such discs one at a time.
   2. Feel the rims of your discs. Rough or uneven, not smooth: likely
      problem discs too. Try 1 disc first, then 2, then the full hopper.
+  3. Loosen the discs from each other before filling the hopper (stuck
+     discs can drop two at once).
+  4. Load one brand and type at a time — do not mix brands in the hopper.
 
 EXAMPLES:
   my-nimbie load                          Load next disc from hopper

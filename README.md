@@ -186,9 +186,10 @@ Look before you fill the hopper:
    there: a problem disc that does not fall easily; load such discs one at a time.
 2. Feel the rims of your discs. Rough or uneven, not smooth: likely problem discs too. Try 1
    disc first, then 2, then the full hopper.
+3. Loosen the discs from each other before filling the hopper (stuck discs can drop two at once).
+4. Load one brand and type at a time — do not mix brands in the hopper.
 
-The vendor's manual says the same of the first disc, and to loosen the discs from each other:
-[Operation manual](#operation-manual-the-vendors).
+See also the vendor's [Operation manual](#operation-manual-the-vendors).
 
 ---
 
