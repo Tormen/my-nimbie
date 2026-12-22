@@ -187,6 +187,9 @@ Look before you fill the hopper:
 2. Feel the rims of your discs. Rough or uneven, not smooth: likely problem discs too. Try 1
    disc first, then 2, then the full hopper.
 
+The vendor's manual says the same of the first disc, and to loosen the discs from each other:
+[Operation manual](#operation-manual-the-vendors).
+
 ---
 
 ## Commands
@@ -1919,6 +1922,36 @@ Adds a state machine layer with polling (no hardcoded sleeps), multi-device supp
 via USB port path identification, pure state machine variant, hierarchical states,
 and comprehensive error recovery. This was the primary reference for my-nimbie's USB
 protocol implementation.
+
+### Operation manual (the vendor's)
+
+"Operation Manual, Nimbie USB Plus, Model # NB21 Series", version 1.2, February 2012, 28 pages. It is
+for this machine: its part number is `711-NT21-9AC6-1`, the label on the device says
+`749-NT21-1P02-1`, and over USB the device calls itself `NT21`. Kept as
+`,archive/nb21-operation-manual-v1.2.local.pdf`, not published (Acronova's copyright).
+
+#### 2026-12-22 23:41  #FROM:<https://disc.acronova.com/file/2/download.html> (page <https://disc.acronova.com/download/file/2.html>)
+
+- **Filling the hopper:** one disc first, firmly on the three wheels (its drawing: one at the back,
+  two towards the front), then the others on top, little by little. More discs may be added while
+  a job runs, as long as the hopper is not empty yet.
+- **A disc stuck in the hopper:** check that it is a standard 120 mm disc, and that the discs lie
+  level.
+- **Two discs dropping at once:** the same two checks, and loosen the discs from each other before
+  use; one brand and type at a time, never mixed.
+- **Rejected discs:** 5 fit below the machine without its legs, 30 with them. It stops when they
+  cannot get out.
+- **An error on the LEDs:** take all discs out of the hopper, look for one stuck inside; then off,
+  30 seconds, on. To switch it off, the USB cable is unplugged first.
+- **Place and care:** level, standing firmly on its legs, 6 to 30 degrees C, never moved while it is
+  on. Cleaned with a damp lint-free cloth, unplugged.
+- **LEDs:** its table is the one on the device's label (above).
+- **Not in it:** how to adjust or service the three wheels, error codes, USB commands. The product's
+  web pages do not say either; an SDK is given on request only (<https://disc.acronova.com/sdk/form.html>,
+  not asked).
+
+What follows from it: the owner's way since 2026-12-20, the first disc pressed down in front of each
+wheel, is the vendor's own. Books under single feet, tried on 2026-12-20, are against it.
 
 ### BS Utility (Windows)
 
