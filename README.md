@@ -1107,6 +1107,13 @@ disc.
 
 ### Observations with an empty machine
 
+#### 2026-12-22, switched on with discs in the hopper  #FROM:the owner at the machine; a still and `my-nimbie status` at 17:59
+
+- **The cam wheels did not turn**, and the discs stayed in the hopper (seen by the owner, not
+  filmed; seen once).
+- Afterwards: ERROR dark, LINK, USB3.0 and READY lit; `status` reads disc available, none in the
+  tray, none lifted, tray closed; the drive holds no disc.
+
 #### Per safe command: what moves when (hopper, tray and gripper empty)
 
 Summary of the filmed runs below. Nothing in the loader moves for any of them; the
