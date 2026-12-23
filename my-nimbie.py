@@ -19177,6 +19177,8 @@ class TestFailedRead(unittest.TestCase):
         write_fake_tool(s, "reader", _FAKE_TOOLS["reader"] + self.WRITES + "exit 2\n")
         for verb in self.VERBS:
             empty_out(s)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(MARKER_FILE)   # the previous verb's stop 136 kept its HAND marker; this one starts on a clear machine
             _, out = self.answered("mounted", "accept", *verb, "--pause-on-err")   # the case's eject then stops 136
             self.assertNotIn(f"ERROR {self.CODES[verb[0]]} ", out, verb)
             self.assertIn("    my-nimbie accept   — accept the disc if its folder passes the read check "
