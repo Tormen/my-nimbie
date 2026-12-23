@@ -1910,6 +1910,9 @@ Access via: `my-nimbie reset --diagnostics` or `my-nimbie -V status`
 
 ## Reference Implementations
 
+The web pages read for this README are kept as PDFs in `,archive/web/`, each with its address and the day it
+was saved; they are not published, the texts being other people's.
+
 This project was informed by two reference implementations:
 
 ### nimbie-py (original)
