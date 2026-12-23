@@ -1357,6 +1357,18 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
   status` still read No Media. 40 s later the same command ejected the disc.
 - **Next** (the owner): the front feet go back down, and rims are looked at before a disc goes in.
 
+#### 2026-12-23 06:37  #FROM:every sector of the 192 copies made so far, looked at read-only (949 film files, 700 GB)
+
+- **One copy that had counted as successful has a hole:** disc 351, copied before `-r a`. The last 31375
+  sectors (64 MB) of its fifth and last title are zeros, about 3.5 of its 48 m 45 s. It has to be read again.
+- **All others are whole,** but for the two reads that had failed (M1-391, M1-394): no hole, and each title
+  reaches the last sector its own scene table names (`VTS_C_ADT` in the title's `.IFO`).
+- **Zeros alone are no hole:** 140 of the copies come from a DVD recorder, which puts its own tables
+  (`DVDVIDEO-` headers) between the film's sectors, padded with runs of up to 29 zero sectors: at the start of the
+  film, and in the three later files looked into, once or twice per file of 1 GB. `dvdbackup` leaves out far more
+  at once: its holes were 512 sectors and longer. So a hole is a run of 32 zero sectors or more, or a shorter
+  one with no such table within 64 sectors.
+
 #### 2026-12-22 19:25 to 19:30  #FROM:two filmed `load` runs (v2.8, no read) with a stack in the hopper, each disc then sent to the front bin by `eject go`; evidence in `,archive/hardware-runs-2026-12-22.local/`
 
 - **Both discs landed at the first PLACE:** `AT+O` after 11.8 s and 11.9 s, then `{1101011xx}`; both
@@ -1390,7 +1402,8 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
   many, the default). On the cut image the default printed `Error reading VTS_02_1.VOB at block 1281`
   and more such lines, wrote 2815 sectors of zeros, gave every file its full size and exited 0.
   `-r a` printed the first line and `aborting`, and exited 255.
-- **Such a gap shows afterwards:** every sector of a `.VOB` starts with `00 00 01 BA`. M1-381 has none
+- **Such a gap shows afterwards:** every sector of a `.VOB` starts with `00 00 01 BA`. (Not on a disc from a DVD
+  recorder: see 2026-12-23.) M1-381 has none
   without it in 1,411,033 sectors; the cut image's copy had the 2815 of zeros.
 
 #### 2026-12-20 15:24  #FROM:run 14, a filmed `batch readdvd` with 18 discs (M1-373 to M1-390) in the hopper; evidence in `,archive/hardware-runs-2026-12-20.local/`
