@@ -830,6 +830,12 @@ open tray (else G, ERROR 162, a HAND marker).
 
 ### A disc that hangs in the hopper
 
+**Why, as the owner concludes (2026-12-23): rough rims.** Such discs do not slide smoothly through
+the black ring below the white wheels: some hang there, others pass but nearly hang. No test has
+proven it yet: a rough and a smooth disc have not been compared under the same conditions. Acronova
+and another owner name two more causes: discs that are not standard size, very thin or very thick,
+and discs that stick together ([Other sources on jams](#other-sources-on-jams)).
+
 `AT+S00` to PLACE means the disc did not reach the tray: every time this was filmed, it
 hung on a cam wheel or on the black ring below the wheels. What brings it down:
 
@@ -1961,6 +1967,34 @@ part was taken over from the older NB11: a guess, stated nowhere read.
 
 What follows from it: the owner's way since 2026-12-20, the first disc pressed down in front of each
 wheel, is the vendor's own. Books under single feet, tried on 2026-12-20, are against it.
+
+### Other sources on jams
+
+#### 2026-12-23 01:58  #FROM:<https://nuxx.net/blog/2016/01/17/>
+
+An owner of the same model (NB21-DVD) who read 1241 CD albums with it, in 2016:
+
+- It jammed now and then. Two causes as they saw it: discs sticking together, better when they are laid
+  in gently; and very thin or very thick discs, which often failed to load and were read by hand.
+- A disc one drive could not read without errors was often fine in another drive.
+
+#### 2026-12-23 01:58  #FROM:<https://github.com/benroeder/nimbiestatemachine>
+
+- Its page says nothing about hanging or double-loaded discs.
+
+#### 2026-12-23 01:45  #FROM:<https://web.archive.org/web/2013/http://www.acronova.com/kb/>
+
+Acronova's old knowledge base, as the Internet Archive kept it. Many of its pages were not kept, among
+them the lists for the Nimbie USB and the Nimbie USB Plus.
+
+- **Several discs at once, not unloading, or jammed** (its article 20): discs a little larger or smaller
+  than standard, so try another brand; or sticky discs, so loosen them first or leave them out.
+- **Many failed discs** (30): the quality of the discs (brand and batch), a drive lens near its end, or
+  discs lying upside down.
+- **No LED, the fan runs** (24): no power to the main board, or a damaged one.
+- **On, but not found by the computer** (34): the USB cable or port. The loader found but not the drive:
+  restart both, else the board between USB and the drive is defective.
+- Nothing about the three wheels, the black ring or the rims of the discs.
 
 ### BS Utility (Windows)
 
