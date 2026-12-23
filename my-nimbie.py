@@ -609,7 +609,7 @@ _my-nimbie() {
                         '--padding[Zero-padding width for index]:n:'
                         '--pause-on-err[Pause on command error, keep disc in drive]'
                         '--use-loaded[Process disc already in drive as first disc]'
-                        '--read-limit[End a read after N minutes]:minutes:'
+                        '--read-limit[End a read after N minutes standing still (<10 MB/min)]:minutes:'
                         '1:flavor:->flavor'
                     )
                     if [[ $line[1] == batch ]]; then
@@ -3712,8 +3712,9 @@ def generate_example_config():
     # in the drive, as the drive may be the cause (1 = at the first, 0 = never).
     stop_after_failures = 3     # default: 3
 
-    # Minutes a readdvd may take for one disc, about 3 times what a good one needs;
-    # then the read is ended and the disc counts as unreadable (0 = no limit).
+    # Minutes a readdvd may stand still in all (<10 MB/min) across one disc;
+    # then the read is ended and the disc counts as unreadable.
+    # A slow steady read is waited out (0 = no limit).
     read_limit = 15             # default: 15
 
     # Seconds to wait after loading before checking if disc mounted
@@ -6031,6 +6032,13 @@ class _ProgressMonitor:
             print(f"\r{text:<{self._drawn}}" if self._drawn else text)
             self._drawn = 0
 
+    def print_notice(self, text: str) -> None:
+        """Print a status line (already indented, e.g. Slow disc) over the
+        progress line without adding extra indentation."""
+        with self._screen:
+            print(f"\r{text:<{self._drawn}}" if self._drawn else text, flush=True)
+            self._drawn = 0
+
     def start(self) -> None:
         if self.source_size <= 0:
             return
@@ -6123,33 +6131,127 @@ def _end_reader(proc: subprocess.Popen[str]) -> None:
         pass
 
 
-READER_TOO_LONG: Final = 124   # run_command's rc for a read its limit ended, as timeout(1) has it
+READER_TOO_LONG: Final = 124   # run_command's rc for a read its still-time limit ended, as timeout(1) has it
+STILL_WINDOW_S: Final = 60.0            # one minute: each window checks whether output grew by STILL_MIN_BYTES
+STILL_MIN_BYTES: Final = 10 * 1048576   # 10 MB (as _format_size counts MB): less in a minute = stood still
+SLOW_NOTICE_S: Final = 120.0            # ~2 min into a read: if pace puts its end past SLOW_PACE_S, say so once
+SLOW_PACE_S: Final = 15 * 60.0          # 15 min: projected total time past this prints the Slow disc line once
 
 
 def read_limit(config: configparser.ConfigParser, args: argparse.Namespace) -> float:
-    """Minutes one disc's read may take, 0 for no limit: --read-limit, else
-    read_limit when the flavor is readdvd (an encode takes far longer)."""
+    """Minutes one disc's read may stand still in all (<10 MB/min), 0 for no
+    limit: --read-limit, else read_limit when the flavor is readdvd (an encode
+    writes slower and has no limit by default)."""
     if args.read_limit is not None:
         return args.read_limit
     flavor = args.flavor or config.get("commands", "on_load_default", fallback="")
     return config.getfloat("batch", "read_limit") if flavor == "readdvd" else 0.0
 
 
-def read_failure(rc: int, limit_min: float) -> str:
+def stall_reason(limit_min: float, copied: int, source_size: int) -> str:
+    """Why a read that stood still for LIMIT_MIN minutes in all was ended."""
+    where = (f"at {_format_size(copied)} of {_format_size(source_size)}"
+             if source_size > 0 else f"at {_format_size(copied)}")
+    return f"stood still for {limit_min:g} min in all ({where})"
+
+
+def read_failure(rc: int, limit_min: float, dir_name: str = "", source_size: int = 0) -> str:
     """Why a read that ended with RC under LIMIT_MIN failed."""
-    return f"not read within {limit_min:g} min" if rc == READER_TOO_LONG else f"the reader exited {rc}"
+    if rc == READER_TOO_LONG:
+        copied = _get_dir_size(dir_name) if dir_name else 0
+        return stall_reason(limit_min, copied, source_size)
+    return f"the reader exited {rc}"
 
 
-def _reader_watchdog(proc: subprocess.Popen[str], limit_min: float, too_long: threading.Event) -> None:
+class _ReadPace:
+    """Tracks a running read's output growth to tell a slow steady read from
+    one that stands still.
+
+    Every STILL_WINDOW_S (1 min; scaled proportionally when a short test sets
+    limit_min < 1): if output grew by less than STILL_MIN_BYTES (10 MB), that
+    window adds to still_s. Once still_s reaches limit_min * 60, `stalled` is
+    True and `reason` is stall_reason(...).
+
+    Once, after SLOW_NOTICE_S (~2 min) on a moving read whose pace puts the
+    disc's end past SLOW_PACE_S (15 min), tick() returns the Slow disc line."""
+
+    def __init__(self, limit_min: float, source_size: int, start_now: float,
+                 *, window_s: float | None = None, min_bytes: int | None = None,
+                 slow_notice_s: float | None = None, slow_pace_s: float | None = None) -> None:
+        w = STILL_WINDOW_S if window_s is None else window_s
+        b = STILL_MIN_BYTES if min_bytes is None else min_bytes
+        self.slow_notice_s = SLOW_NOTICE_S if slow_notice_s is None else slow_notice_s
+        self.slow_pace_s = SLOW_PACE_S if slow_pace_s is None else slow_pace_s
+        self.limit_min = limit_min
+        self.limit_s = limit_min * 60.0
+        self.source_size = source_size
+        self.start = start_now
+        if 0 < self.limit_s < w:
+            ratio = self.limit_s / w
+            self.window_s = self.limit_s
+            self.min_bytes = max(1, int(b * ratio))
+        else:
+            self.window_s = w
+            self.min_bytes = b
+        self.window_start = start_now
+        self.window_bytes = 0
+        self.still_s = 0.0
+        self.slow_noticed = False
+        self.stalled = False
+        self.reason = ""
+
+    def tick(self, now: float, copied: int) -> str | None:
+        """Advance to NOW with COPIED bytes in target_dir. Returns the Slow
+        disc line (at most once) when due, else None; sets `stalled` and
+        `reason` when accumulated still time reaches `limit_s`."""
+        if self.limit_s > 0 and not self.stalled:
+            dt = now - self.window_start
+            if dt >= self.window_s:
+                if copied - self.window_bytes < self.min_bytes:
+                    self.still_s += dt
+                self.window_start = now
+                self.window_bytes = copied
+                if self.still_s >= self.limit_s:
+                    self.stalled = True
+                    self.reason = stall_reason(self.limit_min, copied, self.source_size)
+        elapsed = now - self.start
+        min_rate = self.min_bytes / self.window_s
+        if (not self.slow_noticed and not self.stalled and self.still_s == 0
+                and elapsed >= self.slow_notice_s and copied > 0 and self.source_size > 0):
+            rate = copied / elapsed
+            if rate >= min_rate:
+                est_s = self.source_size / rate
+                if est_s > self.slow_pace_s:
+                    self.slow_noticed = True
+                    mb_s = rate / 1048576.0
+                    est_min = max(1, round(est_s / 60.0))
+                    return f"  Slow disc: {mb_s:.1f} MB/s, about {est_min} min for this one; it is read to its end."
+        return None
+
+
+def _reader_watchdog(proc: subprocess.Popen[str], limit_min: float, too_long: threading.Event,
+                     dir_name: str = "", source_size: int = 0,
+                     monitor: _ProgressMonitor | None = None) -> None:
     """The one owner of the reader kill: while PROC runs, polls `interrupted`
-    every READER_POLL_S; once it is set, or LIMIT_MIN minutes have passed (0: no
-    limit; sets TOO_LONG), ends the reader's group (_end_reader)."""
-    start = time.monotonic()
+    every READER_POLL_S and tracks output growth in DIR_NAME via _ReadPace.
+    Prints the one-time Slow disc notice when pace puts the end past 15 min,
+    and ends the reader's group (_end_reader) once `interrupted` is set or
+    accumulated still time reaches LIMIT_MIN minutes (0: no limit)."""
+    pace = _ReadPace(limit_min, source_size, time.monotonic())
     while proc.poll() is None:
-        if not interrupted and 0 < limit_min * 60 <= time.monotonic() - start:
-            too_long.set()
-            warn(f"\n  The read has run for {limit_min:g} min: it is ended (a drive busy with a bad spot can take "
-                 f"2 more)")
+        if not interrupted:
+            copied = _get_dir_size(dir_name) if dir_name else 0
+            notice = pace.tick(time.monotonic(), copied)
+            if notice is not None:
+                dbg(f"_reader_watchdog: {notice.strip()}")
+                if monitor is not None:
+                    monitor.print_notice(notice)
+                else:
+                    msg(notice)
+            if pace.stalled:
+                too_long.set()
+                dbg(f"_reader_watchdog: {pace.reason}")
+                warn(f"\n  The read {pace.reason}: it is ended (a drive busy with a bad spot can take 2 more)")
         if interrupted or too_long.is_set():
             _end_reader(proc)
             return
@@ -6159,7 +6261,8 @@ def _reader_watchdog(proc: subprocess.Popen[str], limit_min: float, too_long: th
 def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: str, dir_name: str,
                 status: BatchStatus | None=None, limit_min: float=0.0) -> tuple[int, float]:
     """Run a shell command with variable expansion. Returns (exit_code, elapsed_secs);
-    the exit code is READER_TOO_LONG when it was ended after LIMIT_MIN minutes (0: no limit).
+    the exit code is READER_TOO_LONG when it was ended after standing still for
+    LIMIT_MIN minutes in all (0: no limit).
 
     Streams output to the user in real time. A dvdbackup gets the flags a
     reliable read needs (_ensure_dvdbackup_flags).
@@ -6202,7 +6305,8 @@ def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: s
         assert proc.stdout is not None  # stdout=PIPE
         dbg(f"run_command: reader pid {proc.pid}, its own session and group {proc.pid}")
         too_long = threading.Event()
-        watchdog = threading.Thread(target=_reader_watchdog, args=(proc, limit_min, too_long),
+        watchdog = threading.Thread(target=_reader_watchdog,
+                                    args=(proc, limit_min, too_long, dir_name, source_size, monitor),
                                     name="reader-watchdog", daemon=True)
         watchdog.start()
         # Track subprocess globally so signal_handler and cancel can kill it
@@ -8502,7 +8606,8 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
                 rc = 2
                 verify_fail_reason = reason
         if rc != 0:   # a failed read is never rejected: the disc stays in the drive
-            stop("148", "the read", Place("D"), (verify_fail_reason or read_failure(rc, limit)) + answered)
+            stop("148", "the read", Place("D"),
+                 (verify_fail_reason or read_failure(rc, limit, dir_name, source_size)) + answered)
 
         index_val = disc_nr + (effective_offset or 0)
         status.at_nr = index_val
@@ -8699,7 +8804,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             below = f"; a pause after every {lower_holds}, to empty it; it must be empty now" if lower_holds > 0 else ""
             msg(f"  Below:      a disc that cannot be read drops there{below}")
         if limit > 0:
-            msg(f"  Read limit: {limit:g} min a disc; one that takes longer counts as unreadable")
+            msg(f"  Read limit: {limit:g} min standing still in all (<10 MB/min); a slow steady read runs to its end")
         msg(f"  Status:     {STATUS_FILE}")
         msg(f"  Live query: kill -USR1 {os.getpid()}")
 
@@ -8880,7 +8985,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                     rc = 2
                     verify_fail_reason = reason
             if rc != 0:
-                why = verify_fail_reason or read_failure(rc, limit)
+                why = verify_fail_reason or read_failure(rc, limit, dir_name, source_size)
                 trouble = not_the_disc(rc, target_dir, dir_name, source_size)
                 failed.append(index_val)
                 if answered or trouble or 0 < stop_at <= len(failed):
@@ -17557,17 +17662,17 @@ echo 'padding 255 blocks'
         self.assertLess(_real_monotonic() - t0, 60)
         self.assertEqual(rc, 0, out[-1500:])
         self.assertEqual(self._drops(), ["front 1", "below 2", "front 3", "front 4", "front 5"], out[-1500:])
-        self.assertIn("  Read limit: 0.02 min a disc; one that takes longer counts as unreadable\n", out)
-        self.assertIn("The read has run for 0.02 min: it is ended", out)
-        self.assertIn("Disc #2 cannot be read: not read within 0.02 min\n", out)
-        self.assertTrue(any("not read within 0.02 min" in x for x in _read_lines(DEFAULT_RESULT_FILE)))
+        self.assertIn("  Read limit: 0.02 min standing still in all (<10 MB/min); a slow steady read runs to its end\n", out)
+        self.assertIn("The read stood still for 0.02 min in all (", out)
+        self.assertIn("Disc #2 cannot be read: stood still for 0.02 min in all (", out)
+        self.assertTrue(any("stood still for 0.02 min in all (" in x for x in _read_lines(DEFAULT_RESULT_FILE)))
 
     def test_n_next_past_the_limit_keeps_the_disc_in_the_drive(self) -> None:
         self._ready("1", self.SLOW)
         rc, out = TestStop._child("normal", "next", "--read-limit", "0.02")   # pyright: ignore[reportPrivateUsage]
         self.assertEqual(rc, 1, out[-1500:])
         self.assertEqual(self._drops(), [], out[-1500:])
-        self.assertIn("not read within 0.02 min", out)
+        self.assertIn("stood still for 0.02 min in all (", out)
 
     def test_o_the_limit_is_15_minutes_for_a_readdvd_and_none_for_an_encode(self) -> None:
         import contextlib, io
@@ -17577,6 +17682,139 @@ echo 'padding 255 blocks'
                                              (None, "readdvd", None, 15), ("readdvd", "", 0.0, 0), ("ripdvd", "", 90.0, 90)):
             cfg.set("commands", "on_load_default", default)
             self.assertEqual(read_limit(cfg, argparse.Namespace(flavor=flavor, read_limit=given)), want, (flavor, default, given))
+
+    def test_p_slow_steady_read_past_limit_is_not_ended_and_disc_is_accepted(self) -> None:
+        # disc 418 (2026-12-23): steady 159 MB/min (~2.65 MB/s) past the limit is waited out and accepted
+        # (fails on v2.8's wall-clock rule, which killed the read at 0.02 min = 1.2 s)
+        steady = _FAKE_TOOLS["reader"] + """[ -n "$2" ] || exit 0
+if [ "$1" = 1 ]; then
+    i=0
+    while [ "$i" -lt 6 ]; do
+        head -c 1048576 /dev/zero > "$2/part_$i"
+        sleep 0.4
+        i=$((i + 1))
+    done
+else
+    echo x > "$2/x"
+fi
+"""
+        rc, out = self._batch("", "--read-limit", "0.02", reader=steady)
+        self.assertEqual(rc, 0, out[-1500:])
+        self.assertEqual(self._drops(), ["front 1", "front 2", "front 3", "front 4", "front 5"], out[-1500:])
+        self.assertNotIn("stood still for", out)
+
+    def test_q_read_pace_disc_418_disc_394_multi_piece_stall_and_slow_notice(self) -> None:
+        from unittest import mock
+        import contextlib, io
+
+        # 1. Disc 418: steady 159 MB/min for 24 min on 3.7 GB -> never stalls; Slow disc line printed ONCE
+        size_37 = int(3.7 * 1073741824)
+        pace_418 = _ReadPace(15.0, size_37, 0.0)
+        notices: list[str] = []
+        for minute in range(1, 25):
+            note = pace_418.tick(minute * 60.0, minute * 159 * 1048576)
+            if note is not None:
+                notices.append(note)
+        self.assertFalse(pace_418.stalled)
+        self.assertEqual(notices, ["  Slow disc: 2.6 MB/s, about 24 min for this one; it is read to its end."])
+
+        # 2. Disc 394: 2.1 GB in 4 min, then 0 MB/min for 15 min -> no Slow disc line, stalls at 15 min still
+        pace_394 = _ReadPace(15.0, size_37, 0.0)
+        copied_21 = int(2.1 * 1073741824)
+        notices_394: list[str] = []
+        for minute in range(1, 5):
+            n = pace_394.tick(minute * 60.0, int(copied_21 * minute / 4))
+            if n is not None:
+                notices_394.append(n)
+        for minute in range(5, 20):
+            n = pace_394.tick(minute * 60.0, copied_21)
+            if n is not None:
+                notices_394.append(n)
+            if minute < 19:
+                self.assertFalse(pace_394.stalled, f"stalled early at minute {minute}")
+        self.assertEqual(notices_394, [])
+        self.assertTrue(pace_394.stalled)
+        self.assertEqual(pace_394.reason, "stood still for 15 min in all (at 2.1 GB of 3.7 GB)")
+
+        # 3. Multi-piece stall with progress between: 6 still + 1 progress + 5 still + 1 progress + 4 still = 15 still
+        # (wall time reaches 17 min; v2.8 would have killed at wall time 15 min when still time was only 13 min)
+        pace_mp = _ReadPace(15.0, size_37, 0.0)
+        copied = 0
+        t = 0.0
+        for still_chunk, progress_after in ((6, True), (5, True), (4, False)):
+            for _ in range(still_chunk):
+                t += 60.0
+                pace_mp.tick(t, copied)
+                if pace_mp.still_s < 15 * 60.0:
+                    self.assertFalse(pace_mp.stalled)
+            if progress_after:
+                t += 60.0
+                copied += 400 * 1048576
+                pace_mp.tick(t, copied)
+                self.assertFalse(pace_mp.stalled)
+        self.assertEqual(t, 17 * 60.0)
+        self.assertTrue(pace_mp.stalled)
+        self.assertIn("stood still for 15 min in all (", pace_mp.reason)
+
+        def _mount_37(_m: str) -> int:
+            return size_37
+
+        # 4. Real run_command subprocess: multi-piece stall with progress between ends when pieces add up to limit
+        s = new_scratch()
+        out_dir = os.path.join(s, "out", "mp")
+        mp_reader = write_fake_tool(s, "mp_reader", """sleep 0.28
+head -c 32768 /dev/zero > "$1/a"
+sleep 0.28
+head -c 32768 /dev/zero > "$1/b"
+sleep 5
+""")
+        buf = io.StringIO()
+        with mock.patch.multiple(sys.modules[__name__], STILL_WINDOW_S=0.2, STILL_MIN_BYTES=8192,
+                                 READER_POLL_S=0.05, _get_mount_size=_mount_37), \
+                contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc, elapsed = run_command(f'{mp_reader} "$DIR_NAME"', os.path.join(s, "mnt"), 1,
+                                      os.path.join(s, "out"), out_dir, limit_min=0.01)
+        self.assertEqual(rc, READER_TOO_LONG, buf.getvalue())
+        self.assertGreater(elapsed, 0.7, buf.getvalue())
+        self.assertIn("stood still for 0.01 min in all (", buf.getvalue())
+
+        # 5. Real run_command subprocess: Slow disc line prints once and read completes rc 0
+        s = new_scratch()
+        out_dir = os.path.join(s, "out", "slow")
+        slow_reader = write_fake_tool(s, "slow_reader", """i=0
+while [ "$i" -lt 4 ]; do
+    head -c 65536 /dev/zero > "$1/c$i"
+    sleep 0.15
+    i=$((i + 1))
+done
+""")
+        buf = io.StringIO()
+        with mock.patch.multiple(sys.modules[__name__], STILL_WINDOW_S=0.2, STILL_MIN_BYTES=1024,
+                                 SLOW_NOTICE_S=0.2, SLOW_PACE_S=0.5, READER_POLL_S=0.05,
+                                 _get_mount_size=_mount_37), \
+                contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc, _ = run_command(f'{slow_reader} "$DIR_NAME"', os.path.join(s, "mnt"), 1,
+                                os.path.join(s, "out"), out_dir, limit_min=15.0)
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertEqual(buf.getvalue().count("  Slow disc:"), 1, buf.getvalue())
+        self.assertIn("it is read to its end.", buf.getvalue())
+
+    def test_r_read_limit_docs_help_config_and_completion_say_still_time(self) -> None:
+        # README, --help (next & batch), --create-config comment, and completion all say the still-time rule
+        import inspect
+        sub = subcommand_parsers(build_parser())
+        for verb in ("next", "batch"):
+            h = " ".join(sub[verb].format_help().split())
+            self.assertIn("standing still in all (<10 MB/min)", h, verb)
+            self.assertIn("slow steady read is waited out", h, verb)
+        cfg_text = " ".join(generate_example_config().split())
+        self.assertIn("stand still in all (<10 MB/min)", cfg_text)
+        self.assertIn("slow steady read is waited out", cfg_text)
+        self.assertIn("standing still (<10 MB/min)", inspect.getsource(_install_zsh_completions))
+        readme = " ".join(readme_or_skip(self).split())
+        self.assertIn("A slow read is waited out; only one that stands still is ended.", readme)
+        self.assertIn("standing still in all (<10 MB/min)", readme)
+        self.assertIn("moved less than 10 MB", readme)
 
 class TestExistingTarget(unittest.TestCase):
     """An existing target folder stops the run with the disc in the drive (D): v2.3
@@ -21854,7 +22092,8 @@ Per-disc directory naming:
     next_parser.add_argument("--padding", metavar="N", type=int,
                              help="zero-padding width for {INDEX} (default: 3, e.g. 3 → \"001\")")
     next_parser.add_argument("--read-limit", metavar="MIN", type=float,
-                              help="end a read after MIN minutes: the disc counts as unreadable (0 = no limit; "
+                              help="end a read after MIN minutes standing still in all (<10 MB/min): the disc counts "
+                              "as unreadable; a slow steady read is waited out (0 = no limit; "
                               "default: config read_limit for readdvd, no limit for other flavors)")
     next_parser.add_argument("--pause-on-err", action="store_true",
                              help="pause on command error (keep disc in drive, wait for user)")
@@ -21876,7 +22115,7 @@ Batch-process discs from the Nimbie hopper.
 
 Loads a disc and runs the configured command. A disc it read (exit 0, the
 copy complete) goes to the front bin; one that does not mount, cannot be
-read or takes longer than the read limit drops below the Nimbie, recorded
+read or stands still past the read limit drops below the Nimbie, recorded
 FAILED, its folder renamed to <folder>.FAILED (under --pause-on-err it waits
 for accept, retry or stop first). Repeats until the hopper is empty or max_discs is reached; stops,
 the disc in the drive, at stop_after_failures unreadable discs in a row, or
@@ -21915,7 +22154,8 @@ Progress is tracked in """ + STATE_DIR_HELP + """/status and can be queried:
     batch_parser.add_argument("--padding", metavar="N", type=int,
                               help="zero-padding width for {INDEX} (default: 3, e.g. 3 → \"001\")")
     batch_parser.add_argument("--read-limit", metavar="MIN", type=float,
-                              help="end a read after MIN minutes: the disc counts as unreadable (0 = no limit; "
+                              help="end a read after MIN minutes standing still in all (<10 MB/min): the disc counts "
+                              "as unreadable; a slow steady read is waited out (0 = no limit; "
                               "default: config read_limit for readdvd, no limit for other flavors)")
     batch_parser.add_argument("--pause-on-err", action="store_true",
                               help="pause batch on command error (keep disc in drive, wait for user)")

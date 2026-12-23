@@ -241,7 +241,7 @@ See also the vendor's [Operation manual](#operation-manual-the-vendors).
 | `--padding N` | Zero-padding width for `{INDEX}` (default: 3) |
 | `--pause-on-err` | On command error, keep disc in drive, wait for user action |
 | `--use-loaded` | Process a disc already in the drive (skip loading from hopper) |
-| `--read-limit MIN` | End a read after MIN minutes: the disc counts as unreadable (0 = no limit; default: `read_limit`, 15, for `readdvd`, no limit for other flavors) |
+| `--read-limit MIN` | End a read after MIN minutes standing still in all (<10 MB/min): the disc counts as unreadable; a slow steady read is waited out (0 = no limit; default: `read_limit`, 15, for `readdvd`, no limit for other flavors) |
 | `--max N` | Max discs to process (batch only, 0 = unlimited) |
 | `--front-bin N` | Pause after every N discs until the front bin is emptied (batch only, 0 = never; default: `front_bin_capacity`, 25) |
 | `--lower-bin N` | Pause after every N unreadable discs until the space below the Nimbie is emptied (batch only, 0 = never; default: `lower_bin_capacity`, 15) |
@@ -364,7 +364,7 @@ Available variables in commands (`$VAR` or `${VAR}` syntax):
     front_bin_capacity = 25     # discs the front bin holds: the batch pauses to have it emptied; 0 = never
     lower_bin_capacity = 15     # the same for the space below the Nimbie, where unreadable discs drop
     stop_after_failures = 3     # unreadable discs in a row at which a batch stops; 0 = never
-    read_limit = 15             # minutes a readdvd may take for one disc; 0 = no limit
+    read_limit = 15             # minutes a readdvd may stand still in all (<10 MB/min); slow steady reads wait; 0 = no limit
     load_settle_time = 5        # seconds after loading before mount check
     mount_timeout = 60          # seconds to wait for disc to mount
     poll_interval = 2           # seconds between mount-point polls
@@ -471,10 +471,15 @@ and exits 0. So my-nimbie adds `-r a` to a `dvdbackup` in `[commands]` that has 
 own: the read ends at the first such block, with rc 255. `-r m` in the command keeps the rest
 of a damaged disc, but then exit 0 no longer says that it is complete.
 
-**A read has a time limit.** A good disc takes 3 to 5 minutes, a damaged one can take hours: the
-drive tries each bad spot for about 2. So a `readdvd` that runs for `read_limit` minutes (15;
-`--read-limit MIN`) is ended, and the disc counts as unreadable. The end can come 2 minutes late, as
-nothing interrupts the drive. Other flavors have no limit by themselves: an encode takes longer.
+**A slow read is waited out; only one that stands still is ended.** A slow disc without read
+errors (e.g. 2x, ~159 MB/min, 24 min for 3.7 GB) is read to its end; about 2 minutes in, when
+its pace puts the end past 15 minutes, my-nimbie prints one `Slow disc:` line with the rate
+and estimated time. `read_limit` (15; `--read-limit MIN`, `0` = no limit) counts only the
+minutes in which the read stood still (moved less than 10 MB, the same figure `Progress:`
+shows), added up over the disc. A damaged disc whose drive retries each bad spot for about
+2 minutes adds up to `read_limit`, is ended (reason: `stood still for N min in all (at X of
+Y)`), and counts as unreadable. The end can come 2 minutes late, as nothing interrupts the
+drive. Other flavors have no limit by themselves: an encode takes longer.
 
 A `batch` stops instead, the disc in the drive:
 
