@@ -830,9 +830,11 @@ open tray (else G, ERROR 162, a HAND marker).
 
 ### A disc that hangs in the hopper
 
-**Why, as the owner concludes (2026-12-23): rough rims.** Such discs do not slide smoothly through
-the black ring below the white wheels: some hang there, others pass but nearly hang. No test has
-proven it yet: a rough and a smooth disc have not been compared under the same conditions. Acronova
+**It depends on the disc model:** of the two loaded so far, one hung at 8 of 12 loads, the other at
+none of 47 (the count: 2026-12-23 11:44, below). **Why, as the owner concludes (2026-12-23): rough
+rims.** Such discs do not slide smoothly through the black ring below the white wheels: some hang
+there, others pass but nearly hang. What differs between the two models (rim, thickness, diameter)
+has not been measured. Acronova
 and another owner name two more causes: discs that are not standard size, very thin or very thick,
 and discs that stick together ([Other sources on jams](#other-sources-on-jams)).
 
@@ -1380,6 +1382,39 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
 - **`eject go` 6 s after `close-tray`** said the drive shows no disc (ERROR 136): `drutil
   status` still read No Media. 40 s later the same command ejected the disc.
 - **Next** (the owner): the front feet go back down, and rims are looked at before a disc goes in.
+
+#### 2026-12-23 11:44  #FROM:the 59 PLACEs in my-nimbie's log since 2026-12-20 with their replies, the maker ID in `drutil status`, and the owner; evidence in `,archive/hardware-runs-2026-12-23.local/`
+
+- **Hanging depends on the disc model:**
+
+  | Disc | Maker ID | Discs | Loads | Hung (`AT+S00`) |
+  |---|---|---|---|---|
+  | Maxell DVD+R | `MBIPG101 R05` | 4 | 12 | 8: each of the four hung twice |
+  | Intenso DVD-R | `CMC MAG. AM3` | 47 | 47 | 0 |
+
+- **Only the Maxells need the first disc pressed down** in front of each of the three wheels (the
+  owner). Intensos go in as a stack, 30 at once, nothing pressed.
+- **So try a model you have not loaded before:** one disc, alone, not pressed, `my-nimbie load`. It
+  lands: fill the hopper. It hangs: load that model one disc at a time, each pressed into place.
+- **Its limits:** one type of each brand. A brand can have its discs made by several makers, so the
+  maker ID says more than the print. Most Intensos lay under a stack, the Maxells alone or lowest; but
+  the 7 Intensos that lay lowest in a freshly filled hopper did not hang either.
+
+#### 2026-12-23 08:32 to 11:38  #FROM:run 18, a filmed `batch readdvd` of M1-403 to M1-417, two 4K stills of the open tray, the owner at the machine; evidence in `,archive/hardware-runs-2026-12-23.local/`
+
+- **14 discs read in 1 h 24 min, then the tray did not close under M1-417** (ERROR 120): `drutil tray
+  close` rc 0, the bits stayed `{1101011xx}` for 19 s.
+- **The disc lay about 5 mm off centre,** towards the left, its rim out of the recess; seen only once
+  the owner had lifted the stack out of the hopper. The gap to the recess on the LED side was about
+  5 mm, and 1 mm after the owner moved the disc to the middle, as with M1-371, whose tray closed on
+  2026-12-20. Then the tray closed, and the disc was read (3.7 GB, rc 0).
+- **Nothing shows it before the closing:** PLACE answered `AT+O` after 11.4 s and bit 3 read 1, as for
+  every good load. It was one disc, not two: the stack in the picture shrank by 7.8 px, where the
+  others shrank by 7.4 to 11.9 px per disc.
+- **The closing sounds different:** the good ones end with a loud click about 1.3 s after the command.
+  This one stopped after 0.5 s, and a loud noise came at 5.3 s. So the drive most likely pushed against
+  the raised disc and opened again (inferred).
+- **Open:** why it landed off centre. The other 14 of this run did not.
 
 #### 2026-12-23 06:37  #FROM:every sector of the 192 copies made so far, looked at read-only (949 film files, 700 GB)
 
