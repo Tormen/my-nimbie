@@ -1397,6 +1397,30 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
   status` still read No Media. 40 s later the same command ejected the disc.
 - **Next** (the owner): the front feet go back down, and rims are looked at before a disc goes in.
 
+#### 2026-12-23 12:17  #FROM:an excerpt of a good copy damaged on purpose and decoded with ffmpeg, the partial copies of M1-391 and M1-394 beside their IFO files, and the reads of M1-418 and M1-419; evidence in `,archive/hardware-runs-2026-12-23.local/read-errors.txt`
+
+- **A DVD with read errors stays usable, less what was lost.** 351 s of film (105 MB), damaged on
+  purpose, all decoded to the end by ffmpeg:
+
+  | Lost | Pictures missing or spoiled | Sound left |
+  |---|---|---|
+  | 1 sector (2 KB), or 16 in a row (32 KB) | 0.6 s | 100 % |
+  | 100 single sectors, spread | 34.5 s in all, about 0.35 s each | 99.8 % |
+  | 1 MB in a row | 4.4 s | 98.9 % |
+  | 5 times 1 MB | 20.6 s | 94.6 % |
+  | 10 MB in a row | 35.1 s | 90.1 % |
+
+  One bad sector spoils the pictures up to the next complete one, so many small errors cost more film
+  per lost byte than one large hole.
+- **dvdbackup gives up more than the disc does:** `-r m` leaves out 512 sectors (1 MB, about 4 s of film)
+  per error; `-r a` ends the read at the first one and never tries what comes after it.
+- **The copies of the two faulty discs hold most of the film** (minutes worked out from the size):
+  M1-391 about 158 of 194 minutes, then only errors until the read was stopped; M1-394 its first title
+  whole (84 minutes) and about 94 of the 141 minutes of the second. The 47 after that were never tried.
+- **Slow is not faulty:** M1-418 read at a steady 2.7 MB/s, where the others start at 9.5 and reach 20.
+  Opening and closing the tray changed nothing. It took 23 min 54 s, without an error. M1-419, next in
+  the same drive, read at full speed: so it was the disc. Why is open.
+
 #### 2026-12-23 11:44  #FROM:the 59 PLACEs in my-nimbie's log since 2026-12-20 with their replies, the maker ID in `drutil status`, and the owner; evidence in `,archive/hardware-runs-2026-12-23.local/`
 
 - **Hanging depends on the disc model:**
