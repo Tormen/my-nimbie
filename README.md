@@ -879,6 +879,30 @@ With nobody there (a batch under `nohup` or `&`, a script) the run stops with ER
 next names the same steps. `status` under that marker says "A disc may hang in the
 hopper, above the OPEN (or CLOSED) tray": the bits read as in an empty machine.
 
+### A tray that does not close
+
+After `PLACE` lands a disc on the open tray (`bit 3 = 1`), `drutil tray close` can return rc 0
+while the tray meets resistance (a disc sitting off-centre or slightly tilted on the tray lip),
+stops after a fraction of a second, and goes back out (observed 2026-12-23 on disc #417: `AT+O`
+landed one disc, `drutil -drive 1 tray close` returned rc 0, the tray bumped back out and bits
+stayed `1101011xx` for the full 19 s settle window).
+
+At a terminal, `load`, `next` and `batch` do not abort the run: they report that the drive
+seems to have met a resistance (with the last sensor bits and what `drutil` answered), tell you
+to look at the disc on the tray first, and wait for one key:
+
+- **`C`, close again:** you looked, the disc lies flat in the tray and your hands are clear.
+  my-nimbie sends `drutil tray close` again; once bit 5 holds 0 for 4 s, the run goes on with
+  that disc.
+- **`E`, `eject go`:** lift the disc off the open tray to the front bin, recorded `UNVERIFIED`
+  (without reading it). `batch` then continues with the next disc in the hopper; `next` and
+  `load` end cleanly.
+- **`Ctrl-C`:** stops cleanly at `T` with `WARNING 230` (rc 130).
+
+With nobody at the terminal (or in `my-nimbie close-tray`), the run stops with `ERROR 120`,
+naming the resistance and `drutil`'s exit status/error, and telling you to look at the disc on
+the tray first before `my-nimbie eject go` or `my-nimbie close-tray`.
+
 ### The close rule
 
 2.4 closes the tray by itself only with bit 4 just read 0 (or 1 explained by a
