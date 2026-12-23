@@ -834,11 +834,11 @@ LoadResult = Literal["more", "last", "empty"]   # load_disc: a disc landed and b
 class Loaded:
     """What load_disc found: HOPPER, RAW (the state whose bit 1 decided it;
     "" where no state was read: the dry device, `--use-loaded`'s disc), and
-    EJECTED when the tray did not close and the person chose E (eject go to the
-    front bin, recorded UNVERIFIED)."""
+    SKIPPED when the tray did not close and the person took the disc off and
+    pressed S (not read, nothing sent to any bin)."""
     hopper: LoadResult
     raw: str
-    ejected: bool = False
+    skipped: bool = False
 
 # ---------------------------------------------------------------------------
 # Batch flavors: maps CLI name → config key suffix
@@ -1802,11 +1802,39 @@ HANG_KEYS: Final = (
           "with no other disc above it, and your hands are clear"),
     ("O", "on the tray: the disc lies flat on the tray and your hands are clear; the tray closes and the run goes on"),
 )
-# The two ways on when the tray does not close after PLACE, a key each at the terminal (_tray_blocked)
-TRAY_BLOCKED_KEYS: Final = (
-    ("C", "close again: you looked, the disc lies flat in the tray and your hands are clear"),
-    ("E", "eject go: lift the disc off the open tray to the front bin (UNVERIFIED)"),
+# The steps and keys when the tray does not close after PLACE (_tray_blocked, ERROR 120)
+TRAY_BLOCKED_STEPS_PILE: Final = (
+    "lift the other discs out of the hopper as one pile: they hide the disc on the tray",
+    "move the disc to the middle of its recess until it lies flat (5 mm off is enough to stop the tray). "
+    "Take away anything else in the tray's way",
+    "put the pile back in the same order",
 )
+TRAY_BLOCKED_KEYS: Final = (
+    ("O", "on the tray: the disc lies flat and your hands are clear; the tray closes and the run goes on"),
+    ("S", "skip: you took the disc off the tray; the run goes on with the next one, this one is NOT read"),
+)
+
+
+def _tray_blocked_next(place: Place, has_pile: bool) -> str:
+    """The way on when the tray did not close with a disc on it (ERROR 120,
+    WARNING 230): the same steps as _tray_blocked, then `my-nimbie close-tray`
+    and the command that goes on — never `eject go` (the front bin holds only
+    discs read with rc 0, and the gripper must not touch an off-centre disc)."""
+    steps = (
+        "lift the other discs out of the hopper as one pile; "
+        "move the disc to the middle of its recess until it lies flat (5 mm off is enough to stop the tray) "
+        "and clear anything in the tray's way; "
+        "put the pile back in the same order"
+        if has_pile else
+        "move the disc to the middle of its recess until it lies flat (5 mm off is enough to stop the tray) "
+        "and clear anything in the tray's way"
+    )
+    if place.letter == "T":
+        return f"{steps}; then `my-nimbie close-tray` (or close the tray by hand) and {place.reread()}"
+    nxt = place.next_text(read_marker())
+    if nxt.startswith(FIX_FIRST):
+        nxt = nxt[len(FIX_FIRST):]
+    return f"{steps}; then {nxt}"
 # The one text that says to switch the Nimbie off and on: check-gripper's e5 and
 # e8, once ACCEPT showed the gripper empty or the look found the disc on the
 # front bin, with the Nimbie emptied and looked at; everywhere else a disc may
@@ -4736,6 +4764,21 @@ class NimbieDevice:
                 return state, said
             time.sleep(0.5)
 
+    def _tray_settled_closed(self, nr: int | None = None) -> bool:
+        """Wait for bit 5 = 0 to hold for 4 s (reads 0.5 s apart through
+        read_or_stop), without sending `drutil tray close`. True once seated;
+        False if the tray opens again before it settles."""
+        _TRAY_SETTLE_S = 4.0
+        since = time.monotonic()
+        while True:
+            state = self.read_or_stop(nr)
+            if state["tray_out"]:
+                return False
+            if time.monotonic() - since >= _TRAY_SETTLE_S:
+                dbg(f"tray_settled_closed: bit 5 reads 0 since {_TRAY_SETTLE_S:.0f} s ({state['raw']})")
+                return True
+            time.sleep(0.5)
+
     def close_tray(self, place: Place | None = None) -> None:
         """Close the drive's tray (drutil tray close). bit 5 flips to 0 almost at
         once, while the motor takes about 4 s to seat the tray (2026-03-30: a
@@ -4743,24 +4786,23 @@ class NimbieDevice:
         bit 5 = 0 for 4 s throughout (TRAY_SETTLE_S, reads 0.5 s apart; a 1
         starts it again). With PLACE (the caller's stop): each read through
         read_or_stop, and 120 at PLACE when it is not held within 15 s plus
-        TRAY_SETTLE_S (naming the resistance, what drutil answered, and to look
-        at the disc first when one is on the tray); without one, v2.3's poll
-        (027) and a warning."""
+        TRAY_SETTLE_S (naming the off-centre disc, what drutil answered, and the
+        same steps as _tray_blocked when a disc is on the tray); without one,
+        v2.3's poll (027) and a warning."""
         if place is not None:
             not_closed = self._try_close_tray()
             if not_closed is None:
                 return
             state, said = not_closed
-            if place.next is None and (place.letter == "T" or state["disc_in_tray"]):
-                nxt = place.next_text(read_marker())
-                if nxt.startswith(FIX_FIRST):
-                    nxt = nxt[len(FIX_FIRST):]
-                place = dataclasses.replace(
-                    place,
-                    next=f"look at the disc on the tray first (make sure it lies flat and clear); then {nxt}",
-                )
-            stop("120", "the tray", place, f"the tray did not close (the drive seems to have met a resistance): "
-                 f"bit 5 did not read 0 for 4 s within 19 s (last {state['raw']}); {said}")
+            if place.letter == "T" or state["disc_in_tray"]:
+                if place.next is None:
+                    place = dataclasses.replace(place, next=_tray_blocked_next(place, state["disc_available"]))
+                why_stuck = ("the tray did not close (most likely the disc does not lie flat — one side rests "
+                             f"on the edge of its recess): bit 5 still reads 1 after 19 s ({state['raw']}); {said}")
+            else:
+                why_stuck = (f"the tray did not close: bit 5 did not read 0 for 4 s within 19 s "
+                             f"(last {state['raw']}); {said}")
+            stop("120", "the tray", place, why_stuck)
         drive = self._find_drutil_drive()
         vrb(f"  Closing tray (drutil drive {drive})...")
         try:
@@ -4940,21 +4982,24 @@ class NimbieDevice:
         if not person_here():
             self.close_tray(tray_place)
         else:
-            blocked_place = dataclasses.replace(
-                tray_place,
-                next="look at the disc on the tray first (make sure it lies flat and clear); then "
-                     + tray_place.next_text(),
-            )
             while True:
                 not_closed = self._try_close_tray()
                 if not_closed is None:
                     break
                 state, said = not_closed
-                if self._tray_blocked(nr, state, said, blocked_place) == "E":
-                    self.eject_accept(nr, False, settle_s)
+                blocked_place = dataclasses.replace(
+                    tray_place, next=_tray_blocked_next(tray_place, state["disc_available"]))
+                choice = self._tray_blocked(nr, state, said, blocked_place)
+                if choice == "closed":
+                    break
+                if choice == "S":
+                    cur = self.read_or_stop(nr)
+                    if cur["tray_out"] or not self._tray_settled_closed(nr):
+                        self.close_tray(Place("N", nr, flavor, verb, run=run))
                     if hung:
-                        msg("  Disc ejected: the discs you took out can go back into the hopper.")
-                    return Loaded("more" if more else "last", "" if landed is None else landed["raw"], ejected=True)
+                        msg("  Disc skipped: the discs you took out can go back into the hopper.")
+                    return Loaded("more" if (more or cur["disc_available"]) else "last",
+                                  "" if landed is None else landed["raw"], skipped=True)
         if hung:
             msg("  Tray closed: the discs you took out can go back into the hopper.")
         return Loaded("more" if more else "last", "" if landed is None else landed["raw"])
@@ -5085,22 +5130,30 @@ class NimbieDevice:
                 key = key_typed(HANG_POLL_S)
 
     def _tray_blocked(self, nr: int | None, state: NimbieState, said: str,
-                      place: Place) -> Literal["C", "E"]:
+                      place: Place) -> Literal["O", "S", "closed"]:
         """The tray did not close after PLACE for disc #NR: tell the person at
-        the terminal what the drive showed (STATE, SAID) and ask what to do
-        (TRAY_BLOCKED_KEYS). Returns "C" to close again or "E" to eject the
-        disc off the open tray to the front bin (UNVERIFIED). Stops T at a
-        stop request (230)."""
-        n = "this disc" if nr is None else f"disc #{nr}"
+        the terminal what went wrong and what to do in steps, then poll until
+        they close the tray by hand ("closed") or press one of TRAY_BLOCKED_KEYS
+        ("O" to close and read, "S" to skip after taking the disc off the tray).
+        Stops T at a stop request (230)."""
+        who = "The disc" if nr is None else f"Disc #{nr}"
         raw = state["raw"]
+        on_tray_now = state["disc_in_tray"]
         key: str | None = None
         with one_key_mode():   # before the keys are named: one pressed as they appear counts
-            tell(f"\n >>> The tray did not close for {n} (the drive seems to have met a resistance):")
-            for line in wrap_kept(f"bit 5 did not read 0 for 4 s within 19 s (last {raw}; {said}).",
-                                  96, "     ", "     "):
+            tell(f"\n >>> {who} dropped onto the tray, but the tray did not close.")
+            tell("     Most likely it does not lie flat: one side rests on the edge of its recess.")
+            for line in wrap_kept(f"(bit 5 still reads 1 after 19 s: {raw}; {said})", 96, "     ", "     "):
                 tell(line)
-            tell("     Look at the disc on the tray first: make sure it lies flat and nothing blocks the tray.")
-            tell(f"     Then press a key. {WAITS} stops:")
+            if state["disc_available"]:
+                for i, step in enumerate(TRAY_BLOCKED_STEPS_PILE, 1):
+                    for line in wrap_kept(step[0].upper() + step[1:] + ".", 96, f"     {i}. ", "        "):
+                        tell(line)
+            else:
+                step = TRAY_BLOCKED_STEPS_PILE[1]
+                for line in wrap_kept(step[0].upper() + step[1:] + ".", 96, "     ", "     "):
+                    tell(line)
+            tell(f"     Then press a key, or close the tray by hand. {WAITS} stops:")
             for name, text in TRAY_BLOCKED_KEYS:
                 for line in wrap_kept(text + ".", 96, f"       {name}  ", "          "):
                     tell(line)
@@ -5110,23 +5163,38 @@ class NimbieDevice:
                 if cur["raw"] != raw:
                     raw = cur["raw"]
                     dbg(f"tray_blocked: {raw}")
+                if not cur["tray_out"] and (on_tray_now or cur["disc_in_tray"]):
+                    if self._tray_settled_closed(nr):
+                        tell(" >>> The tray closed by hand, with the disc on it: going on.")
+                        return "closed"
+                    continue
+                if cur["tray_out"] and cur["disc_in_tray"] != on_tray_now:
+                    on_tray_now = cur["disc_in_tray"]
+                    tell(" >>> The disc is on the tray. When it lies flat and hands are clear: press O or close it "
+                         "by hand." if on_tray_now
+                         else " >>> The tray's sensor sees no disc on it (press S to skip, or place it back).")
                 if key is not None:
                     dbg(f"tray_blocked: key {key!r} at {raw}")
-                if key == "C":
+                if key == "O":
                     if cur["disc_lifted"]:
                         held(cur, "before closing the tray")
-                    tell("     C: hands off, closing the tray again.")
-                    return "C"
-                if key == "E":
-                    if cur["disc_lifted"]:
-                        held(cur, "before eject")
                     if cur["tray_out"] and not cur["disc_in_tray"]:
-                        tell("     The tray's sensor sees no disc on it: nothing to eject. Press C to close it.")
+                        tell("     The tray's sensor sees no disc on it: put it on the tray, or press S to skip.")
                     else:
-                        tell("     E: hands off, ejecting to the front bin (UNVERIFIED).")
-                        return "E"
+                        tell("     O: hands off, closing the tray.")
+                        return "O"
+                elif key == "S":
+                    if cur["disc_lifted"]:
+                        held(cur, "before skip")
+                    if cur["disc_in_tray"]:
+                        tell("     Not skipped: the tray's sensor still sees a disc on it. Take it off first, then S.")
+                    elif not cur["tray_out"] and on_tray_now:
+                        tell("     Not skipped: the tray closed with the disc on it.")
+                    else:
+                        tell("     S: hands off, skipping this disc (not read).")
+                        return "S"
                 elif key is not None:
-                    tell("     Press C (close again) or E (eject go to front bin).")
+                    tell("     Press O (close the tray) or S (skip — disc taken off the tray).")
                 key = key_typed(HANG_POLL_S)
 
     def _load_step1(self, nr: int | None, settle_s: float, flavor: str | None, verb: str | None,
@@ -6282,18 +6350,18 @@ def cmd_load(nimbie: NimbieDevice, config: configparser.ConfigParser, _args: arg
         if loaded.hopper == "empty":
             check_point("177", Place("N", where=_HOPPER_EMPTY_WHERE), "after the empty tray closed")
             hopper_empty(loaded.raw)
-        if loaded.ejected:
+        if loaded.skipped:
             if not dry_run:
                 result_file = config.get("batch", "result_file", fallback=DEFAULT_RESULT_FILE)
                 entry: DiscResult = {"index": "?", "dir_name": "", "size": 0, "elapsed": 0.0,
-                                     "total_elapsed": 0.0, "rc": 0, "result": "UNVERIFIED",
-                                     "fail_reason": "tray did not close; ejected to front bin",
+                                     "total_elapsed": 0.0, "rc": 0, "result": "SKIPPED",
+                                     "fail_reason": "tray did not close; disc taken off (not read)",
                                      "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
                 try:
                     append_result_line(result_file, entry)
                 except OSError as e:
                     dbg(f"cmd_load: the result line not written to {result_file}: {e.strerror}")
-            msg("  #? is on top of the front bin, UNVERIFIED (tray did not close): take it off now.")
+            msg("  Disc skipped (not read; taken off the tray).")
             return
     check_point("176", Place("D"), "after the load")
 
@@ -8312,13 +8380,13 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
             if loaded.hopper == "empty":   # next's one disc is its first
                 check_point("179", Place("N", where=_HOPPER_EMPTY_WHERE), "after the empty tray closed")
                 hopper_empty(loaded.raw)
-            if loaded.ejected:
+            if loaded.skipped:
                 idx = status.at_nr
-                status.record_disc(idx, "", 0, 0.0, 0, "UNVERIFIED",
+                status.record_disc(idx, "", 0, 0.0, 0, "SKIPPED",
                                    total_elapsed=status.get_disc_total_elapsed(),
-                                   fail_reason="tray did not close; ejected to front bin")
+                                   fail_reason="tray did not close; disc taken off (not read)")
                 status.at_nr = idx + 1
-                msg(f"  Disc #{idx}: on top of the front bin, UNVERIFIED (tray did not close): take it off now.")
+                msg(f"  Disc #{idx}: skipped (not read; taken off the tray).")
                 if loaded.hopper == "more":
                     msg("  The hopper may hold more discs.")
                 else:
@@ -8707,13 +8775,12 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                         f"no disc placed; {FLAT_TOO}")
                     why = "the hopper looks empty"
                     break
-                if loaded.ejected:
-                    status.record_disc(index_val, "", 0, 0.0, 0, "UNVERIFIED",
+                if loaded.skipped:
+                    status.record_disc(index_val, "", 0, 0.0, 0, "SKIPPED",
                                        total_elapsed=status.get_disc_total_elapsed(),
-                                       fail_reason="tray did not close; ejected to front bin")
+                                       fail_reason="tray did not close; disc taken off (not read)")
                     status.at_nr = index_val + 1
-                    in_front += 1
-                    msg(f"  Disc #{index_val}: on top of the front bin, UNVERIFIED (tray did not close).")
+                    msg(f"  Disc #{index_val}: skipped (not read; taken off the tray).")
                     continue
 
             if not dry_run:
@@ -13777,8 +13844,9 @@ class TestHangingDisc(_LoadRun):
         self.assertEqual(self._tray_moves(), [], out)
 
     def test_za_tray_not_closed_asks_at_terminal_and_120_without(self) -> None:
-        # real case 2026-12-23 09:55, disc 417: PLACE landed (AT+O, bit 3 = 1),
-        # drutil tray close rc 0, bits stayed 1101011xx for 19 s
+        # real case 2026-12-23, disc 417: PLACE landed (AT+O, bit 3 = 1),
+        # drutil tray close rc 0, bits stayed 1101011xx for 19 s; owner lifted
+        # the pile, centred the disc and closed the tray by hand (0000001xx)
         from unittest import mock
 
         def stuck_drutil(fail_count: int) -> str:
@@ -13791,35 +13859,69 @@ class TestHangingDisc(_LoadRun):
     if [ "$n" -gt {fail_count} ]; then echo in > '{{S}}/tray'; fi ;;""",
             )
 
-        def place_o_dev(state: str = "1100001xx") -> IdleDev:
+        def place_o_dev(state: str = "1100001xx", after: str = "1101001xx") -> IdleDev:
             dev = IdleDev(state, lambda _d, b: b if b[5] == "1" else b[:3] + "0" + b[4:])
             dev.script(CMD_PLACE_DISC, FakeRead(b"OK"),
-                       FakeRead(AT_OK.encode(), hook=lambda: setattr(dev, "state", "1101001xx")))
+                       FakeRead(AT_OK.encode(), hook=lambda: setattr(dev, "state", after)))
             return dev
 
-        # 1. At a terminal, C closes again and batch reads disc #417 without stopping 120
+        # 1. Real case 417: tray closed by hand (0000001xx) without any key -> reads 417, rc 0, no second close
+        new_scratch()
+        self._mounted()
+        self._drutil(stuck_drutil(5))
+        write_fake_tool(scratch(), "reader", "echo ok > '{S}/out/417 - CD/ok'\n")
+        dev = place_o_dev()
+
+        def close_by_hand() -> None:
+            dev.state = "0000001xx"
+            self._tray("in")
+            return None
+
+        with self._keys(close_by_hand), \
+                mock.patch.object(sys.modules[__name__], "_start_status_json_collector", return_value=None), \
+                mock.patch.object(sys.modules[__name__], "_get_mount_size", return_value=2), \
+                mock.patch.object(NimbieDevice, "eject_accept", return_value=None):
+            rc, out = self._main(["batch", "--offset", "416", "--max", "1"], dev, real=True)
+        flat = self._flat(out)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Disc #417 dropped onto the tray, but the tray did not close.", flat)
+        self.assertIn("Most likely it does not lie flat: one side rests on the edge of its recess.", flat)
+        self.assertIn("(bit 5 still reads 1 after 19 s: 1101011xx; `drutil -drive 1 tray close` rc 0)", flat)
+        self.assertIn("1. Lift the other discs out of the hopper as one pile: they hide the disc on the tray.", flat)
+        self.assertIn("2. Move the disc to the middle of its recess until it lies flat (5 mm off is enough to "
+                      "stop the tray). Take away anything else in the tray's way.", flat)
+        self.assertIn("3. Put the pile back in the same order.", flat)
+        self.assertIn("Then press a key, or close the tray by hand.", flat)
+        self.assertIn("O on the tray:", flat)
+        self.assertIn("S skip:", flat)
+        self.assertIn("The tray closed by hand, with the disc on it: going on.", flat)
+        self.assertNotIn("eject go", out)
+        self.assertEqual(self._tray_moves().count("drutil -drive 1 tray close"), 1, out)
+        self.assertRegex("\n".join(_read_lines(DEFAULT_RESULT_FILE)), r"#417  successful ")
+        prompt_block = out[out.index(" >>> Disc #417 dropped"):out.index("The tray closed by hand")]
+        self.assertLessEqual(max(len(x) for x in prompt_block.splitlines()), 100, prompt_block)
+
+        # 2. O closes and reads; with no other disc in the hopper (bit 1 = 0), steps 1 and 3 are left out
         new_scratch()
         self._mounted()
         self._drutil(stuck_drutil(1))
         write_fake_tool(scratch(), "reader", "echo ok > '{S}/out/417 - CD/ok'\n")
-        with self._keys(lambda: "C"), \
+        with self._keys(lambda: "O"), \
                 mock.patch.object(sys.modules[__name__], "_start_status_json_collector", return_value=None), \
                 mock.patch.object(sys.modules[__name__], "_get_mount_size", return_value=2), \
                 mock.patch.object(NimbieDevice, "eject_accept", return_value=None):
-            rc, out = self._main(["batch", "--offset", "416", "--max", "1"], place_o_dev(), real=True)
+            rc, out = self._main(["batch", "--offset", "416", "--max", "1"],
+                                 place_o_dev(after="0001001xx"), real=True)
         flat = self._flat(out)
         self.assertEqual(rc, 0, out)
-        self.assertIn("The tray did not close for disc #417 (the drive seems to have met a resistance):", flat)
-        self.assertIn("last 1101011xx", flat)
-        self.assertIn("`drutil -drive 1 tray close` rc 0", flat)
-        self.assertIn("Look at the disc on the tray first", flat)
-        self.assertIn("C close again:", flat)
-        self.assertIn("E eject go:", flat)
+        self.assertNotIn("Lift the other discs", flat)
+        self.assertNotIn("Put the pile back", flat)
+        self.assertIn("Move the disc to the middle of its recess", flat)
+        self.assertNotIn("eject go", out)
         self.assertEqual(self._tray_moves().count("drutil -drive 1 tray close"), 2, out)
-        prompt_block = out[out.index(" >>> The tray did not close"):out.index("C: hands off")]
-        self.assertLessEqual(max(len(x) for x in prompt_block.splitlines()), 100, prompt_block)
+        self.assertRegex("\n".join(_read_lines(DEFAULT_RESULT_FILE)), r"#417  successful ")
 
-        # 2. At a terminal, E ejects #417 to front bin (UNVERIFIED) and continues to #418
+        # 3. S while bit 3 = 1 skips nothing; S with the disc taken off skips #417, reads #418, nothing in front bin
         new_scratch()
         self._mounted()
         self._drutil(stuck_drutil(1))
@@ -13834,18 +13936,20 @@ class TestHangingDisc(_LoadRun):
             dev.state = "1100001xx"
             self._tray("in")
 
-        with self._keys(lambda: "E"), \
+        with self._keys(lambda: "S", self._state(dev, "1100001xx", "S")), \
                 mock.patch.object(sys.modules[__name__], "_start_status_json_collector", return_value=None), \
                 mock.patch.object(sys.modules[__name__], "_get_mount_size", return_value=2), \
                 mock.patch.object(NimbieDevice, "eject_accept", fake_eject_accept):
             rc, out = self._main(["batch", "--offset", "416", "--max", "2"], dev, real=True)
         self.assertEqual(rc, 0, out)
-        self.assertEqual(ejected, [(417, False), (418, True)], out)
+        self.assertIn("Not skipped: the tray's sensor still sees a disc on it. Take it off first, then S.", out)
+        self.assertNotIn("eject go", out)
+        self.assertEqual(ejected, [(418, True)], out)
         results = "\n".join(_read_lines(DEFAULT_RESULT_FILE))
-        self.assertRegex(results, r"#417  UNVERIFIED ")
+        self.assertRegex(results, r"#417  SKIPPED .*not read")
         self.assertRegex(results, r"#418  successful ")
 
-        # 3. At a terminal, Ctrl-C stops cleanly with WARNING 230 [130] at T
+        # 4. At a terminal, Ctrl-C stops cleanly with WARNING 230 [130] at T, no eject go
         new_scratch()
         self._mounted()
         self._drutil(stuck_drutil(5))
@@ -13853,22 +13957,53 @@ class TestHangingDisc(_LoadRun):
             rc, out = self._load(place_o_dev())
         self.assertEqual(rc, 130, out)
         self.assertIn("WARNING 230 [130]:", out)
+        self.assertNotIn("eject go", out)
+        assert _STOP is not None
+        self.assertLessEqual(max(len(x) for x in _STOP.screen().splitlines()), 100, _STOP.screen())
 
-        # 4. Without a terminal, stops ERROR 120 naming resistance, drutil rc, and look at the disc first
+        # 5. Without a terminal, ERROR 120 names the same steps, close-tray and reread, no eject go
         new_scratch()
         self._mounted()
         self._drutil(stuck_drutil(5))
         self.person = False
         try:
-            rc, out = self._load(place_o_dev())
+            with mock.patch.object(sys.modules[__name__], "_start_status_json_collector", return_value=None):
+                rc, out = self._main(["batch", "--offset", "416", "--max", "1"], place_o_dev(), real=True)
         finally:
             self.person = True
         flat = self._flat(out)
         self.assertEqual(rc, 1, out)
         self.assertIn("ERROR 120 [1]: stopped at the tray:", flat)
-        self.assertIn("the drive seems to have met a resistance", flat)
+        self.assertIn("bit 5 still reads 1 after 19 s (1101011xx)", flat)
         self.assertIn("`drutil -drive 1 tray close` rc 0", flat)
-        self.assertIn("look at the disc on the tray first", flat)
+        self.assertIn("lift the other discs out of the hopper as one pile", flat)
+        self.assertIn("move the disc to the middle of its recess", flat)
+        self.assertIn("put the pile back in the same order", flat)
+        self.assertIn("`my-nimbie close-tray`", flat)
+        self.assertIn("--use-loaded", flat)
+        self.assertNotIn("eject go", out)
+        assert _STOP is not None
+        screen_lines = [x for x in _STOP.screen().splitlines() if scratch() not in x]
+        self.assertLessEqual(max(len(x) for x in screen_lines), 100, _STOP.screen())
+
+        # 6. Without a terminal and bit 1 = 0, ERROR 120 omits the pile steps too
+        new_scratch()
+        self._mounted()
+        self._drutil(stuck_drutil(5))
+        self.person = False
+        try:
+            rc, out = self._load(place_o_dev(after="0001001xx"))
+        finally:
+            self.person = True
+        flat = self._flat(out)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR 120 [1]: stopped at the tray:", flat)
+        self.assertNotIn("lift the other discs", flat)
+        self.assertNotIn("put the pile back", flat)
+        self.assertIn("move the disc to the middle of its recess", flat)
+        self.assertNotIn("eject go", out)
+        assert _STOP is not None
+        self.assertLessEqual(max(len(x) for x in _STOP.screen().splitlines()), 100, _STOP.screen())
 
 
 def _hanging_case(argv: list[str]) -> None:
