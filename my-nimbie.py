@@ -3420,6 +3420,11 @@ def cmd_empty(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
     pid = holder.pid
     total_key = "rejected" if below else "accepted"
     bin_key = "in_lower" if below else "in_front"
+    if bin_key not in sf:
+        # A batch of a version before the bin counts never reads the signal file
+        msg(f"  The running batch (pid {pid}) is of a version that does not know `empty` — nothing changed. "
+            f"Its {label.lower()} count stays; end it with `my-nimbie cancel` (or when it is between discs) and start it again with this version.")
+        return
     holds_key = "lower_holds" if below else "front_holds"
     total = int(sf.get(total_key, "0")) if sf.get(total_key, "0").isdigit() else 0
     old_raw = int(sf.get(bin_key, str(total))) if sf.get(bin_key, "").isdigit() else total
@@ -17883,6 +17888,28 @@ fi
         self.assertEqual(child.wait(timeout=60), 0, child_output(s))
         self.assertEqual(self._discs(), 50, child_output(s))
         self.assertEqual(child_output(s).count(full27), 1, child_output(s))
+
+    def test_i_empty_beside_a_batch_of_an_older_version_changes_nothing_real_case(self) -> None:
+        # real case 2026-12-23: batch 2.11 (pid 6747) status file holds mode=batch and
+        # accepted=8 but no in_front= line; `empty` printed 'Front bin: count 8 -> 0'
+        # and wrote empty-front, which that batch never reads.
+        from unittest import mock
+        import types
+        sf = {"mode": "batch", "pid": "6747", "accepted": "8", "rejected": "0"}
+        holder = types.SimpleNamespace(pid=6747)
+        mod = sys.modules[__name__]
+        buf = io.StringIO()
+        with mock.patch.object(mod, "_own_run_only", lambda verb: None), \
+                mock.patch.object(mod, "run_holder", lambda: "x"), \
+                mock.patch.object(mod, "parse_holder", lambda c: holder), \
+                mock.patch.object(BatchStatus, "read_file", staticmethod(lambda: sf)), \
+                mock.patch.object(mod, "write_shared") as ws, \
+                contextlib.redirect_stdout(buf):
+            cmd_empty(None, configparser.ConfigParser(), argparse.Namespace(where="front"))
+        out = buf.getvalue()
+        self.assertNotIn("count 8 -> 0", out)
+        self.assertIn("version that does not know `empty`", out)
+        ws.assert_not_called()
 
     def test_h_empty_below_is_independent_and_resumes_lower_bin_pause(self) -> None:
         # `empty below` resets the space below the Nimbie without touching the front bin;
