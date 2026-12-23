@@ -15255,6 +15255,8 @@ class TestRunTests(unittest.TestCase):
         # source-wide AST audits must carry the `the suite:` prefix so my-rollout's gate
         # selects them even when no touched definition matches (task D)
         want = (
+            ("the suite: TestVersionLine.test_the_number_is_one_VERSION_literal_release_can_set",
+             "test_the_number_is_one_VERSION_literal_release_can_set"),
             ("the suite: TestChildEnv.test_every_env_in_a_test_class_comes_from_test_env",
              "test_every_env_in_a_test_class_comes_from_test_env"),
             ("the suite: TestErrCodes.test_every_err_call_carries_its_own_three_digit_code",
@@ -15272,6 +15274,9 @@ class TestRunTests(unittest.TestCase):
         known_titles = {ln.split("\t")[0] for ln in lines}
         for base in _STATIC_AUDIT_TESTS:
             self.assertIn(f"the suite: {base}", known_titles)
+        for whole_src in ("TestNoStaleText.test_no_falsified_phrase_anywhere",
+                          "TestEjectGo.test_j_no_text_names_plain_reject"):
+            self.assertIn(f"the suite: {whole_src}", known_titles)
         for title, method in want:
             self.assertIn(f"{title}\t{method}", lines)
         r = self._titles(*(title for title, _ in want))
@@ -20208,10 +20213,13 @@ class TestToolCalls(unittest.TestCase):
 # commit gate (`changed_pick`) runs them on every change, even with no matching
 # touched definition.
 _STATIC_AUDIT_TESTS: Final[frozenset[str]] = frozenset({
+    "TestVersionLine.test_the_number_is_one_VERSION_literal_release_can_set",
     "TestChildEnv.test_every_env_in_a_test_class_comes_from_test_env",
+    "TestNoStaleText.test_no_falsified_phrase_anywhere",
     "TestOneOwner.test_a_how_to_end_a_v23_run_is_written_once",
     "TestOneOwner.test_b_the_check_gripper_next_is_written_once",
     "TestOneOwner.test_c_the_power_cycle_and_the_replug_are_written_once",
+    "TestEjectGo.test_j_no_text_names_plain_reject",
     "TestDebugCalls.test_each_listed_unit_calls_dbg",
     "TestErrCodes.test_every_err_call_carries_its_own_three_digit_code",
     "TestToolCalls.test_every_tool_named_is_a_tools_key",
