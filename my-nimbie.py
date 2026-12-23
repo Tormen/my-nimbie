@@ -836,6 +836,9 @@ LIFT_SETTLE_S: Final = 16.0   # after LIFT's AT+O, before the state read that sa
 MOTION_DEADLINE_S: Final = 20.0   # every motion's reply but PLACE's (PLACE_YOUNG_S)
 DROP_SETTLE_S: Final = 1.0    # after a drop's AT+O, before the bit-4 poll
 BIT4_CLEAR_S: Final = 10.0    # the bit-4 poll (1 s) after a drop: bit 4 reads 0 within it
+RECLOSE_WAIT_S: Final = 3.0       # pause with tray out before closing again to recheck a drive that answered No Media
+RECHECK_MEDIA_S: Final = 16.0     # after re-closing the tray, poll drutil status this long for the drive to see the disc
+RECHECK_POLL_S: Final = 2.0       # interval between drutil status polls after re-closing the tray
 LoadResult = Literal["more", "last", "empty"]   # load_disc: a disc landed and bit 1 reads 1 or 0; the hopper read empty
 
 
@@ -5359,13 +5362,68 @@ class NimbieDevice:
                 time.sleep(1)
         dbg(f"load_disc: step 1: closed, nothing seen, bit 4 reads 0 ({state['raw']})")
 
-    def _eject(self, nr: int | None, accept: bool, read: bool, settle_s: float = 0.0) -> None:
+    def _wait_bit3_or_stop(self, nr: int | None, verb: str) -> NimbieState:
+        """Poll bit 3 (1 s apart for BIT3_WAIT_S) after an open; return the
+        state once bit 3 reads 1, else write a HAND marker and stop 138 (b1)."""
+        n = f"#{'?' if nr is None else nr}"
+        end = time.monotonic() + BIT3_WAIT_S
+        while True:
+            state = self.read_or_stop(nr)   # b0
+            if state["disc_in_tray"]:
+                return state
+            if time.monotonic() + 1 > end:   # b1
+                ok, evidence = write_or_note(
+                    Marker(nr, int(time.time()), "HAND", state["raw"], os.getpid()),
+                    f"the drive held {n} and the open tray reads empty: bit 3 read 0 for {BIT3_WAIT_S:.0f} s "
+                    f"({state['raw']})")
+                stop("138", verb, Place("G" if ok else "M", nr), evidence)
+            time.sleep(1)
+
+    def recheck_no_media(self, nr: int | None, verb: str = "reject",
+                         state: NimbieState | None = None) -> str:
+        """A disc #NR placed by this run is in the closed drive, yet `drutil
+        status` answered No Media (e.g. after a read error on a faulty disc):
+        open the tray, confirm bit 3 reads 1 (else stop 138 with HAND marker),
+        wait RECLOSE_WAIT_S, close the tray again, and poll `drutil status` up
+        to RECHECK_MEDIA_S. Returns the media type reported after close (e.g.
+        'DVD-ROM'), or '' if the drive still reports No Media."""
+        n = f"#{'?' if nr is None else nr}"
+        raw = state["raw"] if state is not None else self.read_or_stop(nr)["raw"]
+        dbg(f"{verb}: drive shows No Media ({raw}) for placed disc {n}; opening tray for bit 3 and recheck")
+        msg(f"  Drive reports no media ({raw}) — opening tray to check sensor for {n}...")
+        self.open_tray(Place("D", nr, next="if it does not open: check the drive, nothing else to send"))
+        time.sleep(PRE_LIFT_S)
+        cur = self._wait_bit3_or_stop(nr, verb)
+        dbg(f"recheck_no_media: {n} on open tray ({cur['raw']}); waiting {RECLOSE_WAIT_S:g} s before closing")
+        msg(f"  Disc {n} is on the open tray ({cur['raw']}) — waiting {RECLOSE_WAIT_S:g} s, "
+            "then closing tray to recheck drive...")
+        time.sleep(RECLOSE_WAIT_S)
+        self.close_tray(Place("T", nr))
+        recheck_end = time.monotonic() + RECHECK_MEDIA_S
+        while True:
+            media = drutil_media()
+            if media:
+                dbg(f"recheck_no_media: {n}: drive reports {media} again after tray close")
+                msg(f"  Drive reports {media} for {n} again after tray close.")
+                return media
+            if time.monotonic() + RECHECK_POLL_S > recheck_end:
+                dbg(f"recheck_no_media: {n}: drive still reports No Media after {RECHECK_MEDIA_S:.0f} s")
+                msg(f"  Drive still reports no media for {n} after tray close.")
+                return ""
+            time.sleep(RECHECK_POLL_S)
+
+    def _eject(self, nr: int | None, accept: bool, read: bool, settle_s: float = 0.0,
+               placed: bool = False, mount_point: str = "") -> None:
         """`eject` (ACCEPT) and `reject` (REJECT) of #NR (None: `#?`), READ
         when #NR was read: the decision table's a-rows a0 and a3-a7 for
         `eject go` (a1 and a2, the marker's, refused before USB), then b1-b6
         and b10 (_lift), then b3's close and the drop. Closed: bit 5 = 0 held
         for SETTLE_S (reads 1 s apart; bit 3 reading 1 ends the wait), then
-        `drutil status` twice 1 s apart before stopping 136."""
+        `drutil status` twice 1 s apart before stopping 136. When PLACED is
+        True (a batch/next placed this disc and nothing lifted it since), a
+        drive that answers No Media on reject first rechecks via open -> bit 3
+        -> wait -> close -> drutil (recheck_no_media), then opens so bit 3
+        decides; on accept it opens directly for bit 3."""
         verb = "eject" if accept else "reject"
         assert read_marker() is None, "a verb that moves meets no marker here (main's refusal, a1 and a2)"
         state = self.read_or_stop(nr)
@@ -5382,10 +5440,26 @@ class NimbieDevice:
                      f"the tray is out and empty ({state['raw']})")
             dbg(f"{verb}: a6: the tray is out with a disc on it ({state['raw']})")
         else:
-            if not seen:   # a4
+            if not seen and not placed:   # a4
                 stop("136", verb, Place("N", nr, next=f"if one is there: `my-nimbie open-tray`, then `my-nimbie {verb} go`"),
                      f"the drive shows no disc ({state['raw']}; `drutil status`: No Media)")
-            dbg(f"{verb}: a5: {seen} ({state['raw']}): the open")
+            if not seen and not accept:
+                media = self.recheck_no_media(nr, verb, state)
+                if media:
+                    dbg(f"{verb}: drive sees {media} again after tray close; dropping unreadable disc")
+                    if mount_point and mounted(mount_point):
+                        uerr = unmount_disc(mount_point)
+                        if uerr is not None:
+                            warn(f"  Could not unmount {mount_point} before reject: {uerr}")
+                else:
+                    dbg(f"{verb}: drive still reports No Media after tray close; opening tray to drop below")
+            elif not seen:
+                n = f"#{'?' if nr is None else nr}"
+                dbg(f"{verb}: a4 overridden (disc placed by this run): drutil shows No Media ({state['raw']}); "
+                    "opening tray for bit 3")
+                msg(f"  Drive reports no media ({state['raw']}) — opening tray to check sensor for {n}...")
+            else:
+                dbg(f"{verb}: a5: {seen} ({state['raw']}): the open")
             vrb("  Opening tray...")
             self.open_tray(Place("D", nr, next="if it does not open: check the drive, nothing else to send"))
         time.sleep(PRE_LIFT_S)
@@ -5423,18 +5497,7 @@ class NimbieDevice:
         write failed), T (b2), M (b5, b0), U (b6, b0). b10's next names
         READ (#NR was read) and the bin ACCEPT drops to."""
         n = f"#{'?' if nr is None else nr}"
-        end = time.monotonic() + BIT3_WAIT_S
-        while True:
-            state = self.read_or_stop(nr)   # b0
-            if state["disc_in_tray"]:
-                break
-            if time.monotonic() + 1 > end:   # b1
-                ok, evidence = write_or_note(
-                    Marker(nr, int(time.time()), "HAND", state["raw"], os.getpid()),
-                    f"the drive held {n} and the open tray reads empty: bit 3 read 0 for {BIT3_WAIT_S:.0f} s "
-                    f"({state['raw']})")
-                stop("138", verb, Place("G" if ok else "M", nr), evidence)
-            time.sleep(1)
+        state = self._wait_bit3_or_stop(nr, verb)
         dbg(f"_lift: the state before LIFT: {state['raw']}")
         lift = Marker(nr, int(time.time()), "LIFT", state["raw"], os.getpid(), motion="LIFT")
         try:
@@ -5474,17 +5537,21 @@ class NimbieDevice:
         dbg(f"_lift: {n} lifted: bit 3 reads 0, bit 4 reads 1 ({state['raw']})")
         return done
 
-    def eject_accept(self, nr: int | None, read: bool, settle_s: float = 0.0) -> None:
+    def eject_accept(self, nr: int | None, read: bool, settle_s: float = 0.0, placed: bool = False) -> None:
         """#NR (None: `#?`) from the drive or the open tray to the front
-        (accept) bin (_eject); READ when #NR was read."""
+        (accept) bin (_eject); READ when #NR was read, PLACED when this run
+        placed the disc (so a drive reporting No Media still opens for bit 3)."""
         dbg(f"eject_accept: #{'?' if nr is None else nr}")
-        self._eject(nr, True, read, settle_s)
+        self._eject(nr, True, read, settle_s, placed=placed)
 
-    def eject_reject(self, nr: int | None, read: bool, settle_s: float = 0.0) -> None:
+    def eject_reject(self, nr: int | None, read: bool, settle_s: float = 0.0,
+                     placed: bool = False, mount_point: str = "") -> None:
         """#NR (None: `#?`) from the drive or the open tray to the lower
-        (reject) bin (_eject); READ when #NR was read."""
+        (reject) bin (_eject); READ when #NR was read, PLACED when this run
+        placed the disc (so a drive reporting No Media opens, rechecks via
+        close+drutil, and lets bit 3 decide)."""
         dbg(f"eject_reject: #{'?' if nr is None else nr}")
-        self._eject(nr, False, read, settle_s)
+        self._eject(nr, False, read, settle_s, placed=placed, mount_point=mount_point)
 
 # ---------------------------------------------------------------------------
 # Dry-run stub
@@ -5574,10 +5641,11 @@ class NimbieDeviceDryRun(NimbieDevice):
         self._send_command(cmd, f"{label} (drop lifted disc to {bin_name} bin)")
         self._send_command(CMD_GET_STATE, "GET_STATE (verify gripper empty)")
 
-    def eject_accept(self, nr: int | None, read: bool, settle_s: float = 0.0) -> None:
+    def eject_accept(self, nr: int | None, read: bool, settle_s: float = 0.0, placed: bool = False) -> None:
         self._dry_eject(True)
 
-    def eject_reject(self, nr: int | None, read: bool, settle_s: float = 0.0) -> None:
+    def eject_reject(self, nr: int | None, read: bool, settle_s: float = 0.0,
+                     placed: bool = False, mount_point: str = "") -> None:
         self._dry_eject(False)
 
 
@@ -6074,7 +6142,7 @@ def drop_unreadable(nimbie: NimbieDevice, status: BatchStatus, nr: int, why: str
             raise
     msg(f"  Disc #{nr}: REJECTING (it drops below the Nimbie, the batch goes on)")
     try:
-        nimbie.eject_reject(nr, False)
+        nimbie.eject_reject(nr, False, placed=True, mount_point=status.mount_point)
     except BaseException as e:
         st = as_stopped(e)
         status.record_disc(nr, folder, size, elapsed, rc, "FAILED", total_elapsed=total,
@@ -8748,7 +8816,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
             f"cmd={cmd_time}, total={total_time})")
         status.update("ejecting — accepting")
         try:
-            nimbie.eject_accept(index_val, True)
+            nimbie.eject_accept(index_val, True, placed=True)
         except BaseException as e:
             st = as_stopped(e)
             record_read_ok(status, index_val, dir_name, source_size, elapsed, total_elapsed, "eject stopped")
@@ -9149,7 +9217,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             msg(f"  Disc #{index_val}: ACCEPTING ({how}, "
                 f"{_format_size(source_size)}, cmd={cmd_time}, total={total_time})")
             try:
-                nimbie.eject_accept(index_val, True)
+                nimbie.eject_accept(index_val, True, placed=True)
             except BaseException as e:
                 st = as_stopped(e)
                 record_read_ok(status, index_val, dir_name, source_size, elapsed, total_elapsed, "eject stopped")
@@ -11064,22 +11132,22 @@ def _stopped_case(argv: list[str]) -> None:
                 f.write(os.path.join(scratch(), "mnt") + "\n")
         return Loaded("last", "0001011xx") if argv[0] == "drop-args" else LOADED
 
-    def moved(*_a: object) -> None:
+    def moved(*_a: object, **_kw: object) -> None:
         return None
 
-    def accept_err(*_a: object) -> None:
+    def accept_err(*_a: object, **_kw: object) -> None:
         stop("999", "the test's eject_accept", Place("M"), "")
 
-    def accept_valueerror(*_a: object) -> None:
+    def accept_valueerror(*_a: object, **_kw: object) -> None:
         raise ValueError("the test's eject_accept")
 
-    def recorded(name: str) -> Callable[[NimbieDevice, int | None, bool], None]:
-        def drop(_d: NimbieDevice, nr: int | None, _read: bool) -> None:
+    def recorded(name: str) -> Callable[..., None]:
+        def drop(_d: NimbieDevice, nr: int | None, _read: bool, *_a: object, **_kw: object) -> None:
             with open(os.path.join(scratch(), "drop-args"), "a") as f:
                 f.write(f"{name} {nr}\n")
         return drop
 
-    def accept_thread(*_a: object) -> None:
+    def accept_thread(*_a: object, **_kw: object) -> None:
         th = threading.Thread(target=stop, args=("999", "the test's thread", Place("D"), ""), name="drop-thread")
         th.start()
         th.join(5)
@@ -11176,7 +11244,7 @@ def _collector_blocked_case(argv: list[str]) -> None:
         with open(os.path.join(s, "disconnected"), "a") as f:
             f.write("disconnect\n")
 
-    def moved(*_a: object) -> None:
+    def moved(*_a: object, **_kw: object) -> None:
         return None
 
     if mode == "normal-expire":
@@ -14200,7 +14268,8 @@ class TestHangingDisc(_LoadRun):
                    FakeRead(AT_OK.encode(), hook=lambda: setattr(dev, "state", "1101001xx")))
         ejected: list[tuple[int | None, bool]] = []
 
-        def fake_eject_accept(_self_dev: NimbieDevice, nr: int | None, read: bool, settle_s: float = 0.0) -> None:
+        def fake_eject_accept(_self_dev: NimbieDevice, nr: int | None, read: bool,
+                              settle_s: float = 0.0, placed: bool = False) -> None:
             ejected.append((nr, read))
             dev.state = "1100001xx"
             self._tray("in")
@@ -14273,6 +14342,159 @@ class TestHangingDisc(_LoadRun):
         self.assertNotIn("eject go", out)
         assert _STOP is not None
         self.assertLessEqual(max(len(x) for x in _STOP.screen().splitlines()), 100, _STOP.screen())
+
+    def test_zb_batch_rejects_disc_when_drive_says_no_media(self) -> None:
+        # real case 2026-12-23 16:49:14, disc 457: reader exits 255, drive answers
+        # `drutil status` with No Media while the disc placed by the batch is still
+        # in the closed drive -> batch opens tray, sees bit 3 = 1, waits, closes
+        # tray and asks drutil again:
+        #   1. still No Media -> opens, drops below, continues to #458
+        #   2. drive reports a disc again (DVD-ROM) -> noted, unmounted if needed,
+        #      dropped as unreadable (until rescue K is built), continues to #458
+        #   3. bit 3 = 0 on the open tray -> stops 138 (no reclose, no LIFT)
+        #   4. hand-typed `reject go` / `eject go` -> keeps ERROR 136 (no tray move)
+        from unittest import mock
+
+        def mount_after_close(media_after_reclose: str = "") -> str:
+            # First close (load_disc) mounts fake disc; drutil status answers No Media
+            # until the second close (recheck_no_media), after which it answers
+            # MEDIA_AFTER_RECLOSE if set (and stays No Media if empty).
+            if not media_after_reclose:
+                return _FAKE_TOOLS["drutil"].replace(
+                    """  *" tray close "*) echo in > '{S}/tray' ;;""",
+                    """  *" tray close "*) echo in > '{S}/tray'; echo '{S}/mnt' > '{S}/mounted' ;;""",
+                )
+            return _FAKE_TOOLS["drutil"].replace(
+                """  *" tray close "*) echo in > '{S}/tray' ;;""",
+                """  *" tray close "*)
+    echo in > '{S}/tray'; echo '{S}/mnt' > '{S}/mounted'
+    c=$(cat '{S}/close_n' 2>/dev/null || echo 0); c=$((c + 1)); echo "$c" > '{S}/close_n'
+    ;;""",
+            ).replace(
+                """  *" status "*) printf '   Vendor   Product           Rev\\n   PIONEER  BD-RW   BDR-XD05 1.10\\n\\n           Type: No Media Inserted\\n' ;;""",
+                f"""  *" status "*)
+    c=$(cat '{{S}}/close_n' 2>/dev/null || echo 0)
+    if [ "$c" = 2 ]; then
+      printf '   Vendor   Product           Rev\\n   PIONEER  BD-RW   BDR-XD05 1.10\\n\\n           Type: {media_after_reclose}              Name: /dev/disk4\\n'
+    else
+      printf '   Vendor   Product           Rev\\n   PIONEER  BD-RW   BDR-XD05 1.10\\n\\n           Type: No Media Inserted\\n'
+    fi ;;""",
+            )
+
+        def make_batch_dev(keep_on_open: bool = True) -> IdleDev:
+            flag = {"disc": False, "lifted": False, "hopper": True}
+
+            def bits(_d: IdleDev, b: str) -> str:
+                b1 = "1" if flag["hopper"] else "0"
+                b3 = "1" if (b[5] == "1" and flag["disc"]) else "0"
+                b4 = "1" if flag["lifted"] else "0"
+                return f"{b1}{b1}0{b3}{b4}{b[5]}1xx"
+
+            dev = IdleDev("1100001xx", bits)
+
+            def placed(more: bool) -> None:
+                flag["disc"] = True
+                flag["hopper"] = more
+
+            def lifted() -> None:
+                flag["disc"] = False
+                flag["lifted"] = True
+
+            def dropped() -> None:
+                flag["lifted"] = False
+
+            dev.script(CMD_PLACE_DISC, FakeRead(b"OK"),
+                       FakeRead(AT_OK.encode(), hook=lambda: placed(True)))
+            dev.script(CMD_PLACE_DISC, FakeRead(b"OK"),
+                       FakeRead(AT_PLACED.encode(), hook=lambda: placed(False)))
+            dev.script(CMD_LIFT_DISC, FakeRead(b"OK"), FakeRead(AT_OK.encode(), hook=lifted))
+            dev.script(CMD_LIFT_DISC, FakeRead(b"OK"), FakeRead(AT_OK.encode(), hook=lifted))
+            dev.script(CMD_REJECT, FakeRead(b"OK"), FakeRead(AT_OK.encode(), hook=dropped))
+            dev.script(CMD_ACCEPT, FakeRead(b"OK"), FakeRead(AT_OK.encode(), hook=dropped))
+            if not keep_on_open:
+                # Disc vanishes after the reader exits -> bit 3 reads 0 when reject opens the tray
+                orig_open = dev.fn
+
+                def vanish_after_read(d: IdleDev, b: str) -> str:
+                    assert orig_open is not None
+                    if flag["disc"] and os.path.exists(os.path.join(scratch(), "read_done")):
+                        flag["disc"] = False
+                    return orig_open(d, b)
+                dev.fn = vanish_after_read
+            return dev
+
+        reader_script = """n=$(cat '{S}/read_n' 2>/dev/null || echo 0)
+n=$((n + 1)); echo "$n" > '{S}/read_n'
+if [ "$n" = 1 ]; then exit 255; fi
+echo ok > '{S}/out/458 - CD/ok'
+"""
+
+        open_close = ["drutil -drive 1 tray eject", "drutil -drive 1 tray close"]
+
+        # 1. Faulty #457 exits 255, drive says No Media -> opens tray, sees bit 3 = 1, waits,
+        #    closes tray, asks drive again -> still No Media -> opens, rejects below & reads #458
+        new_scratch()
+        self._drutil(mount_after_close())
+        write_fake_tool(scratch(), "reader", reader_script)
+        dev = make_batch_dev(keep_on_open=True)
+        with mock.patch.object(sys.modules[__name__], "_start_status_json_collector", return_value=None), \
+                mock.patch.object(sys.modules[__name__], "_get_mount_size", return_value=2):
+            rc, out = self._main(["batch", "--offset", "456", "--max", "2"], dev, real=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Drive reports no media (1100001xx) — opening tray to check sensor for #457", out)
+        self.assertIn("Disc #457 is on the open tray (1101011xx) — waiting 3 s, then closing tray to recheck drive", out)
+        self.assertIn("Drive still reports no media for #457 after tray close.", out)
+        # #457: load(open, close) + recheck(open, close) + reject(open, close); #458: load(open, close) + accept(open, close)
+        self.assertEqual(self._tray_moves(), open_close * 5, out)
+        self.assertIn("W " + bytes([0, 0, *CMD_REJECT, 0, 0, 0, 0]).hex(), fakedev_log(scratch()), out)
+        self.assertIn("W " + bytes([0, 0, *CMD_ACCEPT, 0, 0, 0, 0]).hex(), fakedev_log(scratch()), out)
+        results = "\n".join(_read_lines(DEFAULT_RESULT_FILE))
+        self.assertRegex(results, r"#457  FAILED .*the reader exited 255")
+        self.assertRegex(results, r"#458  successful ")
+
+        # 2. Same #457, but after reopen+wait+close the drive reports DVD-ROM again ->
+        #    recognised (unmounted if auto-mounted), dropped as unreadable (until rescue K), reads #458
+        new_scratch()
+        self._drutil(mount_after_close("DVD-ROM"))
+        write_fake_tool(scratch(), "reader", reader_script)
+        dev_seen = make_batch_dev(keep_on_open=True)
+        with mock.patch.object(sys.modules[__name__], "_start_status_json_collector", return_value=None), \
+                mock.patch.object(sys.modules[__name__], "_get_mount_size", return_value=2):
+            rc_s, out_s = self._main(["batch", "--offset", "456", "--max", "2"], dev_seen, real=True)
+        self.assertEqual(rc_s, 0, out_s)
+        self.assertIn("Disc #457 is on the open tray (1101011xx) — waiting 3 s, then closing tray to recheck drive", out_s)
+        self.assertIn("Drive reports DVD-ROM for #457 again after tray close.", out_s)
+        self.assertEqual(self._tray_moves(), open_close * 5, out_s)
+        self.assertIn("W " + bytes([0, 0, *CMD_REJECT, 0, 0, 0, 0]).hex(), fakedev_log(scratch()), out_s)
+        self.assertIn("W " + bytes([0, 0, *CMD_ACCEPT, 0, 0, 0, 0]).hex(), fakedev_log(scratch()), out_s)
+        results_s = "\n".join(_read_lines(DEFAULT_RESULT_FILE))
+        self.assertRegex(results_s, r"#457  FAILED .*the reader exited 255")
+        self.assertRegex(results_s, r"#458  successful ")
+
+        # 3. When bit 3 reads 0 on the open tray, it stops with ERROR 138 (no reclose, no LIFT)
+        new_scratch()
+        self._drutil(mount_after_close())
+        write_fake_tool(scratch(), "reader", "touch '{S}/read_done'\nexit 255\n")
+        dev2 = make_batch_dev(keep_on_open=False)
+        with mock.patch.object(sys.modules[__name__], "_start_status_json_collector", return_value=None), \
+                mock.patch.object(sys.modules[__name__], "_get_mount_size", return_value=2):
+            rc2, out2 = self._main(["batch", "--offset", "456", "--max", "2"], dev2, real=True)
+        flat2 = self._flat(out2)
+        self.assertEqual(rc2, 1, out2)
+        self.assertIn("ERROR 138 [1]: stopped at reject:", flat2)
+        self.assertIn("the drive held #457 and the open tray reads empty: bit 3 read 0", flat2)
+        # Only load(open, close) + recheck open (no close after empty open tray)
+        self.assertEqual(self._tray_moves(), [*open_close, open_close[0]], out2)
+        self.assertNotIn("W " + bytes([0, 0, *CMD_LIFT_DISC, 0, 0, 0, 0]).hex(), fakedev_log(scratch()))
+
+        # 4. Hand-typed `reject go` and `eject go` keep ERROR 136 when drive says No Media
+        for verb in ("reject", "eject"):
+            new_scratch()
+            self._drutil(_FAKE_TOOLS["drutil"])   # drutil status: No Media Inserted
+            rc3, out3 = self._main([verb, "go"], IdleDev("1100001xx"))
+            self.assertEqual(rc3, 1, f"{verb}: {out3}")
+            self.assertIn(f"ERROR 136 [1]: stopped at {verb}:", self._flat(out3))
+            self.assertEqual(self._tray_moves(), [], f"{verb}: {out3}")
 
 
 def _hanging_case(argv: list[str]) -> None:

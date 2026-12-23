@@ -471,7 +471,11 @@ the Nimbie, and the batch takes the next one: the result file says `FAILED` with
 its incomplete folder is renamed to `<folder>.FAILED`, so its number can be read again
 (`--offset <N - 1>`), and the summary names the numbers. It pauses as above after every
 `lower_bin_capacity` of them (15; `--lower-bin N`); `my-nimbie empty below` resets its
-count mid-run or resumes its full-bin pause.
+count mid-run or resumes its full-bin pause. If the drive stops recognising a faulty disc
+after the read (reporting No Media to `drutil`), the batch opens the tray to check bit 3
+(stopping with ERROR 138 if the open tray reads empty), waits, closes the tray again, and
+asks `drutil` again before opening to reject the disc below the Nimbie and continue with
+the next one; `eject go` and `reject go` typed by hand keep their ERROR 136 stop.
 
 `dvdbackup` by itself does not tell a damaged disc: for blocks it cannot read it writes zeros
 and exits 0. So my-nimbie adds `-r a` to a `dvdbackup` in `[commands]` that has no `-r` of its
