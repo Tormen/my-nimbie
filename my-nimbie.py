@@ -561,6 +561,7 @@ _my-nimbie() {
         'pause:Pause running batch/next (suspends command, stops before next disc)'
         'unpause:Resume a paused batch/next'
         'continue:Resume a paused batch/next (alias for unpause)'
+        'empty:Tell running batch a bin was emptied (default: front; below: space below)'
         'unmount:Unmount disc from optical drive'
         'cancel:Cancel running batch/next (sends SIGINT to the process)'
         'reset:Show the device state; bootloader recovery'
@@ -624,6 +625,14 @@ _my-nimbie() {
                             _describe 'flavor' flavors
                             ;;
                     esac
+                    ;;
+                empty)
+                    local -a bins
+                    bins=(
+                        'front:Front (accept) bin (default)'
+                        'below:Space below the Nimbie (unreadable discs)'
+                    )
+                    _describe 'bin' bins
                     ;;
                 reset)
                     _arguments -s : \
@@ -1019,6 +1028,8 @@ STATE_FILES: Final = {
     "CMD_CHILD_PID_FILE": "cmd-child.pid",   # PID of active on_load subprocess
     "MONITOR_PID_FILE": "monitor.pid",       # PID of running monitor process
     "PAUSE_FILE": "pause",                   # Pause flag: exists → batch/next paused
+    "EMPTY_FRONT_FILE": "empty-front",       # Running batch: front bin emptied at <pid> <accepted>
+    "EMPTY_BELOW_FILE": "empty-below",       # Running batch: space below emptied at <pid> <rejected>
     "DEFAULT_RESULT_FILE": "result", "DEFAULT_STATUS_JSON": "status-log.json"}
 STATE_DIR_HELP = "$DATA_BASE_DIR/<user>/my-nimbie"   # the same paths, as help names them
 LOG_FILE_HELP = "$LOG_BASE_DIR/<user>/my-nimbie.log"
@@ -1070,6 +1081,8 @@ COMMAND_FILE = _NEUTRAL_STATE["COMMAND_FILE"]
 CMD_CHILD_PID_FILE = _NEUTRAL_STATE["CMD_CHILD_PID_FILE"]
 MONITOR_PID_FILE = _NEUTRAL_STATE["MONITOR_PID_FILE"]
 PAUSE_FILE = _NEUTRAL_STATE["PAUSE_FILE"]
+EMPTY_FRONT_FILE = _NEUTRAL_STATE["EMPTY_FRONT_FILE"]
+EMPTY_BELOW_FILE = _NEUTRAL_STATE["EMPTY_BELOW_FILE"]
 DEFAULT_LOGFILE = _NEUTRAL_STATE["DEFAULT_LOGFILE"]
 DEFAULT_RESULT_FILE = _NEUTRAL_STATE["DEFAULT_RESULT_FILE"]
 DEFAULT_STATUS_JSON = _NEUTRAL_STATE["DEFAULT_STATUS_JSON"]
@@ -2843,6 +2856,10 @@ class BatchStatus:
         self.disc_nr = 0
         self.accepted = 0
         self.rejected = 0
+        self.in_front = 0
+        self.front_holds = 0
+        self.in_lower = 0
+        self.lower_holds = 0
         self.command = ""
         self.disc_target_dir = ""   # full path of the current disc's output directory
         self.current = "starting"
@@ -3004,6 +3021,12 @@ class BatchStatus:
         else:
             msg(f"  Results saved to: {self.result_file}")
 
+    def set_bins(self, in_front: int, in_lower: int) -> None:
+        """Update current bin counts and rewrite status file."""
+        self.in_front = in_front
+        self.in_lower = in_lower
+        self._write_file()
+
     def _write_file(self) -> None:
         """Write machine-readable status file. Skipped in dry-run mode."""
         if self.dry_run:
@@ -3025,6 +3048,13 @@ class BatchStatus:
                 f"mount_point={self.mount_point}",
                 "markers=yes",   # this run writes the marker before each motion: no marker, the mechanism at rest
             ]
+            if self.mode == "batch":
+                lines += [
+                    f"in_front={self.in_front}",
+                    f"front_holds={self.front_holds}",
+                    f"in_lower={self.in_lower}",
+                    f"lower_holds={self.lower_holds}",
+                ]
             if self.target_dir:
                 lines.append(f"target_dir={self.target_dir}")
             if self.idx_offset is not None:
@@ -3218,7 +3248,8 @@ def bin_emptied(status: BatchStatus, name: Bin, count: int, next_nr: int) -> boo
     except OSError as e:   # without the flag the wait would end at once, the bin still full
         stop("221", name, Place("N"), f"it is full ({count} discs), and the pause file could not be "
              f"written: {e}")
-    status.update(f"{name.removeprefix('the ')} full: empty it, then `my-nimbie unpause`")
+    empty_cmd = "my-nimbie empty below" if name == "the space below the Nimbie" else "my-nimbie empty"
+    status.update(f"{name.removeprefix('the ')} full: empty it, then `{empty_cmd}` or `my-nimbie unpause`")
     try:
         with one_key_mode():   # before the question is printed: a key pressed as it appears counts
             tell(f"\n >>> PAUSED: {name} is full ({count} discs). Nothing is in the drive.")
@@ -3226,7 +3257,7 @@ def bin_emptied(status: BatchStatus, name: Bin, count: int, next_nr: int) -> boo
             if person_here():
                 tell(f"       y   {name} is empty: go on with disc #{next_nr}")
                 tell("       q   end the batch here")
-            tell("       or, from another terminal: `my-nimbie unpause`")
+            tell(f"       or, from another terminal: `{empty_cmd}` (or `my-nimbie unpause`)")
             tell(f"     {WAITS} ends the batch here too.")
             while os.path.exists(PAUSE_FILE):
                 check_point("222", Place("N"), f"while {name} was full")
@@ -3312,6 +3343,103 @@ def cmd_unpause(_nimbie: NimbieDevice | None, config: configparser.ConfigParser,
         pass
     msg("  Pause flag removed.")
     _signal_reader("unpause", signal.SIGCONT, "removed")
+
+
+def _empty_file(below: bool) -> str:
+    return EMPTY_BELOW_FILE if below else EMPTY_FRONT_FILE
+
+
+def _read_empty_at(path: str, pid: int) -> int | None:
+    """If PATH holds `<pid> <count>` for PID, return <count>; else None."""
+    try:
+        with open(path) as f:
+            parts = f.read().split()
+    except OSError:
+        return None
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit() and int(parts[0]) == pid:
+        return int(parts[1])
+    return None
+
+
+def _clear_empty_files() -> None:
+    for path in (EMPTY_FRONT_FILE, EMPTY_BELOW_FILE):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _sync_emptied_bins(status: BatchStatus, front_base: int, lower_base: int) -> tuple[int, int]:
+    """Apply any `my-nimbie empty` / `my-nimbie empty below` signal written
+    for this batch process, updating front_base / lower_base and status bins."""
+    pid = os.getpid()
+    changed = False
+    for below in (False, True):
+        path = _empty_file(below)
+        at = _read_empty_at(path, pid)
+        if at is None:
+            continue
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        changed = True
+        if below:
+            old = max(0, status.rejected - lower_base)
+            lower_base = max(lower_base, at)
+            new = max(0, status.rejected - lower_base)
+            msg(f"  Space below the Nimbie marked empty: count {old} -> {new}.")
+        else:
+            old = max(0, status.accepted - front_base)
+            front_base = max(front_base, at)
+            new = max(0, status.accepted - front_base)
+            msg(f"  Front bin marked empty: count {old} -> {new}.")
+    in_front = max(0, status.accepted - front_base)
+    in_lower = max(0, status.rejected - lower_base)
+    if changed or in_front != status.in_front or in_lower != status.in_lower:
+        status.set_bins(in_front, in_lower)
+    return front_base, lower_base
+
+
+def cmd_empty(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, args: argparse.Namespace) -> None:
+    """Tell a running batch that the front bin (plain `empty`) or the space
+    below the Nimbie (`empty below`) has been emptied, resetting its count
+    to 0. At a pause for that full bin, also lets the batch go on."""
+    _own_run_only("empty")
+    below = getattr(args, "where", "front") == "below"
+    label = "Space below the Nimbie" if below else "Front bin"
+    content = run_holder()
+    sf = BatchStatus.read_file()
+    holder = None if content is None else parse_holder(content)
+    if holder is None or holder.pid is None or not sf or sf.get("mode") != "batch" or sf.get("pid") != str(holder.pid):
+        msg("  No batch is running — nothing changed.")
+        return
+    pid = holder.pid
+    total_key = "rejected" if below else "accepted"
+    bin_key = "in_lower" if below else "in_front"
+    holds_key = "lower_holds" if below else "front_holds"
+    total = int(sf.get(total_key, "0")) if sf.get(total_key, "0").isdigit() else 0
+    old_raw = int(sf.get(bin_key, str(total))) if sf.get(bin_key, "").isdigit() else total
+    holds = int(sf.get(holds_key, "0")) if sf.get(holds_key, "0").isdigit() else 0
+    path = _empty_file(below)
+    prev_at = _read_empty_at(path, pid)
+    old = max(0, total - prev_at) if prev_at is not None else old_raw
+    try:
+        write_shared(path, f"{pid} {total}\n")
+    except OSError as e:
+        err("231", f"Could not write {path}: {e}")
+    pause_prefix = "space below the Nimbie full:" if below else "front bin full:"
+    resumed = False
+    if sf.get("state", "").startswith(pause_prefix) and os.path.exists(PAUSE_FILE):
+        try:
+            os.unlink(PAUSE_FILE)
+            resumed = True
+        except FileNotFoundError:
+            pass
+    next_part = (f"next pause after {holds} more {'disc' if holds == 1 else 'discs'}"
+                 if holds > 0 else "no bin pause configured")
+    extra = "; paused batch resumed" if resumed else ""
+    msg(f"  {label}: count {old} -> 0 ({next_part}{extra}).")
 
 
 # ---------------------------------------------------------------------------
@@ -8728,6 +8856,10 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         _rotate_run_files(status_json=status_json)
     status = BatchStatus(flavor, mount_point, target_dir, idx_offset=effective_offset, mode="batch", result_file=result_file,
                          dry_run=dry_run, max_discs=max_discs)
+    status.front_holds = front_holds
+    status.lower_holds = lower_holds
+    if not dry_run:
+        _clear_empty_files()
     status.write_result_header()
     batch_status = status
 
@@ -8799,9 +8931,9 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         if max_discs > 0:
             msg(f"  Max discs:  {max_discs}")
         if front_holds > 0:
-            msg(f"  Front bin:  a pause after every {front_holds} discs, to empty it; it must be empty now")
+            msg(f"  Front bin:  a pause after every {front_holds} discs (emptied mid-run: `my-nimbie empty`); start empty")
         if stop_at != 1:
-            below = f"; a pause after every {lower_holds}, to empty it; it must be empty now" if lower_holds > 0 else ""
+            below = f"; pause every {lower_holds} (`my-nimbie empty below`)" if lower_holds > 0 else ""
             msg(f"  Below:      a disc that cannot be read drops there{below}")
         if limit > 0:
             msg(f"  Read limit: {limit:g} min standing still in all (<10 MB/min); a slow steady read runs to its end")
@@ -8814,7 +8946,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
 
         first_disc_from_tray = tray_closed_disc
         first_disc_use_loaded = use_loaded and not tray_closed_disc
-        in_front = in_lower = 0   # discs this run dropped there since it was empty
+        front_base = lower_base = 0   # accepted / rejected counts when each bin was last emptied
         failed: list[int] = []   # the discs that could not be read since the last one that was
         loaded = Loaded("more", "")
         index_val = effective_offset or 0
@@ -8837,16 +8969,28 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                        else f"max_discs {max_discs} reached (config)")
                 break
 
-            if 0 < front_holds <= in_front:
-                if not bin_emptied(status, "the front bin", in_front, index_val):
+            front_base, lower_base = _sync_emptied_bins(status, front_base, lower_base)
+            if 0 < front_holds <= status.in_front:
+                if not bin_emptied(status, "the front bin", status.in_front, index_val):
                     why = "q typed while the front bin was full"
                     break
-                in_front = 0
-            if 0 < lower_holds <= in_lower:
-                if not bin_emptied(status, "the space below the Nimbie", in_lower, index_val):
+                front_base = status.accepted
+                status.set_bins(0, status.in_lower)
+                try:
+                    os.unlink(EMPTY_FRONT_FILE)
+                except FileNotFoundError:
+                    pass
+            front_base, lower_base = _sync_emptied_bins(status, front_base, lower_base)
+            if 0 < lower_holds <= status.in_lower:
+                if not bin_emptied(status, "the space below the Nimbie", status.in_lower, index_val):
                     why = "q typed while the space below the Nimbie was full"
                     break
-                in_lower = 0
+                lower_base = status.rejected
+                status.set_bins(status.in_front, 0)
+                try:
+                    os.unlink(EMPTY_BELOW_FILE)
+                except FileNotFoundError:
+                    pass
 
             msg(f"\n{'=' * 60}")
             msg(f"  Disc {disc_label(status.disc_nr, effective_offset)}")
@@ -8900,8 +9044,9 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                     failed.append(index_val)
                     if 0 < stop_at <= len(failed):
                         stop("077", "the mount", Place("D"), why + in_a_row(failed))
+                    front_base, lower_base = _sync_emptied_bins(status, front_base, lower_base)
                     drop_unreadable(nimbie, status, index_val, why, 1)
-                    in_lower += 1
+                    front_base, lower_base = _sync_emptied_bins(status, front_base, lower_base)
                     continue
 
             # Clear DVD title cache for new disc
@@ -8991,8 +9136,9 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 if answered or trouble or 0 < stop_at <= len(failed):
                     stop("149", "the read", Place("D"),
                          why + answered + (f"; {trouble}" if trouble else "") + in_a_row(failed))
+                front_base, lower_base = _sync_emptied_bins(status, front_base, lower_base)
                 drop_unreadable(nimbie, status, index_val, why, rc, dir_name, source_size, elapsed)
-                in_lower += 1
+                front_base, lower_base = _sync_emptied_bins(status, front_base, lower_base)
                 continue
 
             unmount_read(status, mount_point, index_val, dir_name, source_size, elapsed)
@@ -9008,10 +9154,11 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 st = as_stopped(e)
                 record_read_ok(status, index_val, dir_name, source_size, elapsed, total_elapsed, "eject stopped")
                 raise st
+            front_base, lower_base = _sync_emptied_bins(status, front_base, lower_base)
             status.record_accept(index=index_val, dir_name=dir_name, source_size=source_size,
                                  elapsed=elapsed, total_elapsed=total_elapsed)
             status.at_nr = index_val + 1   # #N's result line is written
-            in_front += 1
+            front_base, lower_base = _sync_emptied_bins(status, front_base, lower_base)
             failed.clear()
 
         # Stop collector before summary — prevents USB calls after batch ends
@@ -9042,6 +9189,8 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         end_stopped(status, _collector_thread, e)
     finally:
         stop_collector(_collector_thread)
+        if not dry_run:
+            _clear_empty_files()
         batch_status = None
         _IN_RUN = False  # pyright: ignore[reportConstantRedefinition]
 
@@ -10906,9 +11055,10 @@ def _stopped_case(argv: list[str]) -> None:
                 media = media.replace("echo out > '{S}/tray'", ":")
             write_fake_tool(scratch(), "drutil", media)
         loads.append(len(loads) + 1)
-        if argv[0] == "empty" or (argv[0] in ("empty-after-2", "empty-after-5") and len(loads) > int(argv[0][-1])):
+        empty_after = int(argv[0].removeprefix("empty-after-")) if argv[0].startswith("empty-after-") else None
+        if argv[0] == "empty" or (empty_after is not None and len(loads) > empty_after):
             return Loaded("empty", "0000011xx")
-        if argv[0] in ("empty-after-2", "empty-after-5") and not os.path.exists(
+        if empty_after is not None and not os.path.exists(
                 os.path.join(scratch(), f"no-mount-{len(loads)}")):   # each mounts: the last one's unmount removed the file
             with open(os.path.join(scratch(), "mounted"), "w") as f:
                 f.write(os.path.join(scratch(), "mnt") + "\n")
@@ -10940,7 +11090,7 @@ def _stopped_case(argv: list[str]) -> None:
         with open(os.path.join(s, "mounted"), "w") as f:
             f.write(os.path.join(s, "mnt") + "\n")
         drops = (moved, moved)
-    if argv[0] in ("empty-after-2", "empty-after-5"):   # load_disc mounts each disc; the drops record their number
+    if argv[0].startswith("empty-after-"):   # load_disc mounts each disc; the drops record their number
         drops = (recorded("eject_accept"), recorded("eject_reject"))
     if argv[0] == "mounted" or clocked:   # the disc mounts; the drops are FakeDev's
         with open(os.path.join(s, "mounted"), "w") as f:
@@ -10958,7 +11108,7 @@ def _stopped_case(argv: list[str]) -> None:
     sys.argv = ["my-nimbie", "--config", os.path.join(s, "conf"), *argv[1:]]
     # the mounts here are plain folders: their size read as the disk's, for which no target has room
     size = (mock.patch.object(sys.modules[__name__], "_get_mount_size", return_value=2)
-            if argv[0] in ("drop-args", "empty-after-2", "empty-after-5") else contextlib.nullcontext())
+            if argv[0] == "drop-args" or argv[0].startswith("empty-after-") else contextlib.nullcontext())
     with size, mock.patch.object(sys.modules[__name__], "usb_find", find), \
             mock.patch.object(NimbieDevice, "load_disc", load), \
             mock.patch.object(NimbieDevice, "eject_accept", drops[0]), \
@@ -17450,6 +17600,130 @@ class TestFrontBin(unittest.TestCase):
                       child_output(scratch()))
         self.assertEqual(self._discs(), 2)
 
+    def test_g_empty_mid_run_and_at_pause_resets_count_real_case(self) -> None:
+        # real case 2026-12-23: --front-bin 27, 21 discs accepted, person empties
+        # the front bin while disc #22 is read and runs `my-nimbie empty`: must
+        # NOT pause at 27 accepted, but after 27 more (at 48); `my-nimbie empty`
+        # at that pause resets to 0 and resumes the batch.
+        s = new_scratch()
+        reader = _FAKE_TOOLS["reader"] + """[ -n "$2" ] || exit 0
+echo x > "$2/x"
+if [ "$1" = 22 ]; then
+    touch '{S}/at-22'
+    while [ ! -f '{S}/go-22' ]; do sleep 0.05; done
+fi
+"""
+        write_fake_tool(s, "reader", reader)
+        path = os.path.join(s, "conf")
+        with open(path) as f:
+            text = f.read()
+        text = re.sub(r"(?m)^(    on_load_DEFAULT = .*)$", r'\1 $DISC_NR "$DIR_NAME"', text)
+        text = re.sub(r"(?m)^    load_settle_time = .*$", "    load_settle_time = 0", text)
+        with open(path, "w") as f:
+            f.write(text)
+
+        # With no batch running, `empty` says so and changes nothing
+        rc_idle, out_idle = TestStop._child("normal", "empty")   # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc_idle, 0, out_idle)
+        self.assertIn("No batch is running — nothing changed.", out_idle)
+        self.assertFalse(os.path.exists(EMPTY_FRONT_FILE))
+
+        child = start_child_case("stopped", "empty-after-50", "batch", "--front-bin", "27")
+
+        def end() -> None:
+            if child.poll() is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
+        self.addCleanup(end)
+
+        deadline = _real_monotonic() + 60
+        while not os.path.exists(os.path.join(s, "at-22")):
+            self.assertIsNone(child.poll(), child_output(s))
+            self.assertLess(_real_monotonic(), deadline, child_output(s))
+            _real_sleep(0.05)
+
+        rc_e, out_e = TestStop._child("normal", "empty")   # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc_e, 0, out_e)
+        self.assertIn("Front bin: count 21 -> 0 (next pause after 27 more discs).", out_e)
+        with open(os.path.join(s, "go-22"), "w"):
+            pass
+
+        full27 = "PAUSED: the front bin is full (27 discs)"
+        self._until_full(child, 1, full27)
+        self.assertEqual(self._discs(), 48, child_output(s))   # 21 before empty + 27 after
+        self.assertIn("`my-nimbie empty`", child_output(s))
+
+        # Calling `empty` at the full-bin pause resets count to 0 and resumes the batch
+        rc_p, out_p = TestStop._child("normal", "empty")   # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc_p, 0, out_p)
+        self.assertIn("Front bin: count 27 -> 0 (next pause after 27 more discs; paused batch resumed).", out_p)
+        self.assertEqual(child.wait(timeout=60), 0, child_output(s))
+        self.assertEqual(self._discs(), 50, child_output(s))
+        self.assertEqual(child_output(s).count(full27), 1, child_output(s))
+
+    def test_h_empty_below_is_independent_and_resumes_lower_bin_pause(self) -> None:
+        # `empty below` resets the space below the Nimbie without touching the front bin;
+        # plain `empty` does not resume a lower-bin pause, `empty below` does.
+        s = new_scratch()
+        reader = _FAKE_TOOLS["reader"] + """[ -n "$2" ] || exit 0
+echo x > "$2/x"
+if [ "$1" = 2 ]; then
+    touch '{S}/at-2'
+    while [ ! -f '{S}/go-2' ]; do sleep 0.05; done
+fi
+exit 2
+"""
+        write_fake_tool(s, "reader", reader)
+        path = os.path.join(s, "conf")
+        with open(path) as f:
+            text = f.read()
+        text = re.sub(r"(?m)^(    on_load_DEFAULT = .*)$", r'\1 $DISC_NR "$DIR_NAME"', text)
+        text = re.sub(r"(?m)^    load_settle_time = .*$", "    load_settle_time = 0", text)
+        with open(path, "w") as f:
+            f.write(text)
+
+        child = start_child_case("stopped", "empty-after-4", "batch",
+                                 "--lower-bin", "2", "--stop-after-failures", "0")
+
+        def end() -> None:
+            if child.poll() is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
+        self.addCleanup(end)
+
+        deadline = _real_monotonic() + 60
+        while not os.path.exists(os.path.join(s, "at-2")):
+            self.assertIsNone(child.poll(), child_output(s))
+            self.assertLess(_real_monotonic(), deadline, child_output(s))
+            _real_sleep(0.05)
+
+        rc_e, out_e = TestStop._child("normal", "empty", "below")   # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc_e, 0, out_e)
+        self.assertIn("Space below the Nimbie: count 1 -> 0 (next pause after 2 more discs).", out_e)
+        with open(os.path.join(s, "go-2"), "w"):
+            pass
+
+        full_below = "PAUSED: the space below the Nimbie is full (2 discs)"
+        self._until_full(child, 1, full_below)
+        self.assertEqual(self._discs(), 3, child_output(s))   # 1 before empty below + 2 after
+        self.assertIn("`my-nimbie empty below`", child_output(s))
+
+        # Plain `empty` (front bin) must NOT resume a lower-bin pause
+        rc_f, out_f = TestStop._child("normal", "empty")   # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc_f, 0, out_f)
+        self.assertNotIn("paused batch resumed", out_f)
+        self.assertTrue(os.path.exists(PAUSE_FILE))
+
+        # `empty below` resumes it; 4th disc drops below (count 1 < 2), then hopper empty finishes cleanly
+        rc_b, out_b = TestStop._child("normal", "empty", "below")   # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc_b, 0, out_b)
+        self.assertIn("Space below the Nimbie: count 2 -> 0 (next pause after 2 more discs; paused batch resumed).",
+                      out_b)
+        self.assertEqual(child.wait(timeout=60), 0, child_output(s))
+        self.assertEqual(self._discs(), 4, child_output(s))
+
     def _terminal(self, keys: bytes) -> tuple[int, str]:
         """The batch at a terminal of its own, one of KEYS typed at each question."""
         import pty
@@ -17470,7 +17744,7 @@ class TestFrontBin(unittest.TestCase):
             if not got:
                 break
             out += got
-            asked = out.count(b"another terminal: `my-nimbie unpause`") + out.count(b"Press y (the front bin")
+            asked = out.count(b"another terminal: `my-nimbie empty`") + out.count(b"Press y (the front bin")
             if sent < min(asked, len(keys)):
                 os.write(fd, keys[sent:sent + 1])
                 sent += 1
@@ -21636,6 +21910,7 @@ COMMANDS: (can also be used as --command)
   Running batch control:
     pause         Pause running batch/next (suspends active command)
     unpause       Resume a paused batch/next (alias: continue)
+    empty [below] Tell running batch a bin was emptied (default: front bin)
     cancel        Cancel running batch/next (SIGINT to process)
 
   Paused batch response:
@@ -21900,6 +22175,24 @@ so the batch continues from where it left off.""")
                         help=argparse.SUPPRESS,
                         description="""\
 Alias for 'my-nimbie unpause'. Resume a batch/next paused with 'my-nimbie pause'.""")
+    _p.epilog = _GLOBAL_EPILOG
+
+    _p = sub.add_parser("empty",
+                        formatter_class=_NimbieFormatter,
+                        help=argparse.SUPPRESS,
+                        usage="my-nimbie empty [front|below]",
+                        description="""\
+Tell a running batch that a bin was emptied so its disc count resets to 0.
+
+  my-nimbie empty          Front (accept) bin (default; everyday case)
+  my-nimbie empty below    Space below the Nimbie (unreadable discs)
+
+Use from another terminal while a batch runs (or when it is paused for that
+full bin, in which case it also resumes the batch like `y` does). Prints the
+old and new count and after how many more discs the next pause comes. With no
+batch running, says so and changes nothing.""")
+    _p.add_argument("where", nargs="?", default="front", choices=("front", "below"),
+                    metavar="BIN", help="which bin was emptied: front (default) or below")
     _p.epilog = _GLOBAL_EPILOG
 
     _p = sub.add_parser("cancel",
@@ -22458,12 +22751,15 @@ def _main() -> None:
             f"a running reader is ended by the run itself.")
         return
 
-    # pause / unpause / continue — no USB needed
+    # pause / unpause / continue / empty — no USB needed
     if args.command == "pause":
         cmd_pause(None, config, args)
         return
     if args.command in ("unpause", "continue"):
         cmd_unpause(None, config, args)
+        return
+    if args.command == "empty":
+        cmd_empty(None, config, args)
         return
 
     # camera -- no USB, no lock: it films, and moves only what its command moves

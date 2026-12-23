@@ -207,6 +207,7 @@ See also the vendor's [Operation manual](#operation-manual-the-vendors).
 | `accept` | Tell a paused batch/next to accept the current disc if its folder passes the read check (else it is a failed read) |
 | `retry` | Tell a paused batch/next to retry the command |
 | `stop` | Tell a paused batch or next to stop; the disc stays in the drive |
+| `empty [below]` | Tell a running batch that the front bin (plain `empty`) or the space below the Nimbie (`empty below`) was emptied: resets its count to 0, prints old/new count and next pause, and resumes a pause for that full bin |
 | `cancel` | Cancel a running batch/next (sends SIGINT to the process) |
 | `reset` | Show the device state; bootloader recovery; `--check-gripper`, the marker's last exit |
 | `camera [--seconds N] [-- <command>]` | Film the Nimbie: a still, N seconds, or a command while it runs (see [Filming the Nimbie](#filming-the-nimbie)) |
@@ -456,15 +457,21 @@ A `batch` without `--max` reads until the hopper is empty, so discs can be added
 top while it runs: once a disc has dropped and the tray is closed, the reader runs for
 minutes and no wheel turns. After every `front_bin_capacity` discs (25; `--front-bin N`)
 it pauses with nothing in the drive, `PAUSED: the front bin is full`, until the bin is
-emptied: `y` at its terminal (`q` ends the batch), or `my-nimbie unpause` from another
-one. No sensor sees the bin: the count is this run's, so start with an empty bin.
+emptied: `y` at its terminal (`q` ends the batch), or `my-nimbie empty` (or `my-nimbie
+unpause`) from another one. No sensor sees the bin: the count is this run's, so start
+with an empty bin. If you empty a bin while the batch is running (so one run goes on
+across refills), tell the running batch from another terminal with `my-nimbie empty`
+(front bin) or `my-nimbie empty below` (space below the Nimbie): its count for that bin
+resets to 0 at once (printing the old and new count and after how many more discs the
+next pause comes), and at a pause for that full bin it also resumes the batch.
 
 **Only discs that were read lie in the front bin.** A `batch` accepts a disc when the reader
 exited 0 and the copy is complete. A disc that does not mount or cannot be read drops below
 the Nimbie, and the batch takes the next one: the result file says `FAILED` with the reason,
 its incomplete folder is renamed to `<folder>.FAILED`, so its number can be read again
 (`--offset <N - 1>`), and the summary names the numbers. It pauses as above after every
-`lower_bin_capacity` of them (15; `--lower-bin N`).
+`lower_bin_capacity` of them (15; `--lower-bin N`); `my-nimbie empty below` resets its
+count mid-run or resumes its full-bin pause.
 
 `dvdbackup` by itself does not tell a damaged disc: for blocks it cannot read it writes zeros
 and exits 0. So my-nimbie adds `-r a` to a `dvdbackup` in `[commands]` that has no `-r` of its
