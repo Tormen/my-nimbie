@@ -1934,6 +1934,11 @@ for this machine: its part number is `711-NT21-9AC6-1`, the label by the LEDs sa
 A second label, at the hopper, says `749-NT11-1P01-2` (read by camera, 2026-12-23 00:41). Probably that
 part was taken over from the older NB11: a guess, stated nowhere read.
 
+#### 2026-12-23 01:27  #FROM:<http://www.acronova.com/kb/>
+
+- The knowledge base the manual names for more help is gone (404). That site now sells coffee measuring
+  devices, and a customer account there offers no downloads for the Nimbie.
+
 #### 2026-12-22 23:41  #FROM:<https://disc.acronova.com/file/2/download.html> (page <https://disc.acronova.com/download/file/2.html>)
 
 - **Filling the hopper:** one disc first, firmly on the three wheels (its drawing: one at the back,
