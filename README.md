@@ -171,21 +171,21 @@ my-nimbie next readdvd
 # 5. After the look, with the hopper empty and ERROR dark: the marker's last exit
 my-nimbie reset --check-gripper
 
-# 6. Fill the hopper, the lowest disc pressed lightly down in front of each of the
-#    three white wheels until it goes no deeper; process one disc (test your setup)
+# 6. Fill the hopper (which discs need care: ATTENTION, below); process one disc (test your setup)
 my-nimbie next readdvd
 
 # 7. Batch process all discs in the hopper; -L: the output in the log too
 my-nimbie batch readdvd --target-dir /Volumes/ext-data/ -L
 ```
 
-**ATTENTION: discs that do not fall** (the owner, 2026-12-20; `my-nimbie --help` says the same).
-Look before you fill the hopper:
+**ATTENTION: discs that do not fall** (the owner, 2026-12-20 and 2026-12-23; `my-nimbie --help`
+says the same; per-model count: 2026-12-23 11:44, below). Look before you fill the hopper:
 
-1. Press the first disc down in the hopper in front of each of the three white wheels. Tight
-   there: a problem disc that does not fall easily; load such discs one at a time.
-2. Feel the rims of your discs. Rough or uneven, not smooth: likely problem discs too. Try 1
-   disc first, then 2, then the full hopper.
+1. A disc model you have not loaded before: put in ONE disc, do not press it, run
+   `my-nimbie load`. It lands on the tray: fill the hopper with that model, nothing to press.
+   It hangs: load that model one disc at a time, each pressed down in front of each of the
+   three white wheels until it goes no deeper.
+2. Rims that feel rough or uneven: treat them like a model that hangs.
 3. Loosen the discs from each other before filling the hopper (stuck discs can drop two at once).
 4. Load one brand and type at a time — do not mix brands in the hopper.
 

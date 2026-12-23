@@ -10206,16 +10206,30 @@ class TestCommandHelpDescriptions(unittest.TestCase):
         self.assertIn("--debug", p.epilog or "")
 
     def test_help_and_readme_name_the_problem_disc_checks(self) -> None:
-        # the owner, 2026-12-20 & vendor manual, 2026-12-22: all four checks in README and --help
+        # the owner, 2026-12-20 & 2026-12-23, vendor manual, 2026-12-22: all four points in README and --help
+        help_text = build_parser().format_help()
+        real_help = help_text.replace(os.path.dirname(DEFAULT_LOGFILE), "/var/log/mine/me")
+        self.assertLessEqual(max(len(x) for x in real_help.splitlines()), 100, real_help)
         epilog = " ".join((build_parser().epilog or "").split())
-        readme_att = " ".join(readme_or_skip(self).split("**ATTENTION: discs that do not fall**", 1)[1]
+        readme = readme_or_skip(self)
+        readme_att = " ".join(readme.split("**ATTENTION: discs that do not fall**", 1)[1]
                               .split("---", 1)[0].split())
         for text in (epilog, readme_att):
-            self.assertIn("in front of each of the three", text)
-            self.assertIn("Feel the rims of your discs", text)
-            self.assertIn("one at a time", text)
+            self.assertIn("A disc model you have not loaded before: put in ONE disc, do not press it, "
+                          "run `my-nimbie load`.", text)
+            self.assertIn("It lands on the tray: fill the hopper with that model, nothing to press.", text)
+            self.assertIn("It hangs: load that model one disc at a time, each pressed down in front of "
+                          "each of the three white wheels until it goes no deeper.", text)
+            self.assertIn("Rims that feel rough or uneven: treat them like a model that hangs.", text)
             self.assertIn("Loosen the discs from each other before filling the hopper", text)
-            self.assertIn("do not mix brands", text)
+            self.assertIn("Load one brand and type at a time", text)
+            self.assertIn("do not mix brands in the hopper.", text)
+        for brand in ("Maxell", "Intenso"):
+            self.assertNotIn(brand.lower(), help_text.lower())
+        self.assertIn("2026-12-23 11:44", readme_att)
+        qs = readme.split("## Quick Start", 1)[1].split("**ATTENTION:", 1)[0]
+        self.assertIn("Fill the hopper (which discs need care: ATTENTION, below)", qs)
+        self.assertNotIn("the lowest disc pressed", qs)
 
 
 
@@ -21397,14 +21411,15 @@ COMMANDS: (can also be used as --command)
 """,
         epilog=f"""\
 ATTENTION -- DISCS THAT DO NOT FALL (look before you fill the hopper):
-  1. Press the first disc down in the hopper in front of each of the three
-     white wheels. Tight there: a problem disc that does not fall easily;
-     load such discs one at a time.
-  2. Feel the rims of your discs. Rough or uneven, not smooth: likely
-     problem discs too. Try 1 disc first, then 2, then the full hopper.
+  1. A disc model you have not loaded before: put in ONE disc, do not press
+     it, run `my-nimbie load`. It lands on the tray: fill the hopper with
+     that model, nothing to press. It hangs: load that model one disc at a
+     time, each pressed down in front of each of the three white wheels
+     until it goes no deeper.
+  2. Rims that feel rough or uneven: treat them like a model that hangs.
   3. Loosen the discs from each other before filling the hopper (stuck
      discs can drop two at once).
-  4. Load one brand and type at a time — do not mix brands in the hopper.
+  4. Load one brand and type at a time -- do not mix brands in the hopper.
 
 EXAMPLES:
   my-nimbie load                          Load next disc from hopper
@@ -21412,7 +21427,7 @@ EXAMPLES:
   my-nimbie status                        Show device state or batch progress
   my-nimbie camera -- my-nimbie load      Film the Nimbie while it loads a disc
 
-  my-nimbie batch                         List available flavors /or/ run DEFAULT command if set in config file!
+  my-nimbie batch                         List flavors, or run DEFAULT command if configured
   my-nimbie batch readdvd --offset 349    Read DVDs, numbering from 350
   my-nimbie batch --target-dir /out ripdvd   Override output directory
   my-nimbie --dry batch ripdvd            Dry-run: show what would happen
@@ -21431,8 +21446,9 @@ BATCH FLAVORS:
 
 MONITORING A RUNNING BATCH:
   my-nimbie status              One-time hardware + batch status snapshot
-  my-nimbie monitor             Ongoing status (device state + {DEFAULT_STATUS_JSON})
-  Logfile:    tail -f {DEFAULT_LOGFILE}   (log created with -D/-DD or -L)
+  my-nimbie monitor             Ongoing status (device state + status-log.json)
+  Status log: {DEFAULT_STATUS_JSON}
+  Logfile:    {DEFAULT_LOGFILE}  (tail -f; with -D/-DD or -L)
   kill -USR1 <pid_of_running_my-nimbie>   Print live status to batch process stderr
 
 DETAILED HELP:
