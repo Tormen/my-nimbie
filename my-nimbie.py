@@ -17899,9 +17899,15 @@ fi
         holder = types.SimpleNamespace(pid=6747)
         mod = sys.modules[__name__]
         buf = io.StringIO()
-        with mock.patch.object(mod, "_own_run_only", lambda verb: None), \
+        def own_run_only(_verb: str) -> None:
+            return None
+
+        def parse_holder_of(_content: str) -> types.SimpleNamespace:
+            return holder
+
+        with mock.patch.object(mod, "_own_run_only", own_run_only), \
                 mock.patch.object(mod, "run_holder", lambda: "x"), \
-                mock.patch.object(mod, "parse_holder", lambda c: holder), \
+                mock.patch.object(mod, "parse_holder", parse_holder_of), \
                 mock.patch.object(BatchStatus, "read_file", staticmethod(lambda: sf)), \
                 mock.patch.object(mod, "write_shared") as ws, \
                 contextlib.redirect_stdout(buf):
