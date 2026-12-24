@@ -171,6 +171,7 @@ _place	TestAlign.test_a_long_recording_goes_to_the_day_with_two_episodes	88 minu
 align	TestAlign.test_each_hidden_date_of_a_full_row_is_found_again	one date hidden at a time
 _Run	TestAlign.test_the_days_of_a_disc_nobody_could_read_are_passed_over_freely	two copied discs, 32 missing between them
 _place	TestAlign.test_the_evidence_names_the_neighbours	a disc dated 13.12.15 that holds a broadcast of 28.12.15
+_names_show	TestAlign.test_the_shows_own_words_in_a_title_tell_no_day	a disc alone whose title is the show, and an anniversary broadcast named after it
 _tag_reader	TestRecordingTag.test_a_form_that_makes_no_one_word_is_refused	`{{disc}}{{title}}`, `DVD {{disc}}.{{title}}`
 _TAG_FORM	TestRecordingTag.test_a_form_that_makes_no_one_word_is_refused	`{{disc}}{{title}}`, `DVD {{disc}}.{{title}}`
 _TAG_FORM	TestRecordingTag.test_any_form_that_keeps_the_numbers_apart	`QN2.{{DISC}}_1{{Title}}.x`
@@ -265,6 +266,7 @@ settle	TestSettle.test_a_name_that_is_in_an_episodes_title_speaks_for_its_day	a 
 settle	TestSettle.test_a_recording_that_the_menu_does_not_name_says_so	an empty cell, with an answer; a text of no known show
 settle	TestSettle.test_a_disc_that_is_not_there_parts_its_neighbours	two copied discs, 32 missing between them
 _Said	TestSettle.test_a_day_typed_and_an_episode_agree	the day of a proposal and an episode typed below it
+settle	TestSettle.test_a_shows_name_in_an_episodes_title_speaks_for_no_day	the first disc: two names of one show
 write_lists	TestWriteLists.test_a_list_for_each_show_and_one_for_the_rest	the columns, their order, the modes, the lists' order
 _COLUMNS	TestWriteLists.test_what_a_cell_shows	each column's text; tabs and line ends of a menu
 _spans	TestWriteLists.test_what_a_cell_shows	two in a row, a gap, another season

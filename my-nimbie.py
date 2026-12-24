@@ -10159,6 +10159,12 @@ def _common(texts: Sequence[set[str]]) -> set[str]:
     return {w for w, n in counts.items() if n > 1 and 5 * n > len(texts)}
 
 
+def _names_show(word: str, show: Iterable[str]) -> bool:
+    """Whether WORD is one of the words SHOW of a show's names, cut short or
+    misspelt too. A longer word is another one: `Quizabend` tells more than `Quiz`."""
+    return any(_same_word(word, own) and len(word) < len(own) + 2 for own in show)
+
+
 def _same_word(a: str, b: str) -> bool:
     """Whether A and B are one word: cut short, or a letter or two apart (`Zwillinge`, `Zwillings`)."""
     if min(len(a), len(b)) < 4:
@@ -10267,8 +10273,8 @@ def _shares_day(row: Recording, before: Recording | None) -> bool:
 
 def _place(rows: Sequence[Recording], guide: Mapping[datetime.date, Sequence[str]],
            common: set[str], missing: Collection[int]) -> Iterator[Proposal]:
-    """The proposals for one run of ROWS, whose settled days ascend. COMMON are
-    the words of the show's names that tell no broadcast, MISSING as in `align`."""
+    """The proposals for one run of ROWS, whose settled days ascend. COMMON are the
+    words of the recordings' names that tell no broadcast, MISSING as in `align`."""
     days = sorted(guide)
     heard = [{w for title in guide[d] for w in _words(title)} for d in days]
     usual = _common(heard)
@@ -10322,14 +10328,15 @@ def _place(rows: Sequence[Recording], guide: Mapping[datetime.date, Sequence[str
 
 
 def align(rows: Iterable[Recording], days: Iterable[tuple[datetime.date, str]],
-          missing: Collection[int] = ()) -> tuple[Proposal, ...]:
+          missing: Collection[int] = (), show: Iterable[str] = ()) -> tuple[Proposal, ...]:
     """The broadcast days the recordings ROWS of one show can be, for those
     without a settled one: the discs were filled in the order of the
     broadcasts, so a recording lies between the settled ones around it. DAYS
     are the guide's entries, (day, title) each. MISSING are the discs nobody
-    could read: any number of broadcasts can be on them. All days of the best
-    ways to lay the recordings over the guide's days are given: ties stay
-    alternatives."""
+    could read: any number of broadcasts can be on them. SHOW are the show's
+    names: a recording that says no more than them says nothing of its day, also
+    where an episode's title has them. All days of the best ways to lay the
+    recordings over the guide's days are given: ties stay alternatives."""
     ordered = sorted(rows, key=lambda r: (r.disc, r.title))
     guide: dict[datetime.date, list[str]] = {}
     for day, title in days:
@@ -10339,7 +10346,9 @@ def align(rows: Iterable[Recording], days: Iterable[tuple[datetime.date, str]],
     for r in ordered:
         if r.day is not None:
             guide.setdefault(r.day, [])   # a settled day orders the others, whether the guide has it or not
-    common = _common([_words(r.name.text) for r in ordered])
+    words = [_words(r.name.text) for r in ordered]
+    named = {word for name in show for word in _words(name)}
+    common = _common(words) | {word for one in words for word in one if _names_show(word, named)}
     out: list[Proposal] = []
     for run, ascending in _runs(ordered):
         if ascending:
@@ -11162,13 +11171,14 @@ def settle(discs: Mapping[int, Disc], answers: Answers, replies: Mapping[str, Se
                             None, episodes, folge, library, lookup is not None, name.text,
                             "; ".join(filter(None, notes)), said.omit, said.unreadable))
     missing = set(range(min(discs, default=0), max(discs, default=0))).difference(discs)
+    names = {show.name: (show.name, *show.aliases) for show in series.values()}
     proposals: dict[tuple[int, int], Proposal] = {}
     for show, recorded in of_show.items():
         if show not in lookups:
             continue
         gaps = lookups[show].state != "complete"   # what it lacks can be the day of any recording
         for p in align(recorded, [(entry.day, entry.title) for entry in replies[show].guide
-                                  if entry.day is not None and entry.day <= _today()], missing):
+                                  if entry.day is not None and entry.day <= _today()], missing, names[show]):
             proposals[p.disc, p.title] = dataclasses.replace(p, or_none=p.or_none or gaps)
 
     def finished(row: Row) -> Row:
@@ -24813,6 +24823,14 @@ class TestAlign(unittest.TestCase):
         self.assertEqual(self.weeks(rows, self.guide(titles={4: "Der Zwillings-Abend"})), {2: [4]})
         self.assertNotEqual(self.weeks(rows, self.guide()), {2: [4]})
 
+    def test_the_shows_own_words_in_a_title_tell_no_day(self) -> None:
+        # one recording, as from the first disc: no other tells that every name has these words
+        titles = {4: "Best of Quiz, with QN", 7: "The Nightingale"}
+        for text, week in (("Quiz Night", []), ("Quizz Nigh", []), ("QN-Show", []), ("Quiz Nightingale", [7])):
+            with self.subTest(text=text):
+                got = align([self.row(1, text)], self.guide(titles=titles), show=("Quiz Night", "the QN-Show"))
+                self.assertEqual([self.MONDAYS.index(day) for p in got for day in p.days], week, got)
+
     def test_a_word_most_titles_have_tells_no_day(self) -> None:
         rows = [self.settled(1, 0), self.row(2, "Quiz Night Folge"), self.settled(3, 3)]
         self.assertEqual(self.weeks(rows, self.guide(titles={1: "Finale"})), {2: [1, 2]})
@@ -25596,7 +25614,7 @@ class TestSettle(unittest.TestCase):
     """settle: what each recording is, from its menu, the user's answers, and the shows' guides and library files."""
 
     FORM: Final = "D-{{disc}}.{{title}}"
-    SERIES: Final = {"quiz-night": Series("Quiz Night", ("Mo-Quiz",)), "cooking": Series("Cooking Duel")}
+    SERIES: Final = {"quiz-night": Series("Quiz Night", ("Mo-Quiz", "Monday Show")), "cooking": Series("Cooking Duel")}
     # an episode every Monday from 2018-01-08; 2018-02-12 has two in a row; older days of every other kind
     GUIDE: Final = """
         2012-06-04 S03E20 Folge 20 | 2012-06-04 S03E22 Folge 22 | 2013-09-02 S03E40 Folge 40 | 2013-09-02 S04E01 Folge 41
@@ -25879,6 +25897,16 @@ class TestSettle(unittest.TestCase):
             with self.subTest(menu=menu):
                 rows = self.settle("Quiz Night 22.1.18", menu, "Quiz Night 12.2.18")
                 self.assertEqual(rows["D-243.2"].proposed, proposed, rows["D-243.2"].note)
+
+    def test_a_shows_name_in_an_episodes_title_speaks_for_no_day(self) -> None:
+        for menu, title, day in (("Quiz Night", "Best of Quiz Night", None), ("Monday Show", "A Monday off", None),
+                                 ("Quiz Night Pirates", "The Pirates", self.day("2018-01-15"))):
+            with self.subTest(menu=menu):
+                guide = [dataclasses.replace(entry, title=title) if entry.episode == "S07E02" else entry
+                         for entry in self.reply().guide]
+                reply = dataclasses.replace(self.reply(), guide=tuple(guide))
+                row = self.settle(menu, replies={"Quiz Night": reply})["D-243.1"]
+                self.assertEqual((row.series, row.proposed), ("Quiz Night", day), row.note)
 
     def test_a_guide_with_gaps_proposes_nothing_and_notes_the_day(self) -> None:
         menu = ("Quiz Night 8.1.18", "Quiz Night", "Quiz Night 22.1.18")
