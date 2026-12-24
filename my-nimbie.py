@@ -9487,7 +9487,8 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
 
 # ---------------------------------------------------------------------------
 # Catalog, the reading half: what the copied DVDs hold, from their files alone
-# (no USB, no drive): titles, menu, names, and proposed broadcast days
+# (no USB, no drive): titles, menu, names, proposed broadcast days, and the
+# name a recording has for good
 # ---------------------------------------------------------------------------
 SECTOR: Final = 2048
 # A failed read leaves a hole of 512 sectors and more; the older recorder's own tables are padded
@@ -10244,6 +10245,32 @@ def align(rows: Iterable[Recording], days: Iterable[tuple[datetime.date, str]]) 
         else:
             out += [Proposal(r.disc, r.title, (), True, "the settled days around it run backwards") for r in run]
     return tuple(out)
+
+
+# A form by which a recording is one word in a file, on a command line and in a file name: `{{disc}}` and
+# `{{title}}`, each once, something other than a digit between them; a dash in front would make it an option.
+_TAG_FORM: Final = re.compile(r"(?!-)[\w.-]*\{\{(disc|title)\}\}[\w.-]*[A-Z_.-][\w.-]*"
+                              r"\{\{(?!\1)(?:disc|title)\}\}[\w.-]*", re.ASCII | re.IGNORECASE)
+
+
+def _tag_reader(form: str) -> re.Pattern[str]:
+    """What the names `recording_tag` writes by FORM look like, in any case,
+    their numbers as the groups `disc` and `title`. A form that makes no one
+    word of a recording is ERROR 246."""
+    if not _TAG_FORM.fullmatch(form):
+        err("246", f"recording_tag = `{form}` cannot name a recording: it needs `{{{{disc}}}}` and `{{{{title}}}}`, "
+                   f"each once, with something other than a digit between them; besides them it may hold "
+                   f"letters without accents, digits, `-`, `_` and `.`, and it does not begin with `-`")
+    return re.compile(expand_naming_vars(form.replace(".", "[.]"), {"DISC": "(?P<disc>[0-9]+)",
+                                                                    "TITLE": "(?P<title>[0-9]+)"}),
+                      re.ASCII | re.IGNORECASE)
+
+
+def recording_tag(form: str, disc: int, title: int) -> str:
+    """The name for good of the recording that is TITLE of DISC, by FORM: with
+    `D-{{disc}}.{{title}}` it is `D-009.2`, the disc in three digits or more."""
+    _tag_reader(form)   # refuses a form that cannot be read back
+    return expand_naming_vars(form, {"DISC": f"{disc:03d}", "TITLE": str(title)})
 
 
 # ---------------------------------------------------------------------------
@@ -23508,6 +23535,32 @@ class TestAlign(unittest.TestCase):
     def test_an_empty_guide_proposes_nothing(self) -> None:
         got, = align([self.row(1)], [])
         self.assertEqual((got.days, got.or_none, got.evidence), ((), True, "the guide is empty"))
+
+
+class TestRecordingTag(unittest.TestCase):
+    """recording_tag: a recording's name for good, one word that tells its disc and title."""
+
+    def test_the_disc_has_three_digits_or_more(self) -> None:
+        for disc, title, tag in ((9, 2, "D-009.2"), (209, 12, "D-209.12"), (1000, 2, "D-1000.2")):
+            with self.subTest(disc=disc):
+                self.assertEqual(recording_tag("D-{{disc}}.{{title}}", disc, title), tag)
+
+    def test_any_form_that_keeps_the_numbers_apart(self) -> None:
+        for form, tag in (("{{disc}}-{{title}}", "009-2"), ("{{title}}of{{disc}}", "2of009"),
+                          ("QN2.{{DISC}}_1{{Title}}.x", "QN2.009_12.x")):
+            with self.subTest(form=form):
+                self.assertEqual(recording_tag(form, 9, 2), tag)
+
+    def test_a_form_that_makes_no_one_word_is_refused(self) -> None:
+        for form in ("{{disc}}{{title}}", "DVD {{disc}}.{{title}}", "{{disc}}0{{title}}", "D-{{disc}}", "",
+                     "{{disc}}.{{disc}}", "{{disc}}.{{title}}.{{disc}}", "D/{{disc}}.{{title}}", "{disc}.{title}",
+                     "{{disc}}.{{title}}{{show}}", "-{{disc}}.{{title}}", "\u00dc-{{disc}}.{{title}}",
+                     "D-{{disc}}.{{title}}\n"):
+            with self.subTest(form=form):
+                said = io.StringIO()
+                with self.assertRaises(Stopped), contextlib.redirect_stderr(said):
+                    recording_tag(form, 9, 2)
+                self.assertIn("ERROR 246 [1]: recording_tag = ", said.getvalue())
 
 
 class TestErrCodes(unittest.TestCase):

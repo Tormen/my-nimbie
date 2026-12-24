@@ -165,3 +165,5 @@ _Run	TestAlign.test_one_recording_too_many_can_be_either	more recordings than br
 _place	TestAlign.test_a_broadcast_not_recorded_leaves_alternatives	fewer recordings than broadcasts
 _place	TestAlign.test_a_long_recording_goes_to_the_day_with_two_episodes	88 minutes are two episodes
 align	TestAlign.test_each_hidden_date_of_a_full_row_is_found_again	one date hidden at a time
+_tag_reader	TestRecordingTag.test_a_form_that_makes_no_one_word_is_refused	`{{disc}}{{title}}`, `DVD {{disc}}.{{title}}`
+_TAG_FORM	TestRecordingTag.test_a_form_that_makes_no_one_word_is_refused	`{{disc}}{{title}}`, `DVD {{disc}}.{{title}}`
