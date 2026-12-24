@@ -5722,41 +5722,28 @@ def _make_device(config: configparser.ConfigParser, ctx: Ctx) -> NimbieDevice:
 # ---------------------------------------------------------------------------
 # Disc mount detection
 # ---------------------------------------------------------------------------
-def _force_mount_optical():
-    """Try to manually mount the optical disc drive.
+def optical_devices() -> set[str]:
+    """Every /dev/diskN that one `drutil status` names (`Name: /dev/diskN`, all
+    attached drives): only optical media, never a hard disk. Empty without
+    media; run_tool's exceptions when drutil is missing or hangs."""
+    return set(re.findall(r"\bName:\s*(/dev/disk\d+)\b", run_tool("drutil", "status", timeout=10).stdout))
 
-    Fallback for the display-sleep mount failure:
-    - macOS Disk Arbitration auto-mounts removable media when a disc is inserted.
-    - If the display is asleep when the disc is loaded, Disk Arbitration suppresses
-      the "disk arrived" event and the disc never appears in /Volumes/.
-    - caffeinate (started by cmd_batch) should prevent this entirely, but this
-      function is a safety net: if wait_for_mount() hasn't seen the disc halfway
-      through the timeout, we explicitly call `diskutil mount` to force it.
 
-    Uses `drutil status` (BSD device name field) to identify the optical drive
-    precisely — avoids the previous bug of accidentally trying to mount internal
-    HDDs or system volumes (which triggers a macOS admin auth prompt).
+def _force_mount_optical() -> bool:
+    """Mount the disc in the optical drive by hand; whether a mount was tried.
 
-    Returns True if a mount was attempted (regardless of success).
-    """
+    The fallback for a disc macOS does not mount by itself: with the display
+    asleep, Disk Arbitration suppresses the "disk arrived" event and the disc
+    never appears in /Volumes/. The batch's caffeinate prevents that; this is
+    for when it did not, asked by wait_for_mount halfway through its timeout.
+    Only optical_devices are mounted: a try at an internal disk raises macOS's
+    admin password prompt."""
     try:
-        # Use drutil to find the BSD name of the disc in the optical drive.
-        # Output contains a line like:  BSD Name: disk4
-        result = run_tool("drutil", "status", timeout=10)
-        if result.returncode != 0 or "No Media Inserted" in result.stdout:
-            dbg("force_mount_optical: no media in optical drive")
-            return False
-        bsd_name = None
-        for line in result.stdout.splitlines():
-            if "BSD Name:" in line:
-                bsd_name = line.split("BSD Name:")[-1].strip()
-                break
-        if not bsd_name:
-            dbg("force_mount_optical: could not find BSD Name in drutil output")
-            return False
-        dbg(f"force_mount_optical: trying diskutil mount /dev/{bsd_name}")
-        run_tool("diskutil", "mount", f"/dev/{bsd_name}", timeout=15)
-        return True
+        devices = sorted(optical_devices())
+        dbg(f"force_mount_optical: drutil names {devices or 'no disc'}")
+        for device in devices:
+            run_tool("diskutil", "mount", device, timeout=15)
+        return bool(devices)
     except Exception as e:
         dbg(f"force_mount_optical: error: {e}")
         return False
@@ -17991,6 +17978,36 @@ class TestMountTimeout(unittest.TestCase):
     def test_b_a_video_ts_folder_at_the_mount_point_is_no_mount(self) -> None:
         os.makedirs(os.path.join(scratch(), "mnt", "VIDEO_TS"))
         self._stops_in_every_verb()
+
+    @staticmethod
+    def _mounts() -> list[str]:
+        return [c for c in calls(scratch()) if c.startswith("diskutil mount")]
+
+    def test_c_a_disc_macos_does_not_mount_is_mounted_by_hand(self) -> None:
+        """The fallback looked for `BSD Name:`, which drutil never prints, so it mounted nothing."""
+        s = scratch()
+        write_fake_tool(s, "drutil", _LoadRun.DRUTIL_MEDIA)   # Type: DVD-ROM              Name: /dev/disk4
+        write_fake_tool(s, "diskutil", """printf '%s\\n' "diskutil $*" >> '{S}/calls'
+[ "$*" = "mount /dev/disk4" ] && echo '{S}/mnt' > '{S}/mounted'
+""")
+        with FakeClock():
+            self.assertTrue(wait_for_mount(os.path.join(s, "mnt"), 60, 1))
+        self.assertEqual(self._mounts(), ["diskutil mount /dev/disk4"])
+
+    def test_d_without_media_nothing_is_mounted_by_hand(self) -> None:
+        with FakeClock():
+            self.assertFalse(wait_for_mount(os.path.join(scratch(), "mnt"), 60, 1))
+        self.assertIn("drutil status", calls(scratch()))
+        self.assertEqual(self._mounts(), [])
+
+    def test_e_only_the_drive_that_holds_a_disc_is_mounted(self) -> None:
+        """Two drives, the first one empty."""
+        write_fake_tool(scratch(), "drutil", """printf '%s\\n' "drutil $*" >> '{S}/calls'
+printf '           Type: No Media Inserted\\n\\n           Type: DVD-ROM              Name: /dev/disk12\\n'
+""")
+        with FakeClock():
+            self.assertFalse(wait_for_mount(os.path.join(scratch(), "mnt"), 60, 1))
+        self.assertEqual(self._mounts(), ["diskutil mount /dev/disk12"])
 
 
 class TestTrashTarget(unittest.TestCase):
