@@ -25337,11 +25337,18 @@ class TestKnownEpisodes(unittest.TestCase):
                 (self.reply() + self.reply(), "it has 2 `# guide` and 2 `# end` lines, not one of each"),
                 (self.reply(row, state="-"), "`` is no state of a guide"),
                 (self.reply("1999-09-03|S01E01|Folge 1"), "row 1 has 3 columns, not 4"),
+                (self.reply(row, "1999-09-04|S01E02|Folge 2|-|-"), "row 2 has 5 columns, not 4"),
                 (self.reply(row, "3.9.1999|S01E01|Folge 1|-"), "Invalid isoformat string: '3.9.1999'"),
                 (self.reply("1999-09-03|-|Folge 1|-"), "row 1 has `-` for an episode"),
                 (self.reply("1999-09-03|E01|Folge 1|/library/a.mkv"), "row 1 has `E01` for an episode")):
             with self.subTest(why=why):
                 self.assertEqual(self.ask(text), SeriesReply(f"{self.tool} --infos gave no whole reply: {why}"))
+
+    def test_a_byte_that_is_no_text_costs_its_own_letter(self) -> None:
+        Path(self.s, "reply").write_bytes(self.reply("1999-09-03|S01E01|K\u00fcche|-").encode("latin-1"))
+        latin = write_fake_tool(self.s, "latin", "cat '{S}/reply'\nprintf 'K\\374che\\n' >&2\n")
+        got = known_episodes(f"{latin} {{{{series}}}}", "Quiz Night")
+        self.assertEqual((got.failed, [entry.title for entry in got.guide]), ("", ["K\ufffdche"]))
 
     def test_a_title_with_another_line_separator_is_one_row(self) -> None:
         got = self.ask(self.reply("1999-09-03|S01E01|The\u2028Extra|-"))
@@ -25454,6 +25461,8 @@ class TestSettle(unittest.TestCase):
             ("S07E03",), ("Folge 703",), (), True, "Mo-Quiz 22.1.18", "", False, ""))
         special = self.one("Quiz Night 5.2.18")
         self.assertEqual((special.episodes, special.folge), (("S07E05",), ()), "a title that is no running number")
+        small = SeriesReply("", "complete", (Entry(self.day("2018-01-22"), "S07E03", "folge 703"),))
+        self.assertEqual(self.settle("Quiz Night 22.1.18", replies={"Quiz Night": small})["D-243.1"].folge, ("folge 703",))
 
     def test_a_day_of_two_in_a_row_gives_both_to_eighty_minutes_and_none_to_less(self) -> None:
         both, neither = ("S07E06", "S07E07"), "the guide has S07E06 and S07E07 that day"
@@ -25534,6 +25543,10 @@ class TestSettle(unittest.TestCase):
             with self.subTest(menu=menu):
                 row = self.settle(menu, replies=replies)["D-243.1"]
                 self.assertEqual(([file.path for file in row.library], row.asked), ([mine[0]], asked))
+        # dated, it stands for its day too
+        dated = ("/library/S07E03 - [D-243.1].mkv", "2018-01-22", "S07E03")
+        rows = self.settle("Quiz Night 29.1.18", "Quiz Night 22.1.18", held=[dated])
+        self.assertEqual([[file.path for file in row.library] for row in rows.values()], [[dated[0]]] * 2)
         self.assertEqual(self.settle("Quiz Night", replies={"Quiz Night": self.reply(*others)})["D-243.1"].library, ())
 
     def test_two_recordings_of_one_day_name_each_other(self) -> None:
@@ -25545,6 +25558,9 @@ class TestSettle(unittest.TestCase):
         rows = self.rows(discs, "", {"Quiz Night": self.reply()})
         self.assertEqual([row.note for row in rows.values()], [
             "same day: D-269.1, D-270.1", "same day: D-268.1, D-270.1", "same day: D-268.1, D-269.1"])
+        rows = self.settle("Quiz Night 29.1.18", "Quiz Night 29.1.18", answers="D-243.2 omit\n")
+        self.assertEqual([row.note for row in rows.values()], ["same day: D-243.2", "same day: D-243.1"],
+                         "one the user leaves out is of that day all the same")
 
     def test_an_answered_show_goes_with_the_menus_day(self) -> None:
         for answer, series, episodes in (("", None, ()), ("quiz-night", "Quiz Night", ("S07E03",)),
@@ -25641,6 +25657,19 @@ class TestSettle(unittest.TestCase):
         rows = self.settle("Quiz Night 15.1.18", "Quiz Night", "Quiz Night 18.1.18")
         self.assertEqual((rows["D-243.2"].proposed, rows["D-243.2"].note),
                          (None, "2018-01-15 or a day the guide lacks"))
+
+    def test_each_show_has_its_proposals_from_its_own_guide(self) -> None:
+        duel = SeriesReply("", "complete", tuple(Entry(self.day(f"2018-01-{day}"), f"S01E{day}", "") for day in (10, 17, 24)))
+        rows = self.settle("Quiz Night 8.1.18", "Cooking Duel 10.1.18", "Quiz Night", "Cooking Duel", "Quiz Night 22.1.18",
+                           "Cooking Duel 24.1.18", replies={"Quiz Night": self.reply(), "Cooking Duel": duel})
+        self.assertEqual((rows["D-243.3"].proposed, rows["D-243.4"].proposed),
+                         (self.day("2018-01-15"), self.day("2018-01-17")))
+
+    def test_a_name_that_is_in_an_episodes_title_speaks_for_its_day(self) -> None:
+        for menu, proposed in (("Quiz Night", None), ("Quiz Night Winter", self.day("2018-02-05"))):
+            with self.subTest(menu=menu):
+                rows = self.settle("Quiz Night 22.1.18", menu, "Quiz Night 12.2.18")
+                self.assertEqual(rows["D-243.2"].proposed, proposed, rows["D-243.2"].note)
 
     def test_a_guide_with_gaps_proposes_nothing_and_notes_the_day(self) -> None:
         menu = ("Quiz Night 8.1.18", "Quiz Night", "Quiz Night 22.1.18")

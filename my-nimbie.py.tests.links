@@ -231,6 +231,7 @@ _LOOKUP_SECONDS	TestKnownEpisodes.test_no_command_and_one_that_does_not_run_or_e
 expand_vars	TestKnownEpisodes.test_a_command_that_cannot_be_one_stops_naming_its_key	`{{show}}` in a command, not in a folder's name
 _ask	TestKnownEpisodes.test_what_a_command_leaves_running_costs_no_whole_reply	a whole reply, exit 0 and a child that sleeps on
 _ask	TestKnownEpisodes.test_a_command_that_hangs_is_ended_with_all_it_started	a child of a command that hangs
+_ask	TestKnownEpisodes.test_a_byte_that_is_no_text_costs_its_own_letter	Latin-1 on stdout and stderr
 settle	TestSettle.test_a_dated_recording_has_its_day_and_its_number	a menu with its day; a title that is no running number
 settle	TestSettle.test_a_day_without_its_year_is_the_one_nearest_to_the_discs	`22.1.` on discs of three years, and on one without a date
 settle	TestSettle.test_a_menu_that_contradicts_itself_gives_no_day_and_says_so	the wrong weekday, with and without the year; a year far from the disc's
@@ -255,6 +256,8 @@ _Lookup	TestSettle.test_what_a_guide_with_gaps_lacks_is_taken_as_typed	a partial
 settle	TestSettle.test_a_guide_with_gaps_proposes_nothing_and_notes_the_day	the same days in a complete and a partial guide
 settle	TestSettle.test_a_broadcast_yet_to_come_is_proposed_to_none	the last broadcast is next week, and was yesterday
 _Lookup	TestSettle.test_a_number_the_library_has_under_another_day_is_noted_and_no_more	another day, none, one number on many days, half and whole of a double
+settle	TestSettle.test_each_show_has_its_proposals_from_its_own_guide	two shows in turn on one disc
+settle	TestSettle.test_a_name_that_is_in_an_episodes_title_speaks_for_its_day	a word that one title of the guide has
 write_lists	TestWriteLists.test_a_list_for_each_show_and_one_for_the_rest	the columns, their order, the modes, the lists' order
 _COLUMNS	TestWriteLists.test_what_a_cell_shows	each column's text; tabs and line ends of a menu
 _spans	TestWriteLists.test_what_a_cell_shows	two in a row, a gap, another season
