@@ -2980,6 +2980,7 @@ class BatchStatus:
         self.disc_target_dir = ""   # full path of the current disc's output directory
         self.current = "starting"
         self.started = datetime.datetime.now()
+        self.disc_started: datetime.datetime | None = None   # when work on disc_nr began
         self.last_update = self.started
         self.disc_load_start: float | None = None  # when current disc loading began (for total time)
         self.disc_results: list[DiscResult] = []  # list of dicts: {index, dir_name, size, elapsed, total_elapsed, rc, result}
@@ -2992,13 +2993,15 @@ class BatchStatus:
     def update(self, current: str, disc_nr: int | None=None, command: str | None=None, disc_target_dir: str | None=None) -> None:
         """Update state and rewrite status file."""
         self.current = current
+        self.last_update = datetime.datetime.now()
         if disc_nr is not None:
+            if disc_nr != self.disc_nr:
+                self.disc_started = self.last_update
             self.disc_nr = disc_nr
         if command is not None:
             self.command = command
         if disc_target_dir is not None:
             self.disc_target_dir = disc_target_dir
-        self.last_update = datetime.datetime.now()
         self._write_file()
 
     def start_disc_timer(self) -> None:
@@ -3160,6 +3163,8 @@ class BatchStatus:
                 f"front_bin_capacity={self.front_holds}",   # what lies in the bins: bin_count
                 f"lower_bin_capacity={self.lower_holds}",
             ]
+            if self.disc_started:
+                lines.append(f"disc_started={self._ts(self.disc_started)}")
             if self.target_dir:
                 lines.append(f"target_dir={self.target_dir}")
             if self.idx_offset is not None:
@@ -8454,26 +8459,18 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
             msg(f"  Command:     {cli_str}")
         msg(f"  Flavor:      {sf.get('flavor', '?')}")
 
-        # Build "Running:" line with disc number, index, state, and elapsed
-        disc_nr = sf.get('disc_nr', '?')
-        running_parts = [f"disc {disc_label(disc_nr, sf.get('idx_offset'))}"]
-        started_str = sf.get("started")
-        if started_str:
+        def since(key: str) -> str:
+            """How long ago the status file's time KEY was, "" when it holds none."""
             try:
-                started = datetime.datetime.strptime(started_str, "%Y-%m-%d %H:%M:%S")
-                elapsed = datetime.datetime.now() - started
-                total_secs = int(elapsed.total_seconds())
-                hours, remainder = divmod(total_secs, 3600)
-                mins, secs = divmod(remainder, 60)
-                if hours > 0:
-                    elapsed_str = f"{hours}h {mins:02d}m {secs:02d}s"
-                else:
-                    elapsed_str = f"{mins}m {secs:02d}s"
-                running_parts.append(elapsed_str)
+                begun = datetime.datetime.strptime(sf.get(key, ""), "%Y-%m-%d %H:%M:%S")
             except ValueError:
-                pass
-        current = sf.get('current', '?')
-        msg(f"  Running:     {', '.join(running_parts)} — {current}")
+                return ""
+            return BatchStatus.fmt_elapsed((datetime.datetime.now() - begun).total_seconds())
+
+        disc, current = disc_label(sf.get('disc_nr', '?'), sf.get('idx_offset')), sf.get('current', '?')
+        msg(f"  Running:     {', '.join(filter(None, (f'disc {disc}', since('disc_started'))))} — {current}")
+        if run_time := since("started"):
+            msg(f"  Run time:    {run_time}")
 
         msg(f"  Accepted:    {sf.get('accepted', '?')}")
         msg(f"  Rejected:    {sf.get('rejected', '?')}")
@@ -8856,8 +8853,8 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
                 err("055", f"Disc already in drive: {look.where}\n\n"
                     f"  Cannot load a new disc — there is already one in the drive.\n\n"
                     f"  Options:\n"
-                    f"    my-nimbie eject go           — the disc to the front bin, recorded UNVERIFIED; then retry\n"
-                    f"    my-nimbie next --use-loaded  — process the disc already in the drive")
+                    f"    my-nimbie next --use-loaded  — process the disc already in the drive\n"
+                    f"    my-nimbie reject go          — take it out unread: below the Nimbie; then retry")
 
         msg(f"Processing next disc (flavor: {flavor_label})")
         msg(f"  Command:    {on_load}")
@@ -9202,9 +9199,9 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 err("060", f"Disc already in drive: {look.where}\n\n"
                     f"  Cannot start batch — there is already a disc in the drive.\n\n"
                     f"  Options:\n"
-                    f"    my-nimbie eject go            — the disc to the front bin, recorded UNVERIFIED; then retry\n"
                     f"    my-nimbie batch --use-loaded  — process the disc in the drive as first disc,\n"
-                    f"                                    then continue batch from hopper")
+                    f"                                    then continue batch from hopper\n"
+                    f"    my-nimbie reject go           — take it out unread: below the Nimbie; then retry")
 
         msg(f"Batch mode started (flavor: {flavor_label})")
         msg(f"  Command:    {on_load}")
@@ -10459,6 +10456,19 @@ class TestStatusFileWrite(unittest.TestCase):
         self.assertEqual(os.listdir(os.path.dirname(path)), ["status"])
         b.update("running", disc_nr=8)
         self.assertEqual(BatchStatus.read_file()["disc_nr"], "8")
+
+    def test_ab_a_discs_time_begins_with_its_number(self) -> None:
+        self._status()
+        b = BatchStatus("readdvd", "/Volumes/DVD", "/out", mode="batch", result_file=os.path.join(scratch(), "r"))
+        b.update("starting")
+        self.assertNotIn("disc_started", BatchStatus.read_file())
+        b.update("loading", disc_nr=1)
+        long_ago = datetime.datetime(2026, 12, 24, 11, 52, 6)
+        b.disc_started = long_ago
+        b.update("running command", disc_nr=1)
+        self.assertEqual(BatchStatus.read_file()["disc_started"], "2026-12-24 11:52:06", "the same disc")
+        b.update("loading", disc_nr=2)
+        self.assertGreater(b.disc_started, long_ago, "the next one")
 
     def test_b_a_clear_stop_cut_midway_keeps_the_stop_and_leaves_no_temp(self) -> None:
         path = self._status()
@@ -13830,6 +13840,19 @@ class TestLiveness(_HeldRun):
         self.assertEqual(rc, 0, out)
         self.assertIn(f"'my-nimbie {mode}' in progress:", out)
         return self._bin_lines(out)
+
+    def test_l_the_time_beside_a_disc_is_the_discs_own_real_case(self) -> None:
+        # 2026-12-24 11:58:26: "Running: disc #509 (2 of this run), 6m 20s — loading", 24 s after #509 was begun
+        def ago(secs: int) -> str:
+            return (datetime.datetime.now() - datetime.timedelta(seconds=secs)).strftime("%Y-%m-%d %H:%M:%S")
+
+        self._v23("batch")
+        with open(STATUS_FILE, "a") as f:
+            f.write(f"disc_nr=2\nidx_offset=507\ncurrent=loading\nstarted={ago(380)}\ndisc_started={ago(24)}\n")
+        rc, out = self._main(["status"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"(?m)^  Running:     disc #509 \(2 of this run\), 0m [23]\ds — loading$")
+        self.assertRegex(out, r"(?m)^  Run time:    6m [23]\ds$")
 
     def test_m_my_nimbie_alone_is_status_beside_a_run_real_case(self) -> None:
         # the owner, 2026-12-23: "my-nimbie for me to see the status of a runing session"; it
@@ -18417,8 +18440,20 @@ class TestStop(unittest.TestCase):
         self.assertEqual(len(at), 1, out)
         self.assertTrue(lines[at[0]].startswith("ERROR 060 [1]: Disc already in drive"), out)
         self.assertTrue(any(x.startswith("Summary:") for x in lines[:at[0]]), out)
-        self.assertEqual(lines[-1], "then continue batch from hopper", out)   # 060's own text runs to the end
+        self.assertIn("take it out unread: below the Nimbie; then retry", lines[-1], out)   # 060's own text ends it
         self.assertEqual(BatchStatus.read_file().get("stop"), "060 - ?", out)
+
+    def test_eb_a_disc_nobody_has_read_is_never_offered_to_the_front_bin(self) -> None:
+        # 055 and 060 named `eject go` first: typed as printed, an unread disc lay among the read ones
+        s = scratch()
+        write_fake_tool(s, "drutil", _FAKE_TOOLS["drutil"].replace("Type: No Media Inserted", "Type: DVD-ROM"))
+        for verb, code in (("next", "055"), ("batch", "060")):
+            rc, out = self._child("plain", verb)
+            self.assertEqual(rc, 1, out)
+            said = out[out.index(f"ERROR {code} [1]: Disc already in drive"):]
+            self.assertNotIn("my-nimbie eject go", said)
+            again, out_unread = said.index(f"my-nimbie {verb} --use-loaded"), said.index("my-nimbie reject go")
+            self.assertLess(again, out_unread, said)
 
     def test_f_read_stop_gives_the_recorded_stop_and_clear_stop_takes_it_away(self) -> None:
         import contextlib, io
