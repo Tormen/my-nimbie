@@ -184,6 +184,7 @@ _ISO_DAY	TestReadAnswers.test_every_form_of_an_answer	`2017-01-23`
 _EPISODE_SPAN	TestReadAnswers.test_every_form_of_an_answer	`S03E07-E08`
 _typed_year	TestReadAnswers.test_every_form_of_an_answer	`3.9.99`, a show's first evening, is 1999
 read_answers	TestReadAnswers.test_a_shows_key_or_name_goes_before_another_shows_words	`quiz` is a word of one show and the key of another
+_read_answer	TestReadAnswers.test_a_day_yet_to_come_is_none_of_a_recording	`2071-01-23`
 ANSWERS_REST	TestAnswersText.test_a_file_changed_just_now_is_read_again_once_it_rests	a file caught half saved
 answers_text	TestAnswersText.test_none_there_is_empty_only_while_there_never_was_one	the answers file was deleted
 _discs_text	TestDiscsFile.test_what_is_kept_is_read_back	a disc without a copy, a day or a menu

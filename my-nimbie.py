@@ -10008,12 +10008,16 @@ def _nearest(day: int, month: int, to: datetime.date) -> datetime.date | None:
     return min(dates, key=lambda d: abs(d - to), default=None)
 
 
+def _today() -> datetime.date:
+    return datetime.date.fromtimestamp(time.time())
+
+
 def _typed_year(digits: str) -> int:
     """The year written as DIGITS, two or four: of two, the latest one that is
     not in the future."""
     if len(digits) > 2:
         return int(digits)
-    this_year = datetime.date.fromtimestamp(time.time()).year
+    this_year = _today().year
     return this_year - (this_year - int(digits)) % 100
 
 
@@ -10360,7 +10364,7 @@ def _read_answer(line: int, text: str, shows: Mapping[str, str]) -> Answer:
     typed = parse_name(", ".join(m[0] for m in _TYPED_DAY.finditer(text)), (), None)
     spans: list[tuple[str, str, str]] = _EPISODE_SPAN.findall(text)
     show = " ".join(_EPISODE_SPAN.sub(" ", _TYPED_DAY.sub(" ", text)).split())
-    series = shows.get(_folded(show))
+    series, day = shows.get(_folded(show)), typed.date()
     why = ""
     if show and series is None:
         why = f"`{show}` is no show, no day such as 23.1.17, and no episode such as S03E07 or S03E07-E08"
@@ -10370,10 +10374,12 @@ def _read_answer(line: int, text: str, shows: Mapping[str, str]) -> Answer:
         why = "a day needs its year, such as 23.1.17"
     elif len(spans) + bool(typed.day_month) > 1:
         why = "one day or one episode is an answer, not several"
+    elif day is not None and day > _today():
+        why = f"{day} is yet to come"
     episodes = _episodes(*spans[0]) if spans and not why else ()
     if spans and not why and not episodes:
         why = f"E{int(spans[0][1]):02d}-E{int(spans[0][2]):02d} runs backwards"
-    return Answer(line, unreadable=why) if why else Answer(line, series, typed.date(), episodes)
+    return Answer(line, unreadable=why) if why else Answer(line, series, day, episodes)
 
 
 def _the_one(answers: Sequence[Answer]) -> Answer:
@@ -24143,6 +24149,16 @@ class TestReadAnswers(unittest.TestCase):
                                     "S03E07 or S03E07-E08")):
             with self.subTest(text=text):
                 self.assertEqual(self.one(text), Answer(1, unreadable=why))
+
+    def test_a_day_yet_to_come_is_none_of_a_recording(self) -> None:
+        with FakeClock(datetime.datetime(2026, 12, 24, 20, 15).timestamp()):
+            for text in ("24.12.2026", "24.12.26", "2026-12-24"):
+                with self.subTest(text=text):
+                    self.assertEqual(self.one(text), Answer(1, day=datetime.date(2026, 12, 24)))
+            for text, day in (("2071-01-23", "2071-01-23"), ("Quiz Night 23.1.2071", "2071-01-23"),
+                              ("25.12.2026", "2026-12-25"), ("25.12.26", "2026-12-25")):
+                with self.subTest(text=text):
+                    self.assertEqual(self.one(text), Answer(1, unreadable=f"{day} is yet to come"))
 
     def test_a_line_that_does_not_tell_its_recording_is_lost(self) -> None:
         got = self.read("# what the sleeves say\n\nD-236,3 omit\nD-236.4 omit\nD 236.5 omit\nrecordings omit\n")
