@@ -11551,7 +11551,7 @@ def _tell_answers(answers: Answers, rows: Iterable[Row], form: str) -> bool:
     """Name each of ANSWERS that does not count, by its line; whether there is one."""
     listed = {row.recording: row.unreadable for row in rows}
     wrong = {recording: (answer.line, why) for recording, answer in answers.by_recording.items()
-             if (why := listed.get(recording, "no list has such a recording"))}
+             if (why := listed.get(recording, "no list has such a recording: correct the line, or delete it"))}
     if answers.lost:
         lines = f"line {answers.lost[0]} does" if len(answers.lost) == 1 else f"lines {in_words(answers.lost, 'and')} do"
         _tell(f"{ANSWERS_FILE} {lines} not count",
@@ -11585,8 +11585,8 @@ class _Brought:
     """What a run brought up to date: the ROWS of all recordings, named by FORM,
     the LISTS that hold them, by name, and what each show's lookup said (REPLIES,
     by the show's name). LOST are the lines of the answers file that name no
-    recording; WRONG is whether there is one, or another answer or a menu could
-    not be read, or a list not be written."""
+    recording of the lists; WRONG is whether there is one, or another answer or
+    a menu could not be read, or a list not be written."""
     form: str
     rows: tuple[Row, ...]
     lists: Mapping[str, Sequence[Row]]
@@ -11624,6 +11624,8 @@ def _bring_up_to_date(config: configparser.ConfigParser, folder: Path, series: M
             _say("No episode numbers and nothing of the library: [commands] get_episode_infos is not set")
         rows = settle(discs, answers, replies, series, form, min_minutes)
         wrong = _tell_answers(answers, rows, form)
+        there = {row.recording for row in rows}
+        lost = (*answers.lost, *(its.line for name, its in answers.by_recording.items() if name not in there))
         if not dry_run:
             make_answers_file(folder)   # before DISCS_FILE, which says to the next run that there is one
             if now != kept:
@@ -11632,7 +11634,7 @@ def _bring_up_to_date(config: configparser.ConfigParser, folder: Path, series: M
         left = write_lists(folder, lists)
     unread = any(disc.path is not None and disc.menu is None for disc in discs.values())
     return _Brought(form, rows, {name: its for name, its in lists.items() if name not in left}, replies,
-                    answers.lost, wrong or unread or bool(left))
+                    lost, wrong or unread or bool(left))
 
 
 def _show_named(series: Mapping[str, Series], word: str) -> Series:
@@ -11732,7 +11734,8 @@ def _to_encode_now(config: configparser.ConfigParser, folder: Path, series: Mapp
     brought = _bring_up_to_date(config, folder, series, min_minutes, "" if force else name)
     rows = _rows_named(brought, order.show, order.words)
     if brought.lost:
-        _say(f"Nothing is encoded while a line of {ANSWERS_FILE} names no recording: it may say omit of one of these")
+        _say(f"Nothing is encoded while a line of {ANSWERS_FILE} names no recording of the lists: it may say omit of "
+             f"one that would be encoded")
         return "", 0, 1
     try:
         there = os.listdir(order.encoded)
@@ -26786,7 +26789,8 @@ class TestCatalog(_CatalogTest):
             f"Reading 3 finished copies in {self.folder}", "Asking for the guide of 1 show",
             "answers.tsv lines 4 and 8 do not count why: an answer begins with its recording, such as D-042.2",
             "answers.tsv line 2 does not count, for D-244.1 why: the guide has no S99E01",
-            "answers.tsv line 3 does not count, for D-900.1 why: no list has such a recording",
+            "answers.tsv line 3 does not count, for D-900.1 why: no list has such a recording: correct the line, or "
+            "delete it",
             "answers.tsv line 5 does not count, for D-245.1 why: lines 5 and 6 contradict each other")))
         self.assertEqual(self.cells("quiz-night.tsv")["D-243.1"]["episode"], "S07E03")
         self.answer("D-243.1 23.1.17\nx\n")
@@ -27169,14 +27173,16 @@ class TestCatalogEncode(_CatalogTest):
 
     def test_a_line_that_names_no_recording_holds_everything(self) -> None:
         self.copy("243 - DVD", text="Quiz Night 23.1.17")
-        self.answer("D-243,1 omit\n")
-        for argv in (("--ready", "quiz-night"), ("--encode", "quiz-night", "-F")):
-            rc, out, said = self.run_it(*argv)
-            self.assertEqual((rc, out), (1, []))
-            self.assertIn("answers.tsv line 1 does not count", said)
-            self.assertTrue(said.endswith("Nothing is encoded while a line of answers.tsv names no recording: it may say "
-                                          "omit of one of these"), said)
-        self.assertEqual((self.table.getvalue(), self.encodings()), ("", []))
+        for typed in ("D-243,1 omit", "D-234.1 omit", "D-243.11 omit"):   # each was meant for D-243.1
+            self.answer(f"{typed}\n")
+            for argv in (("--ready", "quiz-night"), ("--encode", "quiz-night", "-F")):
+                with self.subTest(typed=typed, argv=argv):
+                    rc, out, said = self.run_it(*argv)
+                    self.assertEqual((rc, out), (1, []))
+                    self.assertIn("answers.tsv line 1 does not count", said)
+                    self.assertTrue(said.endswith("Nothing is encoded while a line of answers.tsv names no recording of "
+                                                  "the lists: it may say omit of one that would be encoded"), said)
+                    self.assertEqual((self.table.getvalue(), self.encodings()), ("", []))
 
     def test_what_it_needs_is_checked_before_anything_is_read(self) -> None:
         self.copy("243 - DVD")

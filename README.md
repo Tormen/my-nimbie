@@ -527,8 +527,8 @@ A recording is held, and named with the reason, when its copy is gone, when you 
 or one of its show and day, unless the guide's numbers show that it is another episode.
 All of a show is held while the library cannot be asked. `-F` or `--force` takes all the
 same what the library has or may have. A recording without a day can only be found there
-by its name; how many those are is said. While a line of `answers.tsv` names no recording,
-nothing is encoded.
+by its name; how many those are is said. While a line of `answers.tsv` names no recording
+of the lists, nothing is encoded: a mistyped number may have been your `omit`.
 
 **Encoder interface.** `--ready` prints, and `--encode` passes on standard input, a table in
 UTF-8 with a tab between the columns and a header: `disc title length dir output`. `dir` is
