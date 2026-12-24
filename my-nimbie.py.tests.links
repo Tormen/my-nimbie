@@ -199,3 +199,5 @@ read_discs	TestReadDiscs.test_a_copy_removed_leaves_what_was_known	the folder of
 read_discs	TestReadDiscs.test_a_menu_that_could_not_be_read_is_tried_again	a menu that fails once
 read_discs	TestReadDiscs.test_two_links_to_one_copy_are_two_discs	two links to one copy
 _say	TestReadDiscs.test_a_refused_copy_leaves_what_was_known	disc 469: named with its reason
+_read_copy	TestReadDiscs.test_a_copy_moved_without_its_files_times_keeps_its_day	a copy moved to another disk, its files stamped anew
+_dvd_files	TestDiscDate.test_the_finders_files_have_no_say	a `.DS_Store` and a `._VTS_01_0.IFO` beside the DVD's own files

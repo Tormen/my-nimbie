@@ -9673,6 +9673,13 @@ def recordings(titles: Iterable[Title], min_minutes: float) -> tuple[Title, ...]
     return tuple(kept.values())
 
 
+def _dvd_files(video_ts: Path) -> list[Path]:
+    """The DVD's own files in the copy VIDEO_TS, in the order of their names:
+    whatever the Finder adds is none of them."""
+    # `._VTS_01_0.IFO` is the Finder's, on a disk of another system
+    return sorted(p for p in video_ts.iterdir() if p.suffix in (".IFO", ".BUP", ".VOB") and not p.name.startswith("."))
+
+
 # The older recorder starts its film with a copy of the disc's own file-system records: a UDF file set
 # descriptor (tag 256, version 2, little-endian), its recording time in local time from byte 16 on.
 _UDF_FILE_SET: Final = bytes((0x00, 0x01, 0x02, 0x00))
@@ -9681,7 +9688,7 @@ _UDF_FILE_SET: Final = bytes((0x00, 0x01, 0x02, 0x00))
 def disc_date(video_ts: Path) -> datetime.date | None:
     """The day the disc in the copy VIDEO_TS was written, as far as the copy
     tells: the older recorder's stamp inside its film, else the one time all
-    files of the folder share (a copy that kept the disc's file times; files
+    the DVD's files share (a copy that kept the disc's file times; files
     stamped while they were copied differ). A hint: a broadcast is mostly up to
     two months older, and at times some weeks younger, than its disc's stamp."""
     try:
@@ -9691,7 +9698,7 @@ def disc_date(video_ts: Path) -> datetime.date | None:
             with contextlib.suppress(ValueError):
                 year = int.from_bytes(head[18:20], "little")
                 return datetime.datetime(year, head[20], head[21], head[22], head[23]).date()
-        times = {int(p.stat().st_mtime) for p in video_ts.iterdir()}
+        times = {int(p.stat().st_mtime) for p in _dvd_files(video_ts)}
     except OSError as e:
         dbg(f"disc_date: {video_ts}: {e}")
         return None
@@ -10489,12 +10496,10 @@ def copy_reference(video_ts: Path) -> str:
     wherever the copy lies and whatever the Finder adds. Two copies whose films
     differ in their bytes alone share it: only reading them whole would tell."""
     digest = hashlib.sha256()
-    for path in sorted(video_ts.iterdir()):
-        # `._VTS_01_0.IFO` is the Finder's, on a disk of another system
-        if path.suffix in (".IFO", ".BUP", ".VOB") and not path.name.startswith("."):
-            digest.update(f"{path.name}\0{path.stat().st_size}\0".encode())
-            if path.suffix == ".IFO":
-                digest.update(path.read_bytes())
+    for path in _dvd_files(video_ts):
+        digest.update(f"{path.name}\0{path.stat().st_size}\0".encode())
+        if path.suffix == ".IFO":
+            digest.update(path.read_bytes())
     return digest.hexdigest()[:6]
 
 
@@ -23415,6 +23420,16 @@ class TestDiscDate(_CopyTest):
                 self.times(datetime.datetime(2026, 12, 1, 9, 30), datetime.datetime(2026, 12, 1, 9, 31))
                 self.assertIsNone(disc_date(self.video_ts), "stamped one by one while they were copied")
 
+    def test_the_finders_files_have_no_say(self) -> None:
+        for name in ("VTS_01_0.BUP", "VTS_01_0.IFO", "VTS_01_1.VOB"):
+            (self.video_ts / name).write_bytes(b"x")
+        self.times(*[datetime.datetime(2024, 11, 22, 9, 30)] * 3)
+        for name in (".DS_Store", "._VTS_01_0.IFO"):   # stamped now; the second on a disk of another system
+            (self.video_ts / name).write_bytes(b"x")
+        self.assertEqual(disc_date(self.video_ts), datetime.date(2024, 11, 22))
+        os.utime(self.video_ts / "VTS_01_0.BUP")
+        self.assertIsNone(disc_date(self.video_ts), "each of the DVD's own files has")
+
     def test_no_film_no_date(self) -> None:
         self.assertIsNone(disc_date(self.video_ts))
 
@@ -24154,6 +24169,15 @@ class TestReadDiscs(_ReaderTest):
             (moved / name).write_bytes(b"x")
         self.assertEqual(self.read(before), ({243: dataclasses.replace(before[243], path=moved)}, []))
         self.assertEqual(self.menus_read(), 1)
+
+    def test_a_copy_moved_without_its_files_times_keeps_its_day(self) -> None:
+        path = self.copy("243 - DVD")
+        before, _ = self.read()
+        for i, file in enumerate(sorted(path.iterdir())):   # stamped one by one, as they were copied
+            os.utime(file, (1789950000 + i, 1789950000 + i))
+        self.assertIsNone(disc_date(path))
+        self.assertEqual(self.read(before), (before, []))
+        self.assertIsNone(self.read()[0][243].written, "a disc not known yet has none")
 
     def test_a_copy_removed_leaves_what_was_known(self) -> None:
         self.copy("243 - DVD")
