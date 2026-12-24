@@ -11024,6 +11024,119 @@ def settle(discs: Mapping[int, Disc], answers: Answers, replies: Mapping[str, Se
     return tuple(map(finished, rows))
 
 
+def _spans(episodes: Iterable[str]) -> str:
+    """The numbers EPISODES as `_EPISODE_SPAN` reads them: `S18E46-E47` for two
+    in a row, a comma between those that are not."""
+    runs: list[list[str]] = []
+    for number in sorted(episodes, key=_season_episode):
+        season, episode = _season_episode(number)
+        if runs and _season_episode(runs[-1][-1]) == (season, episode - 1):
+            runs[-1].append(number)
+        else:
+            runs.append([number])
+    return ", ".join(f"{run[0]}-{run[-1][run[-1].index('E'):]}" if len(run) > 1 else run[0] for run in runs)
+
+
+def _note(row: Row) -> str:
+    """What stands in ROW's note: first what became of the user's answer."""
+    answer = "you said omit" if row.omit else f"your answer does not count: {row.unreadable}" if row.unreadable else ""
+    return "; ".join(filter(None, (answer, row.note)))
+
+
+# A list's columns, each with what it says of a recording
+_COLUMNS: Final[dict[str, Callable[[Row], str]]] = {
+    _RECORDING: lambda row: row.recording,
+    "proposed": lambda row: str(row.proposed or ""),
+    "length": lambda row: str(datetime.timedelta(seconds=row.seconds)),
+    "date": lambda row: str(row.day or ""),
+    "episode": lambda row: _spans(row.episodes),
+    "folge": lambda row: ", ".join(row.folge),
+    "library": lambda row: ", ".join(_spans(file.episodes) or Path(file.path).name for file in row.library),
+    "menu": lambda row: row.menu,
+    "note": _note,
+    "dir": lambda row: "" if row.video_ts is None else str(row.video_ts.parent),
+    "copy": lambda row: row.reference,
+}
+
+ANSWERS_FILE: Final = "answers.tsv"   # beside the lists, the user's own
+_ANSWERS_START: Final = """\
+# Your answers, one line for each recording: its name from the lists and, behind a blank or a tab, what is right:
+# a day such as 23.1.17, a show, both, an episode such as S03E07, or omit.
+# my-nimbie reads this file and never writes into it. Lines that start with # are yours to use.
+"""
+# How each list starts: by this the next run knows it for one of its own. Only what stands behind it may change.
+_LIST_MARK: Final = "# my-nimbie catalog made this list"
+_NO_SHOW: Final = "unknown"   # the list of the recordings of no known show
+
+
+def lists_of(rows: Iterable[Row], series: Mapping[str, Series]) -> dict[str, tuple[Row, ...]]:
+    """ROWS by the name of the file that lists them: `<key>.tsv` for each show
+    of SERIES that has some, in that order, and last `unknown.tsv`."""
+    keys = {show.name: key for key, show in series.items()}
+    lists: dict[str, list[Row]] = {key: [] for key in (*series, _NO_SHOW)}
+    for row in rows:
+        lists[keys.get(row.series or "", _NO_SHOW)].append(row)
+    return {f"{key}.tsv": tuple(its) for key, its in lists.items() if its}
+
+
+def _list_text(rows: Iterable[Row]) -> str:
+    """The list of ROWS: a line on the file, a header, a line for each."""
+    cells = [[" ".join(cell(row).replace("\t", " ").splitlines()) for cell in _COLUMNS.values()] for row in rows]
+    return "".join(line + "\n" for line in (
+        f"{_LIST_MARK} and makes it anew at every run. Your answers go into {ANSWERS_FILE} beside it.",
+        *map("\t".join, [list(_COLUMNS), *cells])))
+
+
+def _made_here(path: Path) -> bool:
+    """Whether PATH is a list that a run wrote."""
+    try:
+        with open(path, "rb") as f:
+            return f.read(len(_LIST_MARK)) == _LIST_MARK.encode()
+    except OSError:
+        return False
+
+
+def write_lists(folder: Path, rows: Iterable[Row], series: Mapping[str, Series]) -> tuple[str, ...]:
+    """Bring the lists in FOLDER up to date with ROWS, read-only files that
+    `lists_of` names, and make the answers file when there is none. A list that
+    is no longer one goes to the trash. Gives the names of the files that could
+    not be brought up to date, each said with its reason: only what a run wrote
+    is ever replaced or removed."""
+    lists = lists_of(rows, series)
+    stay = [folder / name for name in (*lists, ANSWERS_FILE)]
+    left: list[str] = []
+    for name, its in lists.items():
+        path, text = folder / name, _list_text(its)
+        if os.path.lexists(path) and not _made_here(path):
+            left.append(name)
+            _say(f"{path} is not my-nimbie's and stays as it is: move it away, and the next run writes this list")
+            continue
+        try:
+            if not path.exists() or path.read_bytes() != text.encode():
+                write_shared(str(path), text, 0o444)
+        except OSError as e:
+            err("256", f"{path} cannot be written: {e.strerror}")
+    for path in sorted(folder.glob("*.tsv")):
+        if not _made_here(path) or any(its.exists() and path.samefile(its) for its in stay):
+            continue
+        try:
+            r = run_tool("trash", str(path))
+            why = "" if r.returncode == 0 else f"trash [{r.returncode}]: {' '.join(r.stderr.split())}"
+        except OSError as e:
+            why = f"trash: {e.strerror}"
+        if why:
+            left.append(path.name)
+            _say(f"{path} is an old list and could not go to the trash: {why}")
+        else:
+            _say(f"{path.name} is in the trash: no recording belongs in it any more")
+    try:
+        with contextlib.suppress(FileExistsError), open(folder / ANSWERS_FILE, "x", encoding="utf-8") as f:
+            f.write(_ANSWERS_START)
+    except OSError as e:
+        err("257", f"{folder / ANSWERS_FILE} cannot be made: {e.strerror}")
+    return tuple(left)
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -25229,6 +25342,170 @@ class TestSettle(unittest.TestCase):
         got = self.rows(discs, "D-9999.1 omit\n", replies)
         self.assertEqual(list(got), ["D-009.1", "D-009.10", "D-243.1", "D-243.10", "D-1000.1", "D-1000.10"])
         self.assertEqual(self.rows(dict(sorted(discs.items())), "", dict(reversed(replies.items()))), got)
+
+
+class TestWriteLists(unittest.TestCase):
+    """write_lists: the lists beside the copies, and the answers file."""
+
+    SERIES: Final = {"quiz-night": Series("Quiz Night"), "cooking": Series("Cooking Duel")}
+    ROW: Final = Row("D-243.2", 243, 2, 2567, "3f9a21", Path("/copies/243 - DVD/VIDEO_TS"), "Quiz Night",
+                     datetime.date(2017, 1, 23), None, ("S18E41",), ("Folge 1251",), (), True, "Quiz Night 23.1.17",
+                     "", False, "")
+    COOKING: Final = dataclasses.replace(ROW, recording="D-244.1", disc=244, title=1, series="Cooking Duel")
+    UNKNOWN: Final = dataclasses.replace(ROW, recording="D-245.1", disc=245, title=1, series=None, day=None,
+                                         episodes=(), folge=(), menu="Home video")
+    HEAD: Final = ("# my-nimbie catalog made this list and makes it anew at every run. "
+                   "Your answers go into answers.tsv beside it.")
+
+    def setUp(self) -> None:
+        self.folder = Path(new_scratch()) / "out"
+
+    def write(self, *rows: Row, series: Mapping[str, Series] | None = None) -> tuple[tuple[str, ...], str]:
+        """What write_lists gives and says for ROWS."""
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            left = write_lists(self.folder, rows, self.SERIES if series is None else series)
+        return left, " ".join(said.getvalue().split())
+
+    def cells(self, row: Row) -> dict[str, str]:
+        """ROW's line in its list, by column."""
+        self.assertEqual(self.write(row), ((), ""))
+        head, columns, line = (self.folder / "quiz-night.tsv").read_text().splitlines()
+        self.assertEqual(head, self.HEAD)
+        return dict(zip(columns.split("\t"), line.split("\t")))
+
+    def names(self) -> list[str]:
+        return sorted(os.listdir(self.folder))
+
+    def test_a_list_for_each_show_and_one_for_the_rest(self) -> None:
+        self.assertEqual(self.write(self.UNKNOWN, self.COOKING, self.ROW), ((), ""))
+        self.assertEqual(self.names(), ["answers.tsv", "cooking.tsv", "quiz-night.tsv", "unknown.tsv"])
+        self.assertEqual((self.folder / "quiz-night.tsv").read_text(), (
+            f"{self.HEAD}\n"
+            "recording\tproposed\tlength\tdate\tepisode\tfolge\tlibrary\tmenu\tnote\tdir\tcopy\n"
+            "D-243.2\t\t0:42:47\t2017-01-23\tS18E41\tFolge 1251\t\tQuiz Night 23.1.17\t\t/copies/243 - DVD\t3f9a21\n"))
+        modes = {name: (self.folder / name).stat().st_mode & 0o777 for name in self.names()}
+        self.assertEqual(modes.pop("answers.tsv") & 0o600, 0o600, "the rest is the umask's")
+        self.assertEqual(set(modes.values()), {0o444})
+        self.assertEqual(list(lists_of((self.UNKNOWN, self.COOKING, self.ROW), self.SERIES)),
+                         ["quiz-night.tsv", "cooking.tsv", "unknown.tsv"], "in the order of [series], the rest last")
+
+    def test_what_a_cell_shows(self) -> None:
+        day = datetime.date(2016, 1, 11)
+        files = (HeldFile("/library/a.mkv", (day,), ("S18E46", "S18E47")), HeldFile("/library/b - 3.mkv", (day,), ()))
+        for change, column, shown in (
+                (dataclasses.replace(self.ROW, day=None, proposed=day), "proposed", "2016-01-11"),
+                (dataclasses.replace(self.ROW, seconds=5093), "length", "1:24:53"),
+                (dataclasses.replace(self.ROW, episodes=("S18E46", "S18E47")), "episode", "S18E46-E47"),
+                (dataclasses.replace(self.ROW, episodes=("S18E46", "S19E47")), "episode", "S18E46, S19E47"),
+                (dataclasses.replace(self.ROW, episodes=("S18E99", "S18E100", "S18E102")), "episode",
+                 "S18E99-E100, S18E102"),
+                (dataclasses.replace(self.ROW, folge=("Folge 1290", "Folge 1291")), "folge", "Folge 1290, Folge 1291"),
+                (dataclasses.replace(self.ROW, library=files), "library", "S18E46-E47, b - 3.mkv"),
+                (dataclasses.replace(self.ROW, menu="Quiz\tNight\r\n23.1.17\n"), "menu", "Quiz Night 23.1.17"),
+                (dataclasses.replace(self.ROW, note="same day: D-9.1"), "note", "same day: D-9.1"),
+                (dataclasses.replace(self.ROW, omit=True, note="same day: D-9.1"), "note",
+                 "you said omit; same day: D-9.1"),
+                (dataclasses.replace(self.ROW, unreadable="the guide has no S99E01"), "note",
+                 "your answer does not count: the guide has no S99E01"),
+                (dataclasses.replace(self.ROW, video_ts=None), "dir", "")):
+            with self.subTest(column=column, shown=shown):
+                self.assertEqual(self.cells(change)[column], shown)
+
+    def test_a_second_run_writes_nothing(self) -> None:
+        from unittest import mock
+        rows = (self.ROW, self.COOKING, self.UNKNOWN)
+        self.write(*rows)
+        with mock.patch(f"{__name__}.write_shared") as written, mock.patch(f"{__name__}.run_tool") as tool:
+            self.assertEqual(self.write(*rows), ((), ""))
+        self.assertEqual((written.call_count, tool.call_count), (0, 0))
+        self.write(dataclasses.replace(self.ROW, note="new"), self.COOKING, self.UNKNOWN)
+        self.assertIn("\tnew\t", (self.folder / "quiz-night.tsv").read_text(), "read-only, and brought up to date")
+
+    def test_a_run_cut_short_between_two_lists_is_made_good_by_the_next(self) -> None:
+        from unittest import mock
+        self.write(self.ROW, self.COOKING)
+        real = write_shared
+
+        def cut(path: str, text: str, mode: int = 0o660) -> None:
+            if path.endswith("cooking.tsv"):
+                raise KeyboardInterrupt
+            real(path, text, mode)
+        changed = [dataclasses.replace(row, note="new") for row in (self.ROW, self.COOKING, self.UNKNOWN)]
+        with mock.patch(f"{__name__}.write_shared", cut), self.assertRaises(KeyboardInterrupt):
+            self.write(*changed)
+        self.assertEqual(self.names(), ["answers.tsv", "cooking.tsv", "quiz-night.tsv"])
+        self.write(*changed)
+        for name in ("quiz-night", "cooking", "unknown"):
+            self.assertIn("\tnew\t", (self.folder / f"{name}.tsv").read_text())
+
+    def test_what_no_run_wrote_is_left_and_named(self) -> None:
+        mine = self.folder / "quiz-night.tsv"
+        for make in (lambda: mine.write_text("recording\tmy own notes\n"), lambda: mine.write_text(""), mine.mkdir,
+                     lambda: mine.symlink_to("/Volumes/no-such-disk/x.tsv")):
+            make()
+            before = mine.lstat()
+            left, said = self.write(self.ROW, self.COOKING)
+            self.assertEqual((left, said), (("quiz-night.tsv",), f"{mine} is not my-nimbie's and stays as it is: move "
+                                            "it away, and the next run writes this list"))
+            self.assertEqual((mine.lstat().st_ino, mine.lstat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+            self.assertIn("D-244.1", (self.folder / "cooking.tsv").read_text(), "the others are written")
+            mine.rmdir() if mine.is_dir() else mine.unlink()
+
+    def test_a_list_no_recording_belongs_in_goes_to_the_trash(self) -> None:
+        s = scratch()
+        write_fake_tool(s, "trash", "echo \"trash $*\" >> '{S}/calls'\nmv \"$1\" '{S}/tests/'\n")
+        own = self.folder / "notes.tsv"
+        own.write_text("mine\n")
+        self.write(self.ROW, self.COOKING)
+        renamed = {"quiz": self.SERIES["quiz-night"], "cooking": self.SERIES["cooking"]}
+        old = self.folder / "quiz-night.tsv"
+        self.assertEqual(self.write(self.ROW, self.COOKING, series=renamed),
+                         ((), "quiz-night.tsv is in the trash: no recording belongs in it any more"))
+        self.assertEqual(calls(s), [f"trash {old}"])
+        write_fake_tool(s, "trash", "echo 'trash: cannot move it' >&2\nexit 1\n")
+        left, said = self.write(self.COOKING, series=renamed)
+        self.assertEqual((left, said), (("quiz.tsv",), f"{self.folder / 'quiz.tsv'} is an old list and could not go to "
+                                        "the trash: trash [1]: trash: cannot move it"))
+        self.assertEqual(own.read_text(), "mine\n")
+
+    def test_the_answers_file_is_made_once_and_never_opened_for_writing_again(self) -> None:
+        from unittest import mock
+        import builtins
+        real, opened = open, list[tuple[str, str]]()
+
+        def seen(file: Any, mode: str = "r", *args: Any, **more: Any) -> Any:
+            opened.append((str(file), mode))
+            return real(file, mode, *args, **more)
+        path = self.folder / "answers.tsv"
+        with mock.patch.object(builtins, "open", seen):
+            self.write(self.ROW)
+        self.assertEqual([mode for name, mode in opened if name == str(path)], ["x"])
+        self.assertEqual(len(path.read_text().splitlines()), 3)
+        self.assertEqual(read_answers(path.read_text(), "D-{{disc}}.{{title}}", self.SERIES), Answers({}, ()))
+        head = (self.folder / "quiz-night.tsv").read_text()
+        for typed in ("D-243.2 omit\n", "", f"{head}D-243.2 omit\n"):   # the last: a whole list copied to its top
+            path.write_text(typed)
+            before = path.stat()
+            opened.clear()
+            with mock.patch.object(builtins, "open", seen):
+                self.assertEqual(self.write(self.COOKING, self.ROW), ((), ""))
+            self.assertEqual((path.read_text(), path.stat().st_ino, path.stat().st_mtime_ns),
+                             (typed, before.st_ino, before.st_mtime_ns))
+            self.assertEqual({mode for name, mode in opened if name == str(path)} - {"r", "rb"}, {"x"},
+                             "`x` never opens a file that is there")
+
+    def test_a_folder_that_takes_no_file_says_why(self) -> None:
+        for name, rows, code in (("quiz-night.tsv", (self.ROW,), "256"), ("answers.tsv", (), "257")):
+            said = io.StringIO()
+            self.folder.chmod(0o555)
+            try:
+                with self.assertRaises(Stopped), contextlib.redirect_stderr(said):
+                    write_lists(self.folder, rows, self.SERIES)
+            finally:
+                self.folder.chmod(0o755)
+            self.assertIn(f"ERROR {code} [1]: {self.folder / name} cannot be ", said.getvalue())
+            self.assertIn(": Permission denied", said.getvalue())
 
 
 class TestErrCodes(unittest.TestCase):
