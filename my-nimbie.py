@@ -848,6 +848,7 @@ BIT4_CLEAR_S: Final = 10.0    # the bit-4 poll (1 s) after a drop: bit 4 reads 0
 UNMOUNT_TRY_S: Final = 30.0   # one `diskutil unmount`
 UNMOUNT_PAUSE_S: Final = 10.0 # a run's pause between two tries while macOS keeps the disc mounted
 UNMOUNT_SAY_S: Final = 300.0  # how often a run says that it still waits for that
+SIZE_LOOK_S: Final = 30.0     # how long a mounted disc may take to tell its size before its read
 RECLOSE_WAIT_S: Final = 3.0       # pause with tray out before closing again to recheck a drive that answered No Media
 RECHECK_MEDIA_S: Final = 16.0     # after re-closing the tray, poll drutil status this long for the drive to see the disc
 RECHECK_POLL_S: Final = 2.0       # interval between drutil status polls after re-closing the tray
@@ -6352,11 +6353,25 @@ def drop_unreadable(nimbie: NimbieDevice, status: BatchStatus, nr: int, why: str
     status.at_nr = nr + 1   # #NR's result line is written
 
 
-def _get_mount_size(mount_point: str):
-    """Get total used size of a mounted disc in bytes.
+def _get_mount_size(mount_point: str) -> int:
+    """Total used size of the disc at MOUNT_POINT in bytes; 0 when it does not
+    tell it, also when it does not answer within SIZE_LOOK_S (a WARNING). A
+    failing disc can hold any look at it for good; its read goes on without a
+    percentage, and the reader's own watch (--read-limit) alone judges whether
+    the disc stands still."""
+    told: list[int] = []
+    look = threading.Thread(target=lambda: told.append(_ask_mount_size(mount_point)), name="size-look", daemon=True)
+    look.start()
+    look.join(SIZE_LOOK_S)
+    if told:
+        return told[0]
+    warn(f"the disc does not tell its size within {SIZE_LOOK_S:g} s: it is read without a percentage")
+    return 0
 
-    Works for DVDs (mounted filesystem) and audio CDs (via diskutil).
-    """
+
+def _ask_mount_size(mount_point: str) -> int:
+    """_get_mount_size's look itself, without a limit: DVDs (mounted filesystem)
+    and audio CDs (via diskutil)."""
     # Try filesystem stats first (works for mounted DVDs)
     try:
         st = os.statvfs(mount_point)
@@ -20815,6 +20830,29 @@ rm -f '{S}/mounted'
         self.assertEqual(BatchStatus.read_file().get("stop"), "227 D 1", out[-1500:])
         drop_file = os.path.join(s, "drop-args")
         self.assertEqual(_read_lines(drop_file) if os.path.exists(drop_file) else [], [], out[-1500:])
+
+    def test_ib_a_disc_that_never_tells_its_size_holds_no_run(self) -> None:
+        # found by reading, 2026-12-24: the look before a read had no limit; a disc that never answers held the run
+        import contextlib, io
+        from unittest import mock
+        answer = threading.Event()
+
+        def silent(_path: str) -> int:
+            answer.wait(30)
+            raise OSError
+        said = io.StringIO()
+        began = _real_monotonic()
+        with mock.patch.object(sys.modules[__name__], "SIZE_LOOK_S", 0.2), \
+                mock.patch.object(os, "statvfs", silent), contextlib.redirect_stderr(said):
+            size = _get_mount_size("/disc")
+            took = _real_monotonic() - began
+            answer.set()
+            for look in [t for t in threading.enumerate() if t.name == "size-look"]:
+                look.join(30)
+        self.assertEqual(size, 0)
+        self.assertLess(took, 15)
+        self.assertEqual(said.getvalue(), "  WARNING: the disc does not tell its size within 0.2 s: "
+                                          "it is read without a percentage\n")
 
     def test_ia_open_on_names_programs_or_says_what_lsof_can_see(self) -> None:
         s = scratch()
