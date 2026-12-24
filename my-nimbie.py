@@ -10423,6 +10423,8 @@ def _read_answer(line: int, text: str, shows: Mapping[str, str]) -> Answer:
         why = "one day or one episode is an answer, not several"
     elif day is not None and day > _today():
         why = f"{day} is yet to come"
+    elif day is not None and day.year < 1950:   # `23.1.27` for 23.1.17: of two digits the past year is taken
+        why = f"{day} is before 1950: is it mistyped?"
     episodes = _episodes(*spans[0]) if spans and not why else ()
     if spans and not why and not episodes:
         why = f"E{int(spans[0][1]):02d}-E{int(spans[0][2]):02d} runs backwards"
@@ -24793,6 +24795,13 @@ class TestReadAnswers(unittest.TestCase):
                               ("25.12.2026", "2026-12-25"), ("25.12.26", "2026-12-25")):
                 with self.subTest(text=text):
                     self.assertEqual(self.one(text), Answer(1, unreadable=f"{day} is yet to come"))
+
+    def test_a_day_before_television_is_a_mistyped_one(self) -> None:
+        with FakeClock(datetime.datetime(2026, 12, 24, 20, 15).timestamp()):
+            for text, day in (("23.1.27", "1927-01-23"), ("Quiz Night 31.12.1949", "1949-12-31")):
+                with self.subTest(text=text):
+                    self.assertEqual(self.one(text), Answer(1, unreadable=f"{day} is before 1950: is it mistyped?"))
+            self.assertEqual(self.one("1.1.50"), Answer(1, day=datetime.date(1950, 1, 1)))
 
     def test_a_line_that_does_not_tell_its_recording_is_lost(self) -> None:
         got = self.read("# what the sleeves say\n\nD-236,3 omit\nD-236.4 omit\nD 236.5 omit\nrecordings omit\n")
