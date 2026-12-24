@@ -11298,13 +11298,12 @@ def _made_here(path: Path) -> bool:
         return False
 
 
-def write_lists(folder: Path, rows: Iterable[Row], series: Mapping[str, Series]) -> tuple[str, ...]:
-    """Bring the lists in FOLDER up to date with ROWS, read-only files that
-    `lists_of` names. A list that is no longer one goes to the trash. Gives the
-    names of the files that could not be brought up to date, each said with its
-    reason: only what a run wrote is ever replaced or removed. With --dry the
-    same is said, nothing done."""
-    lists = lists_of(rows, series)
+def write_lists(folder: Path, lists: Mapping[str, Sequence[Row]]) -> tuple[str, ...]:
+    """Bring the files in FOLDER up to date with LISTS, `lists_of`'s: read-only
+    files. A list that is no longer one goes to the trash. Gives the names of
+    the files that could not be brought up to date, each said with its reason:
+    only what a run wrote is ever replaced or removed. With --dry the same is
+    said, nothing done."""
     stay = [folder / name for name in (*lists, ANSWERS_FILE)]
     left: list[str] = []
     for name, its in lists.items():
@@ -11508,9 +11507,10 @@ def _bring_up_to_date(config: configparser.ConfigParser, folder: Path, series: M
             make_answers_file(folder)   # before DISCS_FILE, which says to the next run that there is one
             if now != kept:
                 write_discs_file(folder, now)
-        left = write_lists(folder, rows, series)
+        lists = lists_of(rows, series)
+        left = write_lists(folder, lists)
     unread = any(disc.path is not None and disc.menu is None for disc in discs.values())
-    return _Brought(rows, {name: its for name, its in lists_of(rows, series).items() if name not in left}, replies,
+    return _Brought(rows, {name: its for name, its in lists.items() if name not in left}, replies,
                     wrong or unread or bool(left))
 
 
@@ -26092,7 +26092,7 @@ class TestWriteLists(unittest.TestCase):
         """What write_lists gives and says for ROWS."""
         said = io.StringIO()
         with contextlib.redirect_stderr(said):
-            left = write_lists(self.folder, rows, self.SERIES if series is None else series)
+            left = write_lists(self.folder, lists_of(rows, self.SERIES if series is None else series))
         return left, " ".join(said.getvalue().split())
 
     def cells(self, row: Row) -> dict[str, str]:
@@ -26256,7 +26256,7 @@ class TestWriteLists(unittest.TestCase):
                              "`x` never opens a file that is there")
 
     def test_a_folder_that_takes_no_file_says_why(self) -> None:
-        for name, write, code in (("quiz-night.tsv", lambda: write_lists(self.folder, (self.ROW,), self.SERIES), "256"),
+        for name, write, code in (("quiz-night.tsv", lambda: write_lists(self.folder, {"quiz-night.tsv": (self.ROW,)}), "256"),
                                   ("answers.tsv", lambda: make_answers_file(self.folder), "257")):
             said = io.StringIO()
             self.folder.chmod(0o555)
