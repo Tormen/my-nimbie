@@ -10357,7 +10357,7 @@ def _read_answer(line: int, text: str, shows: Mapping[str, str]) -> Answer:
         return Answer(line, omit=True)
     text = _ISO_DAY.sub(r"\3.\2.\1", text)
     # the day's own text alone: in the show's (`Mo-Quiz`) a weekday says nothing about this day
-    typed = parse_name(" ".join(m[0] for m in _TYPED_DAY.finditer(text)), (), None)
+    typed = parse_name(", ".join(m[0] for m in _TYPED_DAY.finditer(text)), (), None)
     spans: list[tuple[str, str, str]] = _EPISODE_SPAN.findall(text)
     show = " ".join(_EPISODE_SPAN.sub(" ", _TYPED_DAY.sub(" ", text)).split())
     series = shows.get(_folded(show))
@@ -24132,6 +24132,7 @@ class TestReadAnswers(unittest.TestCase):
                 ("Quiz Night 23.1.", "a day needs its year, such as 23.1.17"),
                 ("23.1.17 30.1.17", "several dates: 23.1.17, 30.1.17"),
                 ("2017-01-23 2017-01-30", "several dates: 23.01.2017, 30.01.2017"),
+                ("23.1. Quiz Night 17. 2.18", "several dates: 23.1., 17.2.18"),   # side by side: 23.1. 17
                 ("31.2.17", "31.2.17 is no date"),
                 ("Quiz Night 23.1.17 S03E07", "one day or one episode is an answer, not several"),
                 ("S03E07 S03E08", "one day or one episode is an answer, not several"),
