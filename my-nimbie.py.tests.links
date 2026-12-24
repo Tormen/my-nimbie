@@ -174,7 +174,7 @@ _place	TestAlign.test_the_evidence_names_the_neighbours	a disc dated 13.12.15 th
 _tag_reader	TestRecordingTag.test_a_form_that_makes_no_one_word_is_refused	`{{disc}}{{title}}`, `DVD {{disc}}.{{title}}`
 _TAG_FORM	TestRecordingTag.test_a_form_that_makes_no_one_word_is_refused	`{{disc}}{{title}}`, `DVD {{disc}}.{{title}}`
 _TAG_FORM	TestRecordingTag.test_any_form_that_keeps_the_numbers_apart	`QN2.{{DISC}}_1{{Title}}.x`
-recording_named	TestReadAnswers.test_two_lines_for_one_recording_leave_it_none	`d-209.03` is `D-209.3`
+recording_named	TestReadAnswers.test_lines_that_contradict_each_other_leave_a_recording_no_answer	`d-209.03` is `D-209.3`
 _tag_reader	TestReadAnswers.test_a_line_that_does_not_tell_its_recording_is_lost	`D-236,3 omit`
 _read_answer	TestReadAnswers.test_every_form_of_an_answer	a show, a day, an episode, a show with one of the two, `omit`
 _read_answer	TestReadAnswers.test_what_is_no_answer_says_why	two days in one line; `23.1.`; a day with an episode
@@ -183,7 +183,8 @@ read_answers	TestReadAnswers.test_a_show_is_its_key_its_name_or_one_of_its_words
 read_answers	TestReadAnswers.test_a_line_that_does_not_tell_its_recording_is_lost	`D-236,3 omit`
 read_answers	TestReadAnswers.test_a_lists_header_copied_along_is_no_lost_line	columns copied from a list, `recording proposed` with them
 read_answers	TestReadAnswers.test_quotes_line_ends_and_a_byte_order_mark_change_nothing	a file saved by a spreadsheet
-_the_one	TestReadAnswers.test_two_lines_for_one_recording_leave_it_none	two lines about one recording
+_added_up	TestReadAnswers.test_the_lines_for_one_recording_add_up	proposals pasted below earlier answers
+_added_up	TestReadAnswers.test_lines_that_contradict_each_other_leave_a_recording_no_answer	two days, two shows, omit beside a day
 _ISO_DAY	TestReadAnswers.test_every_form_of_an_answer	`2017-01-23`
 _EPISODE_SPAN	TestReadAnswers.test_every_form_of_an_answer	`S03E07-E08`
 _typed_year	TestReadAnswers.test_every_form_of_an_answer	`3.9.99`, a show's first evening, is 1999
@@ -263,6 +264,7 @@ settle	TestSettle.test_each_show_has_its_proposals_from_its_own_guide	two shows 
 settle	TestSettle.test_a_name_that_is_in_an_episodes_title_speaks_for_its_day	a word that one title of the guide has
 settle	TestSettle.test_a_recording_that_the_menu_does_not_name_says_so	an empty cell, with an answer; a text of no known show
 settle	TestSettle.test_a_disc_that_is_not_there_parts_its_neighbours	two copied discs, 32 missing between them
+_Said	TestSettle.test_a_day_typed_and_an_episode_agree	the day of a proposal and an episode typed below it
 write_lists	TestWriteLists.test_a_list_for_each_show_and_one_for_the_rest	the columns, their order, the modes, the lists' order
 _COLUMNS	TestWriteLists.test_what_a_cell_shows	each column's text; tabs and line ends of a menu
 _spans	TestWriteLists.test_what_a_cell_shows	two in a row, a gap, another season

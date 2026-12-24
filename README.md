@@ -479,7 +479,7 @@ The lists are made anew by every run and are read-only. Write into `answers.tsv`
 instead. A list saved under another name is yours: no run touches it.
 
 **Answer in `answers.tsv`**, beside the lists. The file is yours: the first run makes it,
-and no run writes into it again. One line for each recording, its name and what is right:
+and no run writes into it again. A line is a recording, by its name, and what is right:
 
     D-042.2  2017-01-23              a day: also 23.1.17, 23.1.2017
     D-042.3  Quiz Night              the show
@@ -489,7 +489,8 @@ and no run writes into it again. One line for each recording, its name and what 
 
 To accept proposals, copy the columns `recording` and `proposed` into it, of as many rows
 as you like; the header may come along. What a line says takes the place of what the menu
-says. Deleting a line takes the answer back. A recording has one line: of two, neither
+says. Deleting a line takes the answer back. Several lines for one recording add up, such
+as its show in one and its day in another; where two contradict each other, none of them
 counts. Lines starting with `#` are yours to use. A line that does not count is named by
 every run, with its reason.
 

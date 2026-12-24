@@ -10387,9 +10387,9 @@ def recording_named(form: str, word: str) -> str | None:
 @dataclasses.dataclass(frozen=True)
 class Answer:
     """What the user says of one recording, on LINE of the answers file: OMIT
-    it, or its show SERIES (a key of the config's shows), its DAY, or its
-    EPISODES (`S03E07`, one or a range); a show may stand with one of the other
-    two. UNREADABLE is why the line says none of this, else ""."""
+    it, or its show SERIES (a key of the config's shows), its DAY and its
+    EPISODES (`S03E07`, one or a range), one of these at least. UNREADABLE is why
+    it says none of this, else ""."""
     line: int
     series: str | None = None
     day: datetime.date | None = None
@@ -10399,8 +10399,13 @@ class Answer:
 
     def __post_init__(self) -> None:
         said = (self.unreadable, self.omit, self.series or self.day or self.episodes)
-        if sum(map(bool, said)) != 1 or (self.day and self.episodes):
+        if sum(map(bool, said)) != 1:
             raise ValueError(f"Answer: {self}")
+
+    def contradicts(self, other: Answer) -> bool:
+        """Whether the two cannot both be right, whatever the guide says."""
+        pairs = ((self.series, other.series), (self.day, other.day), (self.episodes, other.episodes))
+        return self.omit != other.omit or any(mine and its and mine != its for mine, its in pairs)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -10442,8 +10447,8 @@ def _read_answer(line: int, text: str, shows: Mapping[str, str]) -> Answer:
         why = typed.conflict
     elif typed.day_month and typed.year is None:
         why = "a day needs its year, such as 23.1.17"
-    elif len(spans) + bool(typed.day_month) > 1:
-        why = "one day or one episode is an answer, not several"
+    elif len(spans) > 1:
+        why = "one episode, or a range such as S03E07-E08, is an answer, not several"
     elif day is not None and day > _today():
         why = f"{day} is yet to come"
     elif day is not None and day.year < 1950:   # `23.1.27` for 23.1.17: of two digits the past year is taken
@@ -10454,12 +10459,20 @@ def _read_answer(line: int, text: str, shows: Mapping[str, str]) -> Answer:
     return Answer(line, unreadable=why) if why else Answer(line, series, day, episodes)
 
 
-def _the_one(answers: Sequence[Answer]) -> Answer:
-    """The answer for one recording out of its lines: of two or more none counts."""
-    if len(answers) == 1:
-        return answers[0]
-    return Answer(answers[0].line, unreadable=f"lines {in_words((a.line for a in answers), 'and')} are about it; "
-                                              f"a recording has one line")
+def _added_up(answers: Sequence[Answer]) -> Answer:
+    """The answer for one recording out of its lines: one may say its show,
+    another its day. None counts where two contradict each other, nor where one
+    cannot be read."""
+    for answer in answers:
+        if answer.unreadable:
+            return answer
+    against = [a.line for a in answers if any(a.contradicts(b) for b in answers)]
+    if against:
+        return Answer(against[0], unreadable=f"lines {in_words(against, 'and')} contradict each other")
+    # the line that names the episodes: only they can still be wrong, by the guide
+    line = next((a.line for a in answers if a.episodes), answers[0].line)
+    return Answer(line, next((a.series for a in answers if a.series), None), next((a.day for a in answers if a.day), None),
+                  next((a.episodes for a in answers if a.episodes), ()), answers[0].omit)
 
 
 _RECORDING: Final = "recording"   # the lists' first column, and so the first word of a header copied along
@@ -10484,8 +10497,8 @@ def read_answers(text: str, form: str, series: Mapping[str, Series]) -> Answers:
     FORM, and behind blanks or tabs what is right of it (`Answer`). A show of
     SERIES is one of its words (`_shows_by_word`), whole. Empty lines, those
     that start with `#`, a list's header (`recording ...`) copied along and a
-    recording with nothing behind it say nothing. A recording with two lines or
-    more has no readable answer."""
+    recording with nothing behind it say nothing. Several lines for one
+    recording add up."""
     shows = _shows_by_word(series)
     found: dict[str, list[Answer]] = {}
     lost: list[int] = []
@@ -10499,7 +10512,7 @@ def read_answers(text: str, form: str, series: Mapping[str, Series]) -> Answers:
             lost.append(line)
         elif len(words) > 1:
             found.setdefault(recording, []).append(_read_answer(line, words[1].strip(), shows))
-    return Answers({recording: _the_one(answers) for recording, answers in found.items()}, tuple(lost))
+    return Answers({recording: _added_up(answers) for recording, answers in found.items()}, tuple(lost))
 
 
 def _refuse_dead_link(path: Path) -> None:
@@ -10963,14 +10976,17 @@ class _Lookup:
         """Those of the episodes TYPED that the guide does not have."""
         return [number for number in typed if number not in self.title]
 
-    def refuses(self, typed: Sequence[str]) -> str:
-        """Why the episodes TYPED are no one broadcast; "" when they can be
-        one. What a guide lacks speaks against them only when it is complete."""
+    def refuses(self, typed: Sequence[str], day: datetime.date | None) -> str:
+        """Why the episodes TYPED are no one broadcast, or none of DAY when that
+        was typed too; "" when they can be it. What a guide lacks speaks against
+        them only when it is complete."""
         if self.state == "complete" and self.lacks(typed):
             return f"the guide has no {self.lacks(typed)[0]}"
         on = sorted((day, number) for number in typed for day in self.days.get(number, ()))
         if on and on[0][0] != on[-1][0]:
             return f"the guide has {on[0][1]} on {on[0][0]} and {on[-1][1]} on {on[-1][0]}"
+        if on and day is not None and on[0][0] != day:
+            return f"the guide has {on[0][1]} on {on[0][0]}, not on {day}"
         return ""
 
     def episodes(self, day: datetime.date, seconds: int) -> tuple[tuple[str, ...], str]:
@@ -11052,11 +11068,11 @@ class _Said:
         unchecked: list[str] = []
         if answer.episodes:
             refused = f"the menu names no show for {answer.episodes[0]}" if show is None else ""
-            refused = refused or (lookup.refuses(answer.episodes) if lookup is not None else "")
+            refused = refused or (lookup.refuses(answer.episodes, answer.day) if lookup is not None else "")
             if refused:
                 return dataclasses.replace(by_menu, unreadable=refused)
             if lookup is None:
-                day = None   # the menu's may be another
+                day = answer.day   # the menu's may be another
             else:
                 day = next((its for number in answer.episodes for its in lookup.days.get(number, ())), day)
                 unchecked = lookup.lacks(answer.episodes)
@@ -11208,8 +11224,8 @@ _COLUMNS: Final[dict[str, Callable[[Row], str]]] = {
 
 ANSWERS_FILE: Final = "answers.tsv"   # beside the lists, the user's own
 _ANSWERS_START: Final = """\
-# Your answers, one line for each recording: its name from the lists and, behind a blank or a tab, what is right:
-# a day such as 23.1.17, a show, both, an episode such as S03E07, or omit.
+# Your answers: on a line a recording, by its name from the lists, and behind a blank or a tab what is right:
+# a day such as 23.1.17, a show, both, an episode such as S03E07, or omit. Several lines for one recording add up.
 # my-nimbie reads this file and never writes into it. Lines that start with # are yours to use.
 """
 _NO_SHOW: Final = "unknown"   # the list of the recordings of no known show
@@ -24918,6 +24934,7 @@ class TestReadAnswers(unittest.TestCase):
                 ("S26E466", Answer(1, episodes=("S26E466",))),
                 ("S18E41-E44", Answer(1, episodes=("S18E41", "S18E42", "S18E43", "S18E44"))),
                 ("Quiz Night S03E07", Answer(1, "quiz-night", episodes=("S03E07",))),
+                ("S03E07 23.1.17", Answer(1, day=day, episodes=("S03E07",))),
                 ("omit", Answer(1, omit=True)), ("OMIT", Answer(1, omit=True))):
             with self.subTest(text=text):
                 self.assertEqual(self.one(text), want)
@@ -24951,8 +24968,7 @@ class TestReadAnswers(unittest.TestCase):
                 ("2017-01-23 2017-01-30", "several dates: 23.01.2017, 30.01.2017"),
                 ("23.1. Quiz Night 17. 2.18", "several dates: 23.1., 17.2.18"),   # side by side: 23.1. 17
                 ("31.2.17", "31.2.17 is no date"),
-                ("Quiz Night 23.1.17 S03E07", "one day or one episode is an answer, not several"),
-                ("S03E07 S03E08", "one day or one episode is an answer, not several"),
+                ("S03E07 S03E08", "one episode, or a range such as S03E07-E08, is an answer, not several"),
                 ("S03E08-E07", "E08-E07 runs backwards"),
                 ("S03E07-S04E01", "`S03E07-S04E01` is no show, no day such as 23.1.17, and no episode such as "
                                   "S03E07 or S03E07-E08"),
@@ -24986,12 +25002,25 @@ class TestReadAnswers(unittest.TestCase):
         got = self.read('recording\tproposed\nD-236.4\t2017-01-23\n"Recording"\t"proposed"\nrecording\n')
         self.assertEqual(got, Answers({"D-236.4": Answer(2, day=datetime.date(2017, 1, 23))}, ()))
 
-    def test_two_lines_for_one_recording_leave_it_none(self) -> None:
-        got = self.read("D-209.3 23.1.17\nD-209.4 omit\nD-9.1 omit\nd-209.03 23.1.17\nD-009.1 omit\nD-9.1 omit\n")
-        self.assertEqual(got.by_recording, {
-            "D-209.3": Answer(1, unreadable="lines 1 and 4 are about it; a recording has one line"),
-            "D-209.4": Answer(2, omit=True),
-            "D-009.1": Answer(3, unreadable="lines 3, 5 and 6 are about it; a recording has one line")})
+    def test_the_lines_for_one_recording_add_up(self) -> None:
+        # the proposals of a list pasted below what was typed before
+        got = self.read("D-209.3 Quiz Night\nD-209.4 Mo-Quiz\nD-9.1 omit\n\nrecording\tproposed\nD-209.3\t2017-01-23\n"
+                        "D-209.4\t\nD-9.1\t\nd-209.03\tquiz-night 23.1.17\nD-9.1 omit\nD-9.2 23.1.17\nD-9.2 S03E07\n")
+        day = datetime.date(2017, 1, 23)
+        self.assertEqual(got, Answers({
+            "D-209.3": Answer(1, "quiz-night", day), "D-209.4": Answer(2, "quiz-night"), "D-009.1": Answer(3, omit=True),
+            "D-009.2": Answer(12, day=day, episodes=("S03E07",))}, ()))
+
+    def test_lines_that_contradict_each_other_leave_a_recording_no_answer(self) -> None:
+        for lines, named in (
+                (("23.1.17", "30.1.17"), "1 and 2"), (("Quiz Night", "23.1.17", "Cooking Duel"), "1 and 3"),
+                (("omit", "23.1.17"), "1 and 2"), (("Quiz Night", "omit"), "1 and 2"), (("S03E07", "S03E07-E08"), "1 and 2"),
+                (("23.1.17", "Quiz Night 23.1.17", "omit"), "1, 2 and 3"), (("omit", "S03E07", "omit"), "1, 2 and 3")):
+            with self.subTest(lines=lines):
+                got = self.read("".join(f"D-042.2 {line}\n" for line in lines)).by_recording["D-042.2"]
+                self.assertEqual(got, Answer(1, unreadable=f"lines {named} contradict each other"))
+        # one that nobody can read may be anything
+        self.assertEqual(self.read("D-042.2 23.1.17\nD-042.2 my remark\n").by_recording["D-042.2"].line, 2)
 
     def test_a_recording_with_nothing_behind_it_counts_for_nothing(self) -> None:
         got = self.read('D-209.3\t\nD-209.4 \t ""\nD-209.3 omit\n#D-209.3 23.1.17\n')
@@ -25014,8 +25043,8 @@ class TestReadAnswers(unittest.TestCase):
 
     def test_an_answer_says_one_thing(self) -> None:
         day = datetime.date(2017, 1, 23)
-        for wrong in (lambda: Answer(1), lambda: Answer(1, day=day, episodes=("S03E07",)),
-                      lambda: Answer(1, "quiz-night", omit=True), lambda: Answer(1, day=day, unreadable="why")):
+        for wrong in (lambda: Answer(1), lambda: Answer(1, "quiz-night", omit=True),
+                      lambda: Answer(1, day=day, unreadable="why")):
             self.assertRaises(ValueError, wrong)
 
 
@@ -25741,6 +25770,19 @@ class TestSettle(unittest.TestCase):
         row = self.one("Quiz Night", answer="S00E01")
         self.assertEqual((row.day, row.episodes, row.proposed, row.note), (None, ("S00E01",), None, ""))
 
+    def test_a_day_typed_and_an_episode_agree(self) -> None:
+        for answer, episodes in (("12.2.18 S07E06", ("S07E06",)), ("12.2.18 S07E06-E07", ("S07E06", "S07E07"))):
+            row = self.one("Quiz Night", answer=answer)   # a day with two
+            self.assertEqual((row.day, row.episodes, row.unreadable), (self.day("2018-02-12"), episodes, ""))
+        row = self.one("Quiz Night 23.1.18", answer="24.1.18 S00E01")   # the guide has no day for it
+        self.assertEqual((row.day, row.episodes), (self.day("2018-01-24"), ("S00E01",)))
+        self.assertEqual(self.one("Quiz Night", answer="13.2.18 S07E06").unreadable,
+                         "the guide has S07E06 on 2018-02-12, not on 2018-02-13")
+        got = settle({243: Disc(243, None, "3f9a21", None, ((1, 2700),), None)},
+                     read_answers("D-243.1 quiz-night 12.2.18 S07E06\n", "D-{{disc}}.{{title}}", self.SERIES), {},
+                     self.SERIES, "D-{{disc}}.{{title}}", 2)[0]
+        self.assertEqual((got.day, got.unreadable), (self.day("2018-02-12"), ""), "without a lookup")
+
     def test_an_answer_that_names_no_one_broadcast_counts_for_nothing(self) -> None:
         for menu, answer, why in (
                 ("Quiz Night 22.1.18", "S03E99", "the guide has no S03E99"),
@@ -26204,7 +26246,8 @@ class TestCatalog(_CopiesTest):
     def test_an_answer_counts_and_one_that_does_not_is_named_by_its_line(self) -> None:
         for number in (243, 244, 245):
             self.copy(f"{number} - DVD")
-        self.answer("D-243.1 23.1.17\nD-244.1 S99E01\nD-900.1 omit\nmy notes\nD-245.1 omit\nD-245.1 16.1.17\n\n7\n")
+        self.answer("D-243.1 23.1.17\nD-244.1 S99E01\nD-900.1 omit\nmy notes\nD-245.1 omit\nD-245.1 16.1.17\n\n7\n"
+                    "D-244.1 Quiz Night\n")
         rc, out, said = self.run_it()
         self.assertEqual((rc, out[0]), (1, "quiz-night.tsv  3 recordings, 1 with a day"))
         self.assertEqual(said, " ".join((
@@ -26212,7 +26255,7 @@ class TestCatalog(_CopiesTest):
             "answers.tsv lines 4 and 8 do not count why: an answer begins with its recording, such as D-042.2",
             "answers.tsv line 2 does not count, for D-244.1 why: the guide has no S99E01",
             "answers.tsv line 3 does not count, for D-900.1 why: no list has such a recording",
-            "answers.tsv line 5 does not count, for D-245.1 why: lines 5 and 6 are about it; a recording has one line")))
+            "answers.tsv line 5 does not count, for D-245.1 why: lines 5 and 6 contradict each other")))
         self.assertEqual(self.cells("quiz-night.tsv")["D-243.1"]["episode"], "S07E03")
         self.answer("D-243.1 23.1.17\nx\n")
         self.assertIn("answers.tsv line 2 does not count why: an answer begins", self.run_it()[2])
@@ -27695,7 +27738,8 @@ Read the finished DVD copies in [target_dirs] read_dvd and list their recordings
 one read-only list for each show of [series] beside the copies, such as
 quiz-night.tsv, and unknown.tsv. No drive, disc or camera is needed.
 
-Your answers go into {ANSWERS_FILE} beside the lists, one line each:
+Your answers go into {ANSWERS_FILE} beside the lists; several lines for one
+recording add up:
   D-042.2  23.1.17                 its day; also 2017-01-23
   D-042.3  Quiz Night 23.1.17      its show, its day, or both
   D-042.4  S03E07-E08              its episode
