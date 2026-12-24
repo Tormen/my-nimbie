@@ -9996,6 +9996,15 @@ def _nearest(day: int, month: int, to: datetime.date) -> datetime.date | None:
     return min(dates, key=lambda d: abs(d - to), default=None)
 
 
+def _typed_year(digits: str) -> int:
+    """The year written as DIGITS, two or four: of two, the latest one that is
+    not in the future."""
+    if len(digits) > 2:
+        return int(digits)
+    this_year = datetime.date.fromtimestamp(time.time()).year
+    return this_year - (this_year - int(digits)) % 100
+
+
 def parse_name(text: str, series: Iterable[Series], disc_date: datetime.date | None) -> Name:
     """TEXT, a name from a menu, a sleeve or an answer, read against the shows
     SERIES. The longest alias found names the show, of equal ones the first.
@@ -10007,8 +10016,7 @@ def parse_name(text: str, series: Iterable[Series], disc_date: datetime.date | N
     weekday = next(i for i, w in enumerate(word.groups()) if w) if word else None
     part = _TYPED_PART.search(text)
     name = Name(text, show, weekday=weekday, part=int(part.group(1) or part.group(2)) if part else None)
-    typed = {(int(d), int(m), int(y) + (2000 if len(y) == 2 else 0) if y else None): f"{d}.{m}.{y or ''}"
-             for d, m, y in _TYPED_DAY.findall(text)}
+    typed = {(int(d), int(m), _typed_year(y) if y else None): f"{d}.{m}.{y}" for d, m, y in _TYPED_DAY.findall(text)}
     if not typed:
         return name
     if len(typed) > 1:
@@ -23688,6 +23696,13 @@ class TestParseName(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self.name(text).date(), datetime.date(2017, 1, 23))
 
+    def test_a_year_of_two_digits_is_the_latest_that_is_not_in_the_future(self) -> None:
+        for today, text, year in ((2026, "3.9.99", 1999), (2026, "3.9.26", 2026), (2026, "3.9.27", 1927),
+                                  (2026, "3.9.00", 2000), (2026, "3.9.1999", 1999), (2099, "3.9.99", 2099)):
+            with self.subTest(today=today, text=text), \
+                    FakeClock(datetime.datetime(today, 1, 1, 0, 30).timestamp()):   # a day of the year typed to come
+                self.assertEqual(self.name(f"Quiz {text}").date(), datetime.date(year, 9, 3))
+
     def test_a_date_without_its_year_is_only_a_day_and_month(self) -> None:
         for text in ("Quiz 20.4.", "Quiz 20.4.1", "Quiz ca.20.4.", "Quiz 20.4. 20.15"):   # cut off; a time after it
             with self.subTest(text=text):
@@ -23902,6 +23917,7 @@ class TestReadAnswers(unittest.TestCase):
         for text, want in (
                 ("2017-01-23", Answer(1, day=day)), ("23.1.17", Answer(1, day=day)), ("23.1.2017", Answer(1, day=day)),
                 ("23.01.17", Answer(1, day=day)), ("23.01.2017", Answer(1, day=day)),   # as a spreadsheet writes it
+                ("3.9.99", Answer(1, day=datetime.date(1999, 9, 3))),
                 ("Quiz Night", Answer(1, "quiz-night")), ("Quiz Night 23.1.17", Answer(1, "quiz-night", day)),
                 ("Quiz Night\t2017-01-23", Answer(1, "quiz-night", day)),
                 ("S03E07", Answer(1, episodes=("S03E07",))), ("s3e7", Answer(1, episodes=("S03E07",))),

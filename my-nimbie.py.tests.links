@@ -154,6 +154,7 @@ parse_name	TestParseName.test_what_looks_like_a_date_and_is_none	`4.Folge`, `1/2
 _TYPED_DAY	TestParseName.test_a_date_without_its_year_is_only_a_day_and_month	`20.4.`, `14.11.1`
 _TYPED_WEEKDAY	TestParseName.test_a_weekday_and_a_word_that_starts_like_one	`Mo-Quiz`, `So ein Quiz`
 _TYPED_PART	TestParseName.test_the_part	`2/4`, `Teil 2`, `14/15`
+_typed_year	TestParseName.test_a_year_of_two_digits_is_the_latest_that_is_not_in_the_future	`3.9.99`, a show's first evening, is 1999
 _runs	TestAlign.test_settled_days_that_run_backwards_part_the_row	243/05 and 244/02 run backwards
 _shares_day	TestAlign.test_one_date_on_two_recordings_is_one_day_for_both	disc 330: `20.4.` twice
 _shares_day	TestAlign.test_the_rest_of_a_broadcast_cut_in_two_has_its_day	a `T2` of 52 minutes
@@ -179,6 +180,7 @@ read_answers	TestReadAnswers.test_quotes_line_ends_and_a_byte_order_mark_change_
 _the_one	TestReadAnswers.test_two_lines_for_one_recording_leave_it_none	two lines about one recording
 _ISO_DAY	TestReadAnswers.test_every_form_of_an_answer	`2017-01-23`
 _TYPED_EPISODES	TestReadAnswers.test_every_form_of_an_answer	`S03E07-E08`
+_typed_year	TestReadAnswers.test_every_form_of_an_answer	`3.9.99`, a show's first evening, is 1999
 ANSWERS_REST	TestAnswersText.test_a_file_changed_just_now_is_read_again_once_it_rests	a file caught half saved
 answers_text	TestAnswersText.test_none_there_is_empty_only_while_there_never_was_one	the answers file was deleted
 _discs_text	TestDiscsFile.test_what_is_kept_is_read_back	a disc without a copy, a day or a menu
