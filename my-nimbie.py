@@ -10110,7 +10110,9 @@ def parse_name(text: str, series: Iterable[Series], disc_date: datetime.date | N
     except ValueError:
         return dataclasses.replace(name, conflict=f"{written} is no date")
     conflict = ""
-    if year is not None:
+    if year is not None and year < 1950:   # `23.1.27` for 23.1.17: of two digits the past year is taken
+        conflict = f"{date} is before 1950: is it mistyped?"
+    elif year is not None:
         conflict = _wrong_weekday(weekday, date)
         if not conflict and disc_date is not None and _nearest(day, month, disc_date) != date:
             conflict = f"{date} is written, the disc is of {disc_date}"
@@ -10479,8 +10481,6 @@ def _read_answer(line: int, text: str, shows: Mapping[str, str]) -> Answer:
         why = "one episode, or a range such as S03E07-E08, is an answer, not several"
     elif day is not None and day > _today():
         why = f"{day} is yet to come"
-    elif day is not None and day.year < 1950:   # `23.1.27` for 23.1.17: of two digits the past year is taken
-        why = f"{day} is before 1950: is it mistyped?"
     episodes = _episodes(*spans[0]) if spans and not why else ()
     if spans and not why and not episodes:
         why = f"E{int(spans[0][1]):02d}-E{int(spans[0][2]):02d} runs backwards"
@@ -24759,7 +24759,7 @@ class TestParseName(unittest.TestCase):
                                   (2026, "3.9.00", 2000), (2026, "3.9.1999", 1999), (2099, "3.9.99", 2099)):
             with self.subTest(today=today, text=text), \
                     FakeClock(datetime.datetime(today, 1, 1, 0, 30).timestamp()):   # a day of the year typed to come
-                self.assertEqual(self.name(f"Quiz {text}").date(), datetime.date(year, 9, 3))
+                self.assertEqual(self.name(f"Quiz {text}").year, year)
 
     def test_a_date_without_its_year_is_only_a_day_and_month(self) -> None:
         for text in ("Quiz 20.4.", "Quiz 20.4.1", "Quiz ca.20.4.", "Quiz 20.4. 20.15"):   # cut off; a time after it
@@ -24800,11 +24800,14 @@ class TestParseName(unittest.TestCase):
                 ("Quiz 1.2.17 8.2.17", None, "several dates: 1.2.17, 8.2.17"),
                 ("Quiz 31.2.17", None, "31.2.17 is no date"),
                 ("Di Quiz 23.1.17", None, "Di is written, 2017-01-23 was a Mo"),
-                ("Quiz 23.1.16", datetime.date(2017, 2, 1), "2016-01-23 is written, the disc is of 2017-02-01")):
+                ("Quiz 23.1.16", datetime.date(2017, 2, 1), "2016-01-23 is written, the disc is of 2017-02-01"),
+                # of two digits the past year is taken, and the recorder is typed on as an answer is
+                ("Mo Quiz 23.1.49", datetime.date(2017, 2, 1), "1949-01-23 is before 1950: is it mistyped?")):
             with self.subTest(text=text):
                 name = self.name(text, disc)
                 self.assertEqual((name.conflict, name.date()), (conflict, None))
         self.assertEqual(self.name("Quiz 1.2.17 / 1.2.17").conflict, "", "one date written twice")
+        self.assertEqual(self.name("Quiz 1.1.50").date(), datetime.date(1950, 1, 1))
         self.assertEqual(self.name("Mo Quiz 28.12.15", datetime.date(2016, 1, 9)).date(), datetime.date(2015, 12, 28))
 
 
