@@ -6315,10 +6315,16 @@ def not_the_disc(rc: int, target_dir: str, dir_name: str, size: int) -> str:
     return ""
 
 
+def in_words(items: Iterable[object], link: str) -> str:
+    """ITEMS, one at least, as a person lists them: `1`, `1 and 2`, `1, 2 and
+    3` with `and` for LINK."""
+    *most, last = map(str, items)
+    return f"{', '.join(most)} {link} {last}" if most else last
+
+
 def numbers(nrs: list[int]) -> str:
     """NRS as a person reads them: `#1`, `#1 and #2`, `#1, #2 and #3`."""
-    *most, last = [f"#{n}" for n in nrs]
-    return f"{', '.join(most)} and {last}" if most else last
+    return in_words((f"#{n}" for n in nrs), "and")
 
 
 def in_a_row(failed: list[int]) -> str:
@@ -10021,6 +10027,14 @@ def _typed_year(digits: str) -> int:
     return this_year - (this_year - int(digits)) % 100
 
 
+def _wrong_weekday(weekday: int | None, date: datetime.date) -> str:
+    """What is wrong when WEEKDAY (0 = Monday) is written with DATE, else "";
+    None is no weekday written."""
+    if weekday in (None, date.weekday()):
+        return ""
+    return f"{_WEEKDAYS[weekday or 0]} is written, {date} was a {_WEEKDAYS[date.weekday()]}"
+
+
 def parse_name(text: str, series: Iterable[Series], disc_date: datetime.date | None) -> Name:
     """TEXT, a name from a menu, a sleeve or an answer, read against the shows
     SERIES. The longest alias found names the show, of equal ones the first.
@@ -10043,10 +10057,10 @@ def parse_name(text: str, series: Iterable[Series], disc_date: datetime.date | N
     except ValueError:
         return dataclasses.replace(name, conflict=f"{written} is no date")
     conflict = ""
-    if year is not None and weekday not in (None, date.weekday()):
-        conflict = f"{_WEEKDAYS[weekday or 0]} is written, {date} was a {_WEEKDAYS[date.weekday()]}"
-    elif year is not None and disc_date is not None and _nearest(day, month, disc_date) != date:
-        conflict = f"{date} is written, the disc is of {disc_date}"
+    if year is not None:
+        conflict = _wrong_weekday(weekday, date)
+        if not conflict and disc_date is not None and _nearest(day, month, disc_date) != date:
+            conflict = f"{date} is written, the disc is of {disc_date}"
     return dataclasses.replace(name, day_month=(day, month), year=year, conflict=conflict)
 
 
@@ -10386,8 +10400,7 @@ def _the_one(answers: Sequence[Answer]) -> Answer:
     """The answer for one recording out of its lines: of two or more none counts."""
     if len(answers) == 1:
         return answers[0]
-    *most, last = [str(a.line) for a in answers]
-    return Answer(answers[0].line, unreadable=f"lines {', '.join(most)} and {last} are about it; "
+    return Answer(answers[0].line, unreadable=f"lines {in_words((a.line for a in answers), 'and')} are about it; "
                                               f"a recording has one line")
 
 
