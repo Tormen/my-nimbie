@@ -3775,7 +3775,10 @@ def load_config(config_path: str):
     for section, values in DEFAULT_CONFIG.items():
         config[section] = values
 
-    config.read(config_path)
+    try:
+        config.read(config_path)
+    except configparser.Error as e:
+        err("258", f"the config cannot be read: {' '.join(str(e).split())}")   # its text names the file and the line
     vrb(f"Config loaded from: {config_path}")
     in_scratch(config_path, "the config file")
     in_scratch(config.get("nimbie", "mount_point"), "mount_point")
@@ -18624,6 +18627,18 @@ class TestPoison(unittest.TestCase):
         with open(path, "w") as f:
             f.write(re.sub(r"(?m)^    default =.*$", "    default =", text))
         self.assertEqual(load_config(path).get("target_dirs", "default"), "")
+
+    def test_a_config_that_cannot_be_read_says_where(self) -> None:
+        path = os.path.join(scratch(), "conf-twice")
+        for lines, line in (("[camera]\nframerate = 5\nframerate = 30\n", " 3]"), ("[camera]\nframerate\n", " 2]")):
+            with open(path, "w") as f:
+                f.write(lines)
+            r = self._child("--config", path, "status")
+            said = " ".join(r.stderr.split())
+            self.assertEqual(r.returncode, 1, said)
+            self.assertIn("ERROR 258 [1]: the config cannot be read: ", said)
+            self.assertIn(f"'{path}' [line{line}", said)
+            self.assertNotIn("Traceback", said)
 
 
 class TestUsbRelease(unittest.TestCase):
