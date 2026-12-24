@@ -11346,17 +11346,27 @@ def make_answers_file(folder: Path) -> None:
         err("257", f"{folder / ANSWERS_FILE} cannot be made: {e.strerror}")
 
 
+def _as_on_disk(name: str) -> str:
+    """The file NAME as a Mac's disk compares it: `STRASSE` and `straße` are one
+    file, as are an accent and its letter stored as one character or as two."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", name).casefold())
+
+
 def config_series(config: configparser.ConfigParser) -> dict[str, Series]:
     """The shows in the config's [series], by the key that names their lists:
     `quiz-night = Quiz Night | quiz night, qn`. A line that cannot be one stops
     the run (ERROR 259)."""
     shows: dict[str, Series] = {}
-    for key, value in config.items("series", raw=True):
+    for typed, value in config.items("series", raw=True):
+        key = unicodedata.normalize("NFC", typed)
         name, _, words = (part.strip() for part in value.partition("|"))
         same = next((other for other, show in shows.items() if _folded(show.name) == _folded(name)), None)
+        one_file = next((other for other in shows if _as_on_disk(other) == _as_on_disk(key)), None)
         why = ""
-        if f"{key}.tsv" in (ANSWERS_FILE, f"{_NO_SHOW}.tsv"):
+        if _as_on_disk(f"{key}.tsv") in (ANSWERS_FILE, f"{_NO_SHOW}.tsv"):
             why = f"{key}.tsv is no show's list: take another key"
+        elif one_file is not None:
+            why = f"its list is `{one_file}`'s file: take another key"
         elif not re.fullmatch(r"\w[\w.-]*", key):
             why = "the key names a file: it begins with a letter or a digit and holds only those, `-`, `_` and `.`"
         elif not _folded(name):
@@ -26551,11 +26561,15 @@ class TestCatalog(_CopiesTest):
                                ("quiz/night", "Quiz", "the key names a file: it begins with"),
                                (".quiz", "Quiz", "the key names a file: it begins with"),
                                ("quiz", "", "a show needs its name, as in"), ("quiz", "| quiz", "a show needs its name"),
+                               # one file on a Mac's disk, whatever the case and however an accent is stored
+                               ("an\u017fwers", "Quiz", "an\u017fwers.tsv is no show's list: take another key"),
+                               ("strasse", "Street Quiz", "its list is `stra\u00dfe`'s file: take another key"),
+                               ("ku\u0308che", "Cooking", "its list is `k\u00fcche`'s file: take another key"),
                                ("mo-quiz", "quiz  night", "`quiz-night` has that name already")):
             with self.subTest(key=key, name=name):
-                self.shows("quiz-night = Quiz Night", f"{key} = {name}")
+                self.shows("quiz-night = Quiz Night", "stra\u00dfe = Street", "k\u00fcche = Kitchen", f"{key} = {name}")
                 said = self.refused()
-                self.assertIn(f"ERROR 259 [1]: [series] `{key.lower()} = ", said)
+                self.assertIn(f"ERROR 259 [1]: [series] `{unicodedata.normalize('NFC', key.lower())} = ", said)
                 self.assertIn(why, said)
         self.conf.write_text(good)
         for key, value, why in (
@@ -26570,7 +26584,7 @@ class TestCatalog(_CopiesTest):
                 self.conf.write_text(good)
 
     def test_the_shows_of_the_config(self) -> None:
-        self.shows("Quiz-Night = 100% Quiz | quiz night,  qn ,", "k\u00fcche.2 = K\u00fcchenduell")
+        self.shows("Quiz-Night = 100% Quiz | quiz night,  qn ,", "ku\u0308che.2 = K\u00fcchenduell")
         self.assertEqual(config_series(load_config(str(self.conf))),
                          {"quiz-night": Series("100% Quiz", ("quiz night", "qn")), "k\u00fcche.2": Series("K\u00fcchenduell")})
         self.shows()

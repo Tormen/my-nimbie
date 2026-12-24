@@ -310,4 +310,5 @@ _ask	TestCatalog.test_a_second_run_is_refused_and_an_interrupted_one_is_made_goo
 _bring_up_to_date	TestCatalog.test_what_was_read_is_kept_when_a_run_ends_before_its_lists	a Ctrl-C while the lists are written
 _bring_up_to_date	TestCatalog.test_a_run_that_found_no_disc_fixes_no_names	a first run in an empty folder, then the form changed
 _bring_up_to_date	TestCatalog.test_answers_alone_keep_the_names_they_go_by	answers typed before the first copy
+_as_on_disk	TestCatalog.test_a_config_it_cannot_work_with_stops_it_at_the_start	keys such as `strasse` beside the same word with a sharp s
 _install_zsh_completions	TestZshCompletionInstall.test_a_test_run_leaves_the_users_shell_as_it_is	a test run of one copy put its completion over the installed one's
