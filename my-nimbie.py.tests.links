@@ -249,6 +249,7 @@ _Lookup	TestSettle.test_an_episode_typed_brings_its_day	a range on one day; an e
 _Lookup	TestSettle.test_an_answer_that_names_no_one_broadcast_counts_for_nothing	an episode the guide lacks, a range over two days, no show to look in
 _files_named	TestSettle.test_a_file_with_the_recordings_name_is_its_own_in_any_show	D-24.1, D-243.11, D-243 and a name without brackets
 _Lookup	TestSettle.test_what_a_guide_with_gaps_lacks_is_taken_as_typed	a partial and a missing guide; a range with one episode in it, and one over two of its days
+settle	TestSettle.test_a_guide_with_gaps_proposes_nothing_and_notes_the_day	the same days in a complete and a partial guide
 write_lists	TestWriteLists.test_a_list_for_each_show_and_one_for_the_rest	the columns, their order, the modes, the lists' order
 _COLUMNS	TestWriteLists.test_what_a_cell_shows	each column's text; tabs and line ends of a menu
 _spans	TestWriteLists.test_what_a_cell_shows	two in a row, a gap, another season

@@ -499,9 +499,10 @@ argument. A recording's number comes from the guide, by its day. A day with two 
 that follow each other in one season gives a double, `S03E07-E08`, when the recording runs
 80 minutes or more. A shorter one, or a day with other entries, gets no number until you
 type its episode. A recording without a day, or with a day the guide does not have, has no
-number either. While a show's guide has gaps, an episode you type is taken as typed, and
-the note says that it is not checked. Without `get_episode_infos` the lists are made
-without numbers.
+number either. While a show's guide has gaps, no day is proposed, as any day may be one it
+lacks, and the note names the days it has; an episode you type is taken as typed, and the
+note says that it is not checked. Without `get_episode_infos` the lists are made without
+numbers.
 
 **Shows.** A show is known when it has a line in `[series]`: the name of its list, in small
 letters, then its name as the library has it, then the other words menus use for it; the

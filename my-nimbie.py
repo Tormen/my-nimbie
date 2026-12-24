@@ -11062,8 +11062,13 @@ def settle(discs: Mapping[int, Disc], answers: Answers, replies: Mapping[str, Se
             rows.append(Row(recording, disc.number, title, seconds, disc.reference, disc.path, said.series, said.day,
                             None, episodes, folge, library, lookup is not None, name.text,
                             "; ".join(filter(None, notes)), said.omit, said.unreadable))
-    proposals = {(p.disc, p.title): p for show, recorded in of_show.items() if show in lookups for p in align(
-        recorded, [(entry.day, entry.title) for entry in replies[show].guide if entry.day is not None])}
+    proposals: dict[tuple[int, int], Proposal] = {}
+    for show, recorded in of_show.items():
+        if show not in lookups:
+            continue
+        gaps = lookups[show].state != "complete"   # what it lacks can be the day of any recording
+        for p in align(recorded, [(entry.day, entry.title) for entry in replies[show].guide if entry.day is not None]):
+            proposals[p.disc, p.title] = dataclasses.replace(p, or_none=p.or_none or gaps)
 
     def finished(row: Row) -> Row:
         """ROW with what the others tell of it."""
@@ -11264,8 +11269,8 @@ def _look_up(command: str, shows: Iterable[Series]) -> dict[str, SeriesReply]:
         if reply.failed:
             _tell(f"{show.name}: no guide and no library files, so no numbers", reply.failed)
         elif reply.state == "partial":
-            _say(f"{show.name}: the guide is partial, with {entries} {'entry' if entries == 1 else 'entries'}: a day "
-                 f"it lacks gets no number, and an episode you type is not checked")
+            _say(f"{show.name}: the guide is partial, with {entries} {'entry' if entries == 1 else 'entries'}: no day "
+                 f"is proposed, one it lacks gets no number, and an episode you type is not checked")
         elif reply.state == "missing":
             _say(f"{show.name}: the guide is missing: no day gets a number, and an episode you type is not checked")
     return replies
@@ -25563,6 +25568,17 @@ class TestSettle(unittest.TestCase):
         self.assertEqual((rows["D-243.2"].proposed, rows["D-243.2"].note),
                          (None, "2018-01-15 or a day the guide lacks"))
 
+    def test_a_guide_with_gaps_proposes_nothing_and_notes_the_day(self) -> None:
+        menu = ("Quiz Night 8.1.18", "Quiz Night", "Quiz Night 22.1.18")
+        for state, proposed, note in (
+                ("complete", self.day("2018-01-15"), "proposed: after 2018-01-08 (243/01), before 2018-01-22 (243/03), "
+                                                     "45 min"),
+                ("partial", None, "2018-01-15 or a day the guide lacks")):
+            with self.subTest(state=state):
+                reply = dataclasses.replace(self.reply(), state=cast(Literal["complete", "partial"], state))
+                row = self.settle(*menu, replies={"Quiz Night": reply})["D-243.2"]
+                self.assertEqual((row.proposed, row.note), (proposed, note))
+
     def test_an_answer_that_settles_or_cannot_be_read_leaves_nothing_to_propose(self) -> None:
         menu = ("Quiz Night 8.1.18", "Quiz Night", "Quiz Night 22.1.18")
         for answer, day, note in (("omit", None, ""), ("16.1.", None, ""), ("S00E01", None, ""),
@@ -25920,8 +25936,8 @@ class TestCatalog(_CopiesTest):
         self.assertEqual((rc, out[0]), (1, "quiz-night.tsv  2 recordings, 2 proposed"))
         self.assertEqual(said, " ".join((
             f"Reading 2 finished copies in {self.folder}",
-            "Cooking Duel: the guide is partial, with 1 entry: a day it lacks gets no number, and an episode you type is "
-            "not checked",
+            "Cooking Duel: the guide is partial, with 1 entry: no day is proposed, one it lacks gets no number, and an "
+            "episode you type is not checked",
             "Garden Hour: the guide is missing: no day gets a number, and an episode you type is not checked",
             f"Chess TV: no guide and no library files, so no numbers why: {self.s}/bin/guide ended with 1: no show is "
             "called 'Chess TV'")))
