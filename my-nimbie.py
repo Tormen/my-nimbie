@@ -10271,6 +10271,13 @@ def _shares_day(row: Recording, before: Recording | None) -> bool:
     return (row.name.part or 1) > 1 and row.seconds < _LONG_SECONDS
 
 
+def _days_said(days: Sequence[datetime.date]) -> list[str]:
+    """DAYS, in order, as a note lists them: more than four are counted."""
+    if len(days) > 4:
+        return [f"{len(days)} days between {days[0]} and {days[-1]}"]
+    return [str(day) for day in days]
+
+
 def _place(rows: Sequence[Recording], guide: Mapping[datetime.date, Sequence[str]],
            common: set[str], missing: Collection[int]) -> Iterator[Proposal]:
     """The proposals for one run of ROWS, whose settled days ascend. COMMON are the
@@ -10320,9 +10327,9 @@ def _place(rows: Sequence[Recording], guide: Mapping[datetime.date, Sequence[str
             own.append(f"disc of {r.disc_date}")
         own += sorted({f"\"{title}\"" for j in found if fits[i][j] for title in guide[days[j]]})
         if not found:
-            yield Proposal(r.disc, r.title, (), True, "no day of the guide fits")
+            yield Proposal(r.disc, r.title, (), True, "the order of the discs leaves no day")
         elif not own and r.disc_date is None and len(order) < 2:
-            yield Proposal(r.disc, r.title, (), True, f"only the order speaks for {', '.join(map(str, dates))}")
+            yield Proposal(r.disc, r.title, (), True, f"only the order speaks for {in_words(_days_said(dates), 'or')}")
         else:
             yield Proposal(r.disc, r.title, dates, off[i] <= good, ", ".join([*order, *own, f"{r.seconds // 60} min"]))
 
@@ -11099,7 +11106,7 @@ def _proposal_note(proposal: Proposal) -> str:
     if proposal.day() is not None:
         return f"proposed: {proposal.evidence}"
     lacking = ["a day the guide lacks"] if proposal.or_none else []
-    return in_words([*proposal.days, *lacking], "or") if proposal.days else proposal.evidence
+    return in_words([*_days_said(proposal.days), *lacking], "or") if proposal.days else proposal.evidence
 
 
 def _files_named(files: Iterable[HeldFile], form: str) -> dict[str, tuple[HeldFile, ...]]:
@@ -25843,10 +25850,11 @@ class TestSettle(unittest.TestCase):
 
     def test_a_menu_that_contradicts_itself_gives_no_day_and_says_so(self) -> None:
         for menu, written, note in (
-                ("Di Quiz Night 22.1.18", "", "Di is written, 2018-01-22 was a Mo; no day of the guide fits"),
-                ("Di Quiz Night 22.1.", "2018-02-01", "Di is written, 2018-01-22 was a Mo; no day of the guide fits"),
-                ("Quiz Night 22.1.17", "2018-02-01", "2017-01-22 is written, the disc is of 2018-02-01; no day of the "
-                                                     "guide fits")):
+                ("Di Quiz Night 22.1.18", "", "Di is written, 2018-01-22 was a Mo; the order of the discs leaves no day"),
+                ("Di Quiz Night 22.1.", "2018-02-01",
+                 "Di is written, 2018-01-22 was a Mo; the order of the discs leaves no day"),
+                ("Quiz Night 22.1.17", "2018-02-01",
+                 "2017-01-22 is written, the disc is of 2018-02-01; the order of the discs leaves no day")):
             with self.subTest(menu=menu):
                 for answer in ("", "D-243.1 quiz-night\n"):   # the show alone settles no day
                     row = self.settle(menu, written=written, answers=answer)["D-243.1"]
@@ -25919,8 +25927,16 @@ class TestSettle(unittest.TestCase):
                 row = self.settle(*menu, replies={"Quiz Night": reply})["D-243.2"]
                 self.assertEqual((row.proposed, row.note), (proposed, note))
 
+    def test_more_than_four_days_are_counted_not_listed(self) -> None:
+        between = self.settle("Quiz Night 8.1.18", "Quiz Night", "Quiz Night 19.2.18")["D-243.2"]
+        self.assertEqual(between.note, "2018-01-15, 2018-01-22, 2018-01-29 or 2018-02-05")
+        for menu, note in (("Mo-Quiz", "6 days between 2018-01-08 and 2018-02-19"),
+                           ("Quiz Night", "only the order speaks for 6 days between 2018-01-08 and 2018-02-19")):
+            with self.subTest(menu=menu):
+                self.assertEqual(self.settle(menu)["D-243.1"].note, note)
+
     def test_a_broadcast_yet_to_come_is_proposed_to_none(self) -> None:
-        for now, days in (("2018-01-15", "2018-01-15"), ("2018-01-23", "2018-01-15, 2018-01-22")):
+        for now, days in (("2018-01-15", "2018-01-15"), ("2018-01-23", "2018-01-15 or 2018-01-22")):
             with self.subTest(now=now), FakeClock(datetime.datetime.fromisoformat(f"{now} 23:00").timestamp()):
                 row = self.settle("Quiz Night 8.1.18", "Quiz Night")["D-243.2"]
                 self.assertEqual(row.note, f"only the order speaks for {days}")

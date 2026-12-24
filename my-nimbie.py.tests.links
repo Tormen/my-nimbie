@@ -267,6 +267,7 @@ settle	TestSettle.test_a_recording_that_the_menu_does_not_name_says_so	an empty 
 settle	TestSettle.test_a_disc_that_is_not_there_parts_its_neighbours	two copied discs, 32 missing between them
 _Said	TestSettle.test_a_day_typed_and_an_episode_agree	the day of a proposal and an episode typed below it
 settle	TestSettle.test_a_shows_name_in_an_episodes_title_speaks_for_no_day	the first disc: two names of one show
+_days_said	TestSettle.test_more_than_four_days_are_counted_not_listed	a list of 23 days in one note
 write_lists	TestWriteLists.test_a_list_for_each_show_and_one_for_the_rest	the columns, their order, the modes, the lists' order
 _COLUMNS	TestWriteLists.test_what_a_cell_shows	each column's text; tabs and line ends of a menu
 _spans	TestWriteLists.test_what_a_cell_shows	two in a row, a gap, another season
