@@ -10338,6 +10338,7 @@ def _place(rows: Sequence[Recording], guide: Mapping[datetime.date, Sequence[str
     heard = [{w for title in guide[d] for w in _words(title)} for d in days]
     usual = _common(heard)
     heard = [words - usual for words in heard]
+    doubles = any(len(titles) > 1 for titles in guide.values())   # else a long recording is a long episode
     against: list[list[int]] = []
     fits: list[list[int]] = []   # how many words of the name the day's titles have
     bounds: list[tuple[Recording | None, Recording | None]] = []
@@ -10359,7 +10360,7 @@ def _place(rows: Sequence[Recording], guide: Mapping[datetime.date, Sequence[str
         most = max(fits[i], default=0)
         long = r.seconds >= _LONG_SECONDS
         against.append([(abs(r.disc_date - d).days if r.disc_date is not None else 0)
-                        + (_WRONG_LENGTH if long != (len(guide[d]) > 1) else 0)
+                        + (_WRONG_LENGTH if doubles and long != (len(guide[d]) > 1) else 0)
                         + _OTHER_TITLE * (most - fits[i][j]) if open_days[j] else _NEVER for j, d in enumerate(days)])
     shares = [0 if _shares_day(r, rows[i - 1] if i else None) else _ODD_ONE for i, r in enumerate(rows)]
     free = {i for i in range(1, len(rows)) if any(rows[i - 1].disc < disc < rows[i].disc for disc in unseen)}
@@ -25285,6 +25286,14 @@ class TestAlign(unittest.TestCase):
         # one more before it: the week's broadcast again, or none; never the day the guide does not know
         rows = [self.settled(1, 1), self.row(2), self.row(3, day=special)]
         self.assertEqual(self.weeks(rows, self.guide()), {2: [1, -1]})
+
+    def test_length_tells_nothing_of_a_show_that_never_has_two_a_day(self) -> None:
+        # a weekly show of three hours has one entry a day; its discs are far apart, others between them
+        guide = [(self.MONDAYS[week], "") for week in (2, 6)]
+        rows = [dataclasses.replace(self.row(1, minutes=176, disc=day + datetime.timedelta(days=1)), disc=disc)
+                for disc, (day, _) in zip((244, 262), guide)]
+        got = align(rows, guide, set(range(245, 262)))
+        self.assertEqual([p.day() for p in got], [day for day, _ in guide])
 
     def test_the_days_of_a_disc_nobody_could_read_are_passed_over_freely(self) -> None:
         # the discs around it are written six and three weeks from the settled ones, and long as that week's broadcast
