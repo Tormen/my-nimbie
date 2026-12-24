@@ -1365,15 +1365,15 @@ def _fsync_dir(folder: str) -> None:
         os.close(fd)
 
 
-def shared_temp(path: str, text: str) -> str:
-    """A temp file beside PATH holding TEXT (mode 0660, so in the cross-user
+def shared_temp(path: str, text: str, mode: int = 0o660) -> str:
+    """A temp file beside PATH holding TEXT (MODE 0660, so in the cross-user
     folder each user of its group can replace PATH by it; in the user's own
     0700 state folder it reaches nobody else; F_FULLFSYNC): its path. A
     failure raises its OSError, the temp file removed."""
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=f".{os.path.basename(path)}.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            os.fchmod(f.fileno(), 0o660)
+            os.fchmod(f.fileno(), mode)
             f.write(text)
             f.flush()
             fcntl.fcntl(f.fileno(), fcntl.F_FULLFSYNC)
@@ -1386,13 +1386,13 @@ def shared_temp(path: str, text: str) -> str:
     return tmp
 
 
-def write_shared(path: str, text: str) -> None:
+def write_shared(path: str, text: str, mode: int = 0o660) -> None:
     """Replace PATH -- the marker, the reader's pid file, STATUS_FILE, the
-    catalog's discs.json -- by TEXT: shared_temp, os.replace, then a folder fsync. A failure raises its
+    catalog's files -- by TEXT, at MODE: shared_temp, os.replace, then a folder fsync. A failure raises its
     OSError with the temp file removed and PATH as it was: never a truncated
     PATH."""
     folder = os.path.dirname(path)
-    tmp = shared_temp(path, text)
+    tmp = shared_temp(path, text, mode)
     try:
         os.replace(tmp, path)
     except BaseException:
@@ -10404,6 +10404,9 @@ def _the_one(answers: Sequence[Answer]) -> Answer:
                                               f"a recording has one line")
 
 
+_RECORDING: Final = "recording"   # the lists' first column, and so the first word of a header copied along
+
+
 def read_answers(text: str, form: str, series: Mapping[str, Series]) -> Answers:
     """The answers in TEXT, the user's file: a line is a recording, named by
     FORM, and behind blanks or tabs what is right of it (`Answer`). A show of
@@ -10424,7 +10427,7 @@ def read_answers(text: str, form: str, series: Mapping[str, Series]) -> Answers:
     # newline=None: a line may end in CR, LF or both; a spreadsheet puts quotes around a field
     for line, typed in enumerate(io.StringIO(text.lstrip("\ufeff"), newline=None), 1):
         words = typed.replace('"', " ").split(maxsplit=1)
-        if not words or words[0].startswith("#") or words[0].casefold() == "recording":
+        if not words or words[0].startswith("#") or words[0].casefold() == _RECORDING:
             continue
         recording = recording_named(form, words[0])
         if recording is None:
