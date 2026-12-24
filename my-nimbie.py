@@ -11067,7 +11067,8 @@ def settle(discs: Mapping[int, Disc], answers: Answers, replies: Mapping[str, Se
         if show not in lookups:
             continue
         gaps = lookups[show].state != "complete"   # what it lacks can be the day of any recording
-        for p in align(recorded, [(entry.day, entry.title) for entry in replies[show].guide if entry.day is not None]):
+        for p in align(recorded, [(entry.day, entry.title) for entry in replies[show].guide
+                                  if entry.day is not None and entry.day <= _today()]):
             proposals[p.disc, p.title] = dataclasses.replace(p, or_none=p.or_none or gaps)
 
     def finished(row: Row) -> Row:
@@ -25578,6 +25579,12 @@ class TestSettle(unittest.TestCase):
                 reply = dataclasses.replace(self.reply(), state=cast(Literal["complete", "partial"], state))
                 row = self.settle(*menu, replies={"Quiz Night": reply})["D-243.2"]
                 self.assertEqual((row.proposed, row.note), (proposed, note))
+
+    def test_a_broadcast_yet_to_come_is_proposed_to_none(self) -> None:
+        for now, days in (("2018-01-15", "2018-01-15"), ("2018-01-23", "2018-01-15, 2018-01-22")):
+            with self.subTest(now=now), FakeClock(datetime.datetime.fromisoformat(f"{now} 23:00").timestamp()):
+                row = self.settle("Quiz Night 8.1.18", "Quiz Night")["D-243.2"]
+                self.assertEqual(row.note, f"only the order speaks for {days}")
 
     def test_an_answer_that_settles_or_cannot_be_read_leaves_nothing_to_propose(self) -> None:
         menu = ("Quiz Night 8.1.18", "Quiz Night", "Quiz Night 22.1.18")
