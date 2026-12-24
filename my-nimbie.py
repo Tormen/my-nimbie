@@ -734,7 +734,8 @@ def _replace_file(path: str, content: str, mode: int) -> None:
         raise
 
 try:
-    if not test_mode():   # a test's child never rewrites the owner's completion
+    # a test run and its tests' children leave the owner's shell as it is
+    if not test_mode() and not {"run-tests", "--run-tests"}.intersection(sys.argv[1:]):
         _install_zsh_completions()
 except OSError:
     pass   # best-effort: a HOME that cannot be written never fails the run
@@ -23834,6 +23835,26 @@ class TestZshCompletionInstall(unittest.TestCase):
             os.chmod(comp, 0o640)
             self._run(home)
             self.assertEqual(os.stat(comp).st_mode & 0o777, 0o644)
+
+    def test_a_test_run_leaves_the_users_shell_as_it_is(self) -> None:
+        # a test run of one copy put that copy's completion over the installed one's
+        venvs = os.path.dirname(VENV_DIR)
+        self.assertTrue(os.path.isdir(VENV_DIR), "without it the run below would make one")
+        with tempfile.TemporaryDirectory() as home:
+            files = {".zsh/completions/_my-nimbie": "#compdef my-nimbie\n# another version's\n",
+                     ".zcompdump-testhost-5.9": "a cache", ".zshrc": "export X=1\n"}
+            os.makedirs(os.path.join(home, ".zsh", "completions"))
+            os.symlink(venvs, os.path.join(home, ".python.venv"))
+            for name, text in files.items():
+                Path(home, name).write_text(text)
+            # as a user starts it, so out of test mode; the test it runs starts `status` in a child
+            r = subprocess.run(["/usr/bin/env", "-u", "MY_NIMBIE_TESTS", f"HOME={home}", sys.executable, "-B",
+                                os.path.realpath(__file__), "--run-tests", "TestGlobalFlags.test_b_l_file"],
+                               capture_output=True, text=True, timeout=120)
+            self.assertEqual((r.returncode, r.stdout.splitlines()[0]), (0, "1..1"), r.stdout + r.stderr[-400:])
+            left = {str(path.relative_to(home)): path.read_text() for path in Path(home).rglob("*")
+                    if path.is_file() and path.relative_to(home).parts[0] != ".python.venv"}
+            self.assertEqual(left, files)
 
     def test_second_run_changes_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as home:

@@ -291,3 +291,4 @@ config_series	TestCatalog.test_the_shows_of_the_config	a % and an umlaut in a na
 _catalog_lock	TestCatalog.test_a_second_run_is_refused_and_an_interrupted_one_is_made_good	two runs at once, a Ctrl-C
 _needs_usb	TestCatalog.test_it_needs_no_usb_and_so_no_environment_of_its_own	behind global options, and a file called catalog
 _ask	TestCatalog.test_a_second_run_is_refused_and_an_interrupted_one_is_made_good	a Ctrl-C while it runs
+_install_zsh_completions	TestZshCompletionInstall.test_a_test_run_leaves_the_users_shell_as_it_is	a test run of one copy put its completion over the installed one's
