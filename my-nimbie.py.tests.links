@@ -205,3 +205,13 @@ _say	TestReadDiscs.test_a_refused_copy_leaves_what_was_known	disc 469: named wit
 _read_copy	TestReadDiscs.test_a_copy_moved_without_its_files_times_keeps_its_day	a copy moved to another disk, its files stamped anew
 read_discs	TestReadDiscs.test_the_copies_are_counted_before_their_menus_are_read	nothing said while 295 copies are read
 _dvd_files	TestDiscDate.test_the_finders_files_have_no_say	a `.DS_Store` and a `._VTS_01_0.IFO` beside the DVD's own files
+_series_reply	TestKnownEpisodes.test_the_guide_and_what_the_library_holds	an entry and files without a day, a file without a number, one of two spans
+_series_reply	TestKnownEpisodes.test_a_guide_that_is_not_whole_and_files_of_one_number_on_many_days	a guide of one entry, 400 files numbered S01E01
+_series_reply	TestKnownEpisodes.test_a_reply_cut_short_at_any_line_is_failed	a reply cut at a line's end, exit 0
+_series_reply	TestKnownEpisodes.test_a_reply_that_does_not_hold_together_is_failed	a row lost, another show's reply
+_series_reply	TestKnownEpisodes.test_the_next_free_number_only_when_asked_for	`# result next unavailable`, its reason on stderr
+known_episodes	TestKnownEpisodes.test_a_show_the_library_lacks_says_what_the_command_said	no series of the library is called so: exit 1
+known_episodes	TestKnownEpisodes.test_the_show_is_one_argument_and_no_shell_reads_it	a show with quotes and `$(...)` in its name
+known_episodes	TestKnownEpisodes.test_a_command_that_cannot_be_one_stops_naming_its_key	a quote not closed, `{{show}}`
+_LOOKUP_SECONDS	TestKnownEpisodes.test_no_command_and_one_that_does_not_run_or_end_are_failed	a lookup that hangs
+expand_vars	TestKnownEpisodes.test_a_command_that_cannot_be_one_stops_naming_its_key	`{{show}}` in a command, not in a folder's name

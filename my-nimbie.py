@@ -10603,6 +10603,132 @@ def read_discs(folder: Path, known: Mapping[int, Disc]) -> dict[int, Disc]:
     return dict(sorted(discs.items()))
 
 
+@dataclasses.dataclass(frozen=True)
+class Entry:
+    """A broadcast in a show's episode guide: its DAY, None where the guide has
+    none, its number EPISODE (`S18E41`) and its TITLE."""
+    day: datetime.date | None
+    episode: str
+    title: str
+
+
+@dataclasses.dataclass(frozen=True)
+class HeldFile:
+    """A file of the library: its PATH there, the DAYS it is dated to and the
+    numbers of the EPISODES it holds, one each; none where it is not known."""
+    path: str
+    days: tuple[datetime.date, ...]
+    episodes: tuple[str, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class SeriesReply:
+    """What the lookup says of one show. FAILED is why it says nothing, else "".
+    STATE is how much of the GUIDE it has; HELD are the library's files. NEXT is
+    the show's next free number when that was asked for, and NO_NEXT why there
+    is none."""
+    failed: str = ""
+    state: Literal["", "complete", "partial", "missing"] = ""
+    guide: tuple[Entry, ...] = ()
+    held: tuple[HeldFile, ...] = ()
+    next: str = ""
+    no_next: str = ""
+
+    def __post_init__(self) -> None:
+        if bool(self.failed) == bool(self.state) or (self.next and self.no_next):
+            raise ValueError(f"SeriesReply: {self}")
+
+
+def _series_reply(text: str, series: str, ask_next: bool, said: str) -> SeriesReply:
+    """TEXT, what the lookup printed about SERIES, SAID being its stderr.
+    ValueError says why it is no whole reply. Its columns stand between tabs,
+    `-` for unknown: `# guide STATE PATH TITLE`, the rows `date episode title
+    file`, `# end ROWS SERIES`. A row without a file is an entry of the guide,
+    one with a file a part of what the library holds: a file has a row for each
+    span of episodes in it. `# result next STATE EPISODE FOLGE` answers
+    ASK_NEXT."""
+    marks: dict[str, list[list[str]]] = {"# guide": [], "# result": [], "# end": []}
+    guide: list[Entry] = []
+    held: dict[str, tuple[set[datetime.date], dict[str, None]]] = {}
+    rows = 0
+    for line in text.split("\n"):   # splitlines would part a title at signs that end no line here
+        fields = ["" if field == "-" else field for field in map(str.strip, line.split("\t"))]
+        if line.startswith("#"):
+            marks.setdefault(fields[0], []).append(fields[1:])
+        elif line:
+            rows += 1
+            if len(fields) != 4:
+                raise ValueError(f"row {rows} has {len(fields)} columns, not 4")
+            date, number, title, path = fields
+            day = datetime.date.fromisoformat(date) if date else None
+            span = _EPISODE_SPAN.fullmatch(number)
+            episodes = _episodes(span[1], span[2], span[3] or "") if span else ()
+            if not episodes and (number or not path):
+                raise ValueError(f"row {rows} has `{number or '-'}` for an episode")
+            if path:
+                days, there = held.setdefault(path, (set(), {}))
+                days.update([day] if day else [])
+                there.update(dict.fromkeys(episodes))
+            else:
+                guide += [Entry(day, episode, title) for episode in episodes]
+    if len(marks["# guide"]) != 1 or len(marks["# end"]) != 1:
+        raise ValueError(f"it has {len(marks['# guide'])} `# guide` and {len(marks['# end'])} `# end` lines, "
+                         f"not one of each")
+    if marks["# end"][0] != [str(rows), series]:
+        raise ValueError(f"it ends with `{' '.join(marks['# end'][0])}` after {rows} rows about `{series}`")
+    state = "".join(marks["# guide"][0][:1])
+    if state not in ("complete", "partial", "missing"):
+        raise ValueError(f"`{state}` is no state of a guide")
+    free = no_next = ""
+    if ask_next:
+        found = [result for key, *result in marks["# result"] if key == "next"]
+        if len(found) != 1 or len(found[0]) != 3:
+            raise ValueError("it does not answer `next`")
+        answered, free, _ = found[0]
+        if answered != "next":
+            free, no_next = "", said.removeprefix(f"next: {answered}: ") or answered
+        elif not _EPISODE_SPAN.fullmatch(free):
+            raise ValueError(f"`{free}` is no next episode")
+    return SeriesReply("", state, tuple(guide),
+                       tuple(HeldFile(path, tuple(sorted(days)), tuple(there)) for path, (days, there) in held.items()),
+                       free, no_next)
+
+
+_LOOKUP_SECONDS: Final = 120.0   # it reads what is on this Mac: one that takes longer hangs
+
+
+def known_episodes(command: str, series: str, ask_next: bool = False) -> SeriesReply:
+    """What COMMAND, the config's lookup, says of the show SERIES, whose name
+    takes the place of `{{series}}`: one argument whatever it holds, as no shell
+    reads it. ASK_NEXT asks for the show's next free number too. No command, one
+    that fails or hangs, and a reply that is not whole make the reply FAILED;
+    a command that cannot be one stops the run (ERROR 253, 245)."""
+    try:
+        words = shlex.split(command)
+    except ValueError as e:
+        err("253", f"[commands] get_episode_infos = `{command}` is no command: {e}")
+    if not words:
+        return SeriesReply("[commands] get_episode_infos is not set")
+    name = " ".join(word for word in words if "{{" not in word)
+    argv = [expand_vars(word, {"SERIES": series}, f"the command `{command}`",
+                        "  It stands in the config's [commands] get_episode_infos.") for word in words]
+    dbg(f"known_episodes: {argv}")
+    try:
+        # its own session, as run_tool's: a Ctrl-C ends my-nimbie, which says so
+        r = subprocess.run(argv, input="next\t-\t-\t-\t-\n" if ask_next else "", capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=_LOOKUP_SECONDS, start_new_session=True)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return SeriesReply(f"{name}: {e}")
+    said = " ".join(r.stderr.split())
+    dbg(f"known_episodes: rc={r.returncode} stdout {len(r.stdout)} characters, stderr={said!r}")
+    if r.returncode != 0:
+        return SeriesReply(f"{name} ended with {r.returncode}" + (f": {said}" if said else ""))
+    try:
+        return _series_reply(r.stdout, series, ask_next, said)
+    except ValueError as e:
+        return SeriesReply(f"{name} gave no whole reply: {e}" + (f"; it said: {said}" if said else ""))
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -24339,6 +24465,140 @@ class TestReadDiscs(_ReaderTest):
             change()
             seen.add(copy_reference(video_ts))
         self.assertEqual(len(seen), 5, "each change gives another one")
+
+
+class TestKnownEpisodes(unittest.TestCase):
+    """known_episodes: a show's guide and library files, from a command that prints them."""
+
+    def setUp(self) -> None:
+        self.s = new_scratch()
+        self.tool = write_fake_tool(self.s, "lookup", "for a; do printf '<%s>\\n' \"$a\"; done > '{S}/args'\n"
+                                    "cat > '{S}/stdin'\ncat '{S}/reply'\ncat '{S}/said' >&2\nread rc < '{S}/rc'\n"
+                                    "exit \"$rc\"\n")
+
+    def ask(self, reply: str, said: str = "", rc: int = 0, series: str = "Quiz Night",
+            ask_next: bool = False) -> SeriesReply:
+        for name, text in (("reply", reply), ("said", said), ("rc", f"{rc}\n")):
+            Path(self.s, name).write_text(text, encoding="utf-8")
+        return known_episodes(f"{self.tool} --infos {{{{series}}}}", series, ask_next)
+
+    @staticmethod
+    def reply(*rows: str, state: str = "complete", results: Sequence[str] = (), series: str = "Quiz Night") -> str:
+        """A whole reply, its columns between bars here."""
+        lines = [f"# guide |{state}|/library/quiz.night/episodes.tsv|-", *rows, *(f"# result |{r}" for r in results),
+                 f"# end |{len(rows)}|{series}"]
+        return "".join(line.replace("|", "\t") + "\n" for line in lines)
+
+    @staticmethod
+    def day(iso: str) -> datetime.date:
+        return datetime.date.fromisoformat(iso)
+
+    def test_the_guide_and_what_the_library_holds(self) -> None:
+        # the shapes of real shows: an entry and files without a day, a file without a number, one of two spans
+        got = self.ask(self.reply(
+            "1999-09-03|S01E01|Folge 1|-", "2017-02-27|S18E46|Folge 801a|-", "2017-02-27|S18E47|Folge 801b|-",
+            "-|S19E01|The Extra|-",
+            "2012-06-01|S13E68|Folge 602a|/library/quiz.night/s13/S13E68 - 2012-06-01.mp4",
+            "-|S15E01-E02|Folge 1000|/library/quiz.night/s15/S15E01-E02 - Quiz.mkv",
+            "-|S15E04|-|/library/quiz.night/s15/S15E01-E02 - Quiz.mkv",
+            "2023-09-25|-|-|/library/quiz.night/specials/Quiz Extra.mkv"))
+        self.assertEqual(got, SeriesReply(
+            "", "complete",
+            (Entry(self.day("1999-09-03"), "S01E01", "Folge 1"), Entry(self.day("2017-02-27"), "S18E46", "Folge 801a"),
+             Entry(self.day("2017-02-27"), "S18E47", "Folge 801b"), Entry(None, "S19E01", "The Extra")),
+            (HeldFile("/library/quiz.night/s13/S13E68 - 2012-06-01.mp4", (self.day("2012-06-01"),), ("S13E68",)),
+             HeldFile("/library/quiz.night/s15/S15E01-E02 - Quiz.mkv", (), ("S15E01", "S15E02", "S15E04")),
+             HeldFile("/library/quiz.night/specials/Quiz Extra.mkv", (self.day("2023-09-25"),), ()))))
+
+    def test_a_guide_that_is_not_whole_and_files_of_one_number_on_many_days(self) -> None:
+        rows = ["2000-05-29|S01E01|Folge 1|-"]
+        rows += [f"2026-01-{day}|S01E01|Folge 1|/library/s01/S01E01 - Quiz_26.01.{day}.avi" for day in (19, 20, 26)]
+        got = self.ask(self.reply(*rows, state="partial"))
+        self.assertEqual((got.failed, got.state, len(got.guide)), ("", "partial", 1))
+        self.assertEqual([(f.days, f.episodes) for f in got.held],
+                         [((self.day(f"2026-01-{day}"),), ("S01E01",)) for day in (19, 20, 26)])
+        self.assertEqual(self.ask(self.reply(state="missing")), SeriesReply("", "missing"))
+
+    def test_a_show_the_library_lacks_says_what_the_command_said(self) -> None:
+        got = self.ask("", "\nERROR 168 [1]: no series of the library is called 'Quiz Night'\n  Its title counts.\n", 1)
+        self.assertEqual(got, SeriesReply(f"{self.tool} --infos ended with 1: ERROR 168 [1]: no series of the library "
+                                          f"is called 'Quiz Night' Its title counts."))
+        self.assertEqual(self.ask(self.reply(), rc=3), SeriesReply(f"{self.tool} --infos ended with 3"),
+                         "a whole reply of a command that failed")
+
+    def test_the_show_is_one_argument_and_no_shell_reads_it(self) -> None:
+        show = f"Who's \"there\"? $(touch {self.s}/run) `touch {self.s}/run` ; {{{{series}}}} | \\ *"
+        self.assertEqual(self.ask(self.reply().replace("Quiz Night", show), series=show), SeriesReply("", "complete"))
+        self.assertEqual(Path(self.s, "args").read_text(), f"<--infos>\n<{show}>\n")
+        self.assertFalse(Path(self.s, "run").exists())
+        self.assertEqual(Path(self.s, "stdin").read_text(), "")
+
+    def test_a_reply_cut_short_at_any_line_is_failed(self) -> None:
+        whole = self.reply("1999-09-03|S01E01|Folge 1|-", "1999-09-04|S01E02|Folge 2|-").splitlines(keepends=True)
+        for n in range(len(whole)):
+            with self.subTest(lines=n):
+                got = self.ask("".join(whole[:n]), "Killed: 9\n")
+                self.assertEqual(got, SeriesReply(f"{self.tool} --infos gave no whole reply: it has {min(n, 1)} "
+                                                  f"`# guide` and 0 `# end` lines, not one of each; it said: Killed: 9"))
+
+    def test_a_reply_that_does_not_hold_together_is_failed(self) -> None:
+        row = "1999-09-03|S01E01|Folge 1|-"
+        first, _, rest = self.reply(row, row).split("\n", 2)
+        for text, why in (
+                (f"{first}\n{rest}", "it ends with `2 Quiz Night` after 1 rows about `Quiz Night`"),
+                (self.reply(row, series="Quiz Night Kids"),
+                 "it ends with `1 Quiz Night Kids` after 1 rows about `Quiz Night`"),
+                (self.reply() + self.reply(), "it has 2 `# guide` and 2 `# end` lines, not one of each"),
+                (self.reply(row, state="-"), "`` is no state of a guide"),
+                (self.reply("1999-09-03|S01E01|Folge 1"), "row 1 has 3 columns, not 4"),
+                (self.reply(row, "3.9.1999|S01E01|Folge 1|-"), "Invalid isoformat string: '3.9.1999'"),
+                (self.reply("1999-09-03|-|Folge 1|-"), "row 1 has `-` for an episode"),
+                (self.reply("1999-09-03|E01|Folge 1|/library/a.mkv"), "row 1 has `E01` for an episode")):
+            with self.subTest(why=why):
+                self.assertEqual(self.ask(text), SeriesReply(f"{self.tool} --infos gave no whole reply: {why}"))
+
+    def test_a_title_with_another_line_separator_is_one_row(self) -> None:
+        got = self.ask(self.reply("1999-09-03|S01E01|The\u2028Extra|-"))
+        self.assertEqual([entry.title for entry in got.guide], ["The\u2028Extra"], got.failed)
+
+    def test_the_next_free_number_only_when_asked_for(self) -> None:
+        row, wanted = "2017-01-23|S18E41|Folge 788|-", "next|next|S26E552|-"
+        self.assertEqual(self.ask(self.reply(row, results=[wanted])).next, "")
+        got = self.ask(self.reply(row, results=[wanted]), ask_next=True)
+        self.assertEqual((got.failed, got.next, got.no_next), ("", "S26E552", ""))
+        self.assertEqual(Path(self.s, "stdin").read_text(), "next\t-\t-\t-\t-\n")
+        refused = self.reply(row, results=["next|unavailable|-|-"])
+        for said, why in (("next: unavailable: the list ends in 2016\n", "the list ends in 2016"),
+                          ("", "unavailable")):
+            got = self.ask(refused, said, ask_next=True)
+            self.assertEqual((got.failed, got.next, got.no_next, len(got.guide)), ("", "", why, 1))
+        for results, why in (([], "it does not answer `next`"), ([wanted, wanted], "it does not answer `next`"),
+                             (["next|next|-|-"], "`` is no next episode")):
+            with self.subTest(results=results):
+                self.assertEqual(self.ask(self.reply(row, results=results), ask_next=True),
+                                 SeriesReply(f"{self.tool} --infos gave no whole reply: {why}"))
+
+    def test_no_command_and_one_that_does_not_run_or_end_are_failed(self) -> None:
+        from unittest import mock
+        self.assertEqual(known_episodes("", "Quiz Night"), SeriesReply("[commands] get_episode_infos is not set"))
+        self.assertEqual(known_episodes(f"{self.s}/none --infos {{{{series}}}}", "Quiz Night").failed,
+                         f"{self.s}/none --infos: [Errno 2] No such file or directory: '{self.s}/none'")
+        hangs = write_fake_tool(self.s, "hangs", "exec sleep 30\n")
+        with mock.patch.object(sys.modules[__name__], "_LOOKUP_SECONDS", 0.2):
+            self.assertRegex(known_episodes(f"{hangs} {{{{series}}}}", "Quiz Night").failed,
+                             r"/hangs: Command .* timed out after 0.2 seconds")
+
+    def test_a_command_that_cannot_be_one_stops_naming_its_key(self) -> None:
+        for command, why in (("lookup '{{series}}", "ERROR 253 [1]: [commands] get_episode_infos = `lookup '{{series}}` "
+                                                    "is no command: No closing quotation"),
+                             ("lookup {{show}}", "ERROR 245 [1]: `{{show}}` in the command `lookup {{show}}` is no "
+                                                 "placeholder: the placeholders are {{SERIES}} It stands in the "
+                                                 "config's [commands] get_episode_infos.")):
+            with self.subTest(command=command):
+                said = io.StringIO()
+                with self.assertRaises(Stopped), contextlib.redirect_stderr(said):
+                    known_episodes(command, "Quiz Night")
+                self.assertIn(why, " ".join(said.getvalue().split()))
 
 
 class TestErrCodes(unittest.TestCase):
