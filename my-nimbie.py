@@ -10356,8 +10356,9 @@ def read_answers(text: str, form: str, series: Mapping[str, Series]) -> Answers:
     """The answers in TEXT, the user's file: a line is a recording, named by
     FORM, and behind blanks or tabs what is right of it (`Answer`). A show of
     SERIES is its key, its name or one of its words, whole. Empty lines, those
-    that start with `#` and a recording with nothing behind it say nothing. A
-    recording with two lines or more has no readable answer."""
+    that start with `#`, a list's header (`recording ...`) copied along and a
+    recording with nothing behind it say nothing. A recording with two lines or
+    more has no readable answer."""
     shows: dict[str, str] = {}
     for key, show in series.items():
         for word in (key, show.name, *show.aliases):
@@ -10368,7 +10369,7 @@ def read_answers(text: str, form: str, series: Mapping[str, Series]) -> Answers:
     # newline=None: a line may end in CR, LF or both; a spreadsheet puts quotes around a field
     for line, typed in enumerate(io.StringIO(text.lstrip("\ufeff"), newline=None), 1):
         words = typed.replace('"', " ").split(maxsplit=1)
-        if not words or words[0].startswith("#"):
+        if not words or words[0].startswith("#") or words[0].casefold() == "recording":
             continue
         recording = recording_named(form, words[0])
         if recording is None:
@@ -23928,8 +23929,12 @@ class TestReadAnswers(unittest.TestCase):
                 self.assertEqual(self.one(text), Answer(1, unreadable=why))
 
     def test_a_line_that_does_not_tell_its_recording_is_lost(self) -> None:
-        got = self.read("# what the sleeves say\n\nD-236,3 omit\nD-236.4 omit\nD 236.5 omit\nrecording proposed\n")
+        got = self.read("# what the sleeves say\n\nD-236,3 omit\nD-236.4 omit\nD 236.5 omit\nrecordings omit\n")
         self.assertEqual(got, Answers({"D-236.4": Answer(4, omit=True)}, (3, 5, 6)))
+
+    def test_a_lists_header_copied_along_is_no_lost_line(self) -> None:
+        got = self.read('recording\tproposed\nD-236.4\t2017-01-23\n"Recording"\t"proposed"\nrecording\n')
+        self.assertEqual(got, Answers({"D-236.4": Answer(2, day=datetime.date(2017, 1, 23))}, ()))
 
     def test_two_lines_for_one_recording_leave_it_none(self) -> None:
         got = self.read("D-209.3 23.1.17\nD-209.4 omit\nD-9.1 omit\nd-209.03 23.1.17\nD-009.1 omit\nD-9.1 omit\n")
