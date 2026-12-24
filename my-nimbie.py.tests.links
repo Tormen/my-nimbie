@@ -146,6 +146,8 @@ _ocr_tool	TestReadText.test_a_failed_build_names_the_compilers_reason_and_leaves
 text_reader	TestReadText.test_apple_vision_reads_a_drawn_name	the real compiler and Apple Vision
 OCR_SOURCE	TestReadText.test_apple_vision_reads_a_drawn_name	the real compiler and Apple Vision
 OCR_SOURCE	TestReadText.test_whatever_text_the_real_reader_prints_is_one_line	the text found and the reason of an error
+read_text	TestReadText.test_a_program_that_hangs_is_named_as_one_types_it	300 pictures as a Python list in one error
+_ocr_tool	TestReadText.test_a_program_that_hangs_is_named_as_one_types_it	a hanging swiftc
 read_menus	TestReadMenu.test_each_copys_enlarged_picture_is_read_at_the_menus_own_places	the enlarged picture's places are the menu's own
 _menu_picture	TestReadMenu.test_a_copy_without_a_menu_picture_is_said_and_has_none	VIDEO_TS.VOB without a picture
 _joined	TestReadMenu.test_a_name_wrapped_inside_a_word_is_one_again	names broken inside a word

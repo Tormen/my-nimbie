@@ -9826,7 +9826,9 @@ def _ocr_tool(name: str, *args: str, timeout: float) -> str:
     """The output of the TOOLS program NAME; ERROR 244 when it is missing, hangs or fails."""
     try:
         r = run_tool(name, *args, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as e:
+    except subprocess.TimeoutExpired:
+        _no_ocr(f"`{shlex.join([name, *args])}` timed out after {timeout:g} s")
+    except OSError as e:
         _no_ocr(f"{name}: {e}")
     if r.returncode != 0:
         _no_ocr(f"{name} [{r.returncode}]: {(r.stderr.strip().splitlines() or ['no reason given'])[0]}")
@@ -9870,7 +9872,9 @@ def read_text(pictures: Sequence[Path]) -> tuple[dict[Path, tuple[TextLine, ...]
         # its own session, as run_tool's: a Ctrl-C ends my-nimbie, which says so, not a tool's trace
         r = subprocess.run([program, *map(str, pictures)], capture_output=True, text=True, encoding="utf-8",
                            timeout=60 + 5 * len(pictures), start_new_session=True)
-    except (OSError, subprocess.TimeoutExpired) as e:
+    except subprocess.TimeoutExpired as e:
+        _no_ocr(f"{program} did not end in {e.timeout:g} s with {len(pictures)} pictures")
+    except OSError as e:
         _no_ocr(str(e))
     if r.returncode != 0:
         _no_ocr(f"{program} [{r.returncode}]: {r.stderr.strip()[-200:]}")
@@ -10920,10 +10924,12 @@ def known_episodes(command: str, series: str, ask_next: bool = False) -> SeriesR
     if not argv:
         return SeriesReply("[commands] get_episode_infos is not set")
     name = " ".join(word for word in shlex.split(command) if "{{" not in word)
-    dbg(f"known_episodes: {argv}")
+    dbg(f"known_episodes: {shlex.join(argv)}")
     try:
         rc, text, said = _ask(argv, "next\t-\t-\t-\t-\n" if ask_next else "")
-    except (OSError, subprocess.TimeoutExpired) as e:
+    except subprocess.TimeoutExpired:
+        return SeriesReply(f"`{shlex.join(argv)}` timed out after {_LOOKUP_SECONDS:g} s")
+    except OSError as e:
         return SeriesReply(f"{name}: {e}")
     said = " ".join(said.split())
     dbg(f"known_episodes: rc={rc} stdout {len(text)} characters, stderr={said!r}")
@@ -11423,9 +11429,13 @@ def _tell(what: str, why: str) -> None:
           file=sys.stderr)
 
 
-def _look_up(command: str, shows: Iterable[Series]) -> dict[str, SeriesReply]:
-    """What COMMAND says of each of SHOWS, by their names. A show it says
-    nothing of, and a guide with gaps, is said once."""
+def _look_up(command: str, shows: Collection[Series]) -> dict[str, SeriesReply]:
+    """What COMMAND says of each of SHOWS, by their names; it can take seconds
+    for each, so that it is asked is said before. A show it says nothing of,
+    and a guide with gaps, is said once."""
+    if shows:
+        _say(f"Asking for the {'guide' if len(shows) == 1 else 'guides'} of {len(shows)} "
+             f"{'show' if len(shows) == 1 else 'shows'}")
     replies: dict[str, SeriesReply] = {}
     for show in shows:
         reply = replies[show.name] = known_episodes(command, show.name)
@@ -24573,6 +24583,19 @@ class TestReadText(_ReaderTest):
             for free in re.findall(r"\\\(((?:[^()]|\([^()]*\))*)\)", line):
                 self.assertRegex(free, r"\Anr\Z|\AoneLine\(|\*", line)
 
+    def test_a_program_that_hangs_is_named_as_one_types_it(self) -> None:
+        from unittest import mock
+        two, hangs = [self.picture("a"), self.picture("b")], subprocess.TimeoutExpired(["x"], 70)
+        this = sys.modules[__name__]
+        with mock.patch.object(this, "run_tool", side_effect=hangs):
+            said = [self.quietly(lambda: read_text(two))]
+        with mock.patch.object(this, "text_reader", lambda: "/x/read-text"), \
+                mock.patch.object(subprocess, "run", side_effect=hangs):
+            said.append(self.quietly(lambda: read_text(two)))
+        self.assertEqual([" ".join(text.split()) for text in said], [
+            f"ERROR 244 [1]: the DVD menus cannot be read: {why}" for why in (
+                "`xcode-select -p` timed out after 30 s", "/x/read-text did not end in 70 s with 2 pictures")])
+
     def test_no_picture_asks_for_no_compiler(self) -> None:
         self.assertEqual(read_text([]), ({}, {}))
         self.assertEqual(calls(self.s), [])
@@ -25677,8 +25700,8 @@ class TestKnownEpisodes(unittest.TestCase):
                          f"{self.s}/none --infos: [Errno 2] No such file or directory: '{self.s}/none'")
         hangs = write_fake_tool(self.s, "hangs", "exec sleep 30\n")
         with mock.patch.object(sys.modules[__name__], "_LOOKUP_SECONDS", 0.2):
-            self.assertRegex(known_episodes(f"{hangs} {{{{series}}}}", "Quiz Night").failed,
-                             r"/hangs: Command .* timed out after 0.2 seconds")
+            self.assertEqual(known_episodes(f"{hangs} --infos {{{{series}}}}", "Quiz Night").failed,
+                             f"`{hangs} --infos 'Quiz Night'` timed out after 0.2 s")
 
     def test_what_a_command_leaves_running_costs_no_whole_reply(self) -> None:
         from unittest import mock
@@ -25693,7 +25716,7 @@ class TestKnownEpisodes(unittest.TestCase):
         from unittest import mock
         hangs = write_fake_tool(self.s, "hangs", "sleep 30 &\necho $! > '{S}/child'\nwait\n")
         with mock.patch.object(sys.modules[__name__], "_LOOKUP_SECONDS", 1):
-            self.assertIn("timed out after 1 seconds", known_episodes(f"{hangs} {{{{series}}}}", "Quiz Night").failed)
+            self.assertIn("timed out after 1 s", known_episodes(f"{hangs} {{{{series}}}}", "Quiz Night").failed)
         self.assertFalse(outlives(self.s))
 
     def test_a_command_that_cannot_be_one_stops_naming_its_key(self) -> None:
@@ -26357,7 +26380,7 @@ class TestCatalog(_CopiesTest):
                                          "unknown.tsv     1 recording of no known show",
                                          f"Your answers go into {self.answers}"]))
         self.assertEqual(said, f"Reading 2 finished copies in {self.folder} Skipped 351 title 1 ends in zeros: read the "
-                               "disc again")
+                               "disc again Asking for the guide of 1 show")
         row = self.cells("quiz-night.tsv")["D-243.1"]
         self.assertEqual((row["date"], row["episode"], row["folge"]), ("2017-01-23", "S07E03", "Folge 703"))
         self.assertEqual(list(self.cells("unknown.tsv")), ["D-244.1"])
@@ -26379,7 +26402,7 @@ class TestCatalog(_CopiesTest):
         shutil.rmtree(self.folder / "243 - DVD")
         rc, out, said = self.run_it()
         self.assertEqual((rc, out[0]), (0, "quiz-night.tsv  1 recording, 1 with a day"))
-        self.assertEqual(said, f"Reading 0 finished copies in {self.folder}")
+        self.assertEqual(said, f"Reading 0 finished copies in {self.folder} Asking for the guide of 1 show")
         row = self.cells("quiz-night.tsv")["D-243.1"]
         self.assertEqual((row["episode"], row["dir"], row["note"]), ("S07E03", "", "copy not there"))
 
@@ -26391,7 +26414,7 @@ class TestCatalog(_CopiesTest):
         rc, out, said = self.run_it()
         self.assertEqual((rc, out[0]), (1, "quiz-night.tsv  3 recordings, 1 with a day"))
         self.assertEqual(said, " ".join((
-            f"Reading 3 finished copies in {self.folder}",
+            f"Reading 3 finished copies in {self.folder}", "Asking for the guide of 1 show",
             "answers.tsv lines 4 and 8 do not count why: an answer begins with its recording, such as D-042.2",
             "answers.tsv line 2 does not count, for D-244.1 why: the guide has no S99E01",
             "answers.tsv line 3 does not count, for D-900.1 why: no list has such a recording",
@@ -26446,7 +26469,7 @@ class TestCatalog(_CopiesTest):
         rc, out, said = self.run_it()
         self.assertEqual((rc, out[0]), (1, "quiz-night.tsv  2 recordings, 2 proposed"))
         self.assertEqual(said, " ".join((
-            f"Reading 2 finished copies in {self.folder}",
+            f"Reading 2 finished copies in {self.folder}", "Asking for the guides of 4 shows",
             "Cooking Duel: the guide is partial, with 1 entry: no day is proposed, only a day it has gets a number, and "
             "an episode you type is not checked",
             "Garden Hour: the guide is missing: no day gets a number, and an episode you type is not checked",
