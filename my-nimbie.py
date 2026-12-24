@@ -10990,6 +10990,17 @@ class TestTimestampFormat(unittest.TestCase):
         self.assertTrue(ts.endswith(".123"), f"Expected .123, got {ts!r}")
 
 
+class TestChildLaunch(unittest.TestCase):
+    def test_a_a_child_starts_from_the_installed_copy_without_an_ending(self) -> None:
+        # ada, 2026-12-24: `my-nimbie --run-tests TestFrontBin` installed as my-nimbie: 8 of 9 failed, no loader
+        import shutil
+        installed = os.path.join(scratch(), "installed")   # no ending, as `my-nimbie` has none
+        shutil.copyfile(os.path.realpath(__file__), installed)
+        r = subprocess.run([sys.executable, "-I", "-B", "-c", _CHILD_LAUNCH, installed, "no such case"],
+                           capture_output=True, text=True, env=test_env(scratch()), timeout=60)
+        self.assertTrue(r.stderr.rstrip().endswith("KeyError: 'no such case'"), r.stderr[-600:])
+
+
 class TestResultLineNotWritten(unittest.TestCase):
     """The result file is the record of what was read: a line that cannot be
     written there was told with -D only."""
@@ -11935,8 +11946,10 @@ _real_monotonic: Final = time.monotonic
 # The cases run_child_case() runs in a child, by name; the rows that need one add it.
 _CHILD_CASES: dict[str, Callable[[list[str]], None]] = {}
 
-_CHILD_LAUNCH: Final = ("import importlib.util, sys\n"
-                        "spec = importlib.util.spec_from_file_location('my_nimbie', sys.argv[1])\n"
+# The loader is named: by its ending alone Python takes no installed copy, `my-nimbie` without a `.py`.
+_CHILD_LAUNCH: Final = ("import importlib.machinery, importlib.util, sys\n"
+                        "loader = importlib.machinery.SourceFileLoader('my_nimbie', sys.argv[1])\n"
+                        "spec = importlib.util.spec_from_file_location('my_nimbie', sys.argv[1], loader=loader)\n"
                         "assert spec is not None and spec.loader is not None\n"
                         "m = importlib.util.module_from_spec(spec)\n"
                         "sys.modules['my_nimbie'] = m\n"
