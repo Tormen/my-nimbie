@@ -10189,7 +10189,7 @@ class Proposal:
 
 # What speaks against a way to lay the recordings over the guide's days, all in days: a recording costs the days
 # between its broadcast and its disc's date, and beside them weigh:
-_NOT_RECORDED: Final = 31     # a day of the guide passed over, where no disc is missing that can have it
+_NOT_RECORDED: Final = 31     # a day of the guide passed over, where no unseen disc can have it
 _ODD_ONE: Final = 93          # a recording without a day, or a second one of a day that its name does not explain
 _WRONG_LENGTH: Final = 62     # a long recording of a day with one episode, a short one of a day with several
 _OTHER_TITLE: Final = 62      # for each word of the name that another day's title has and this day's lacks
@@ -10331,9 +10331,9 @@ def _days_said(days: Sequence[datetime.date]) -> list[str]:
 
 
 def _place(rows: Sequence[Recording], guide: Mapping[datetime.date, Sequence[str]],
-           common: set[str], missing: Collection[int]) -> Iterator[Proposal]:
+           common: set[str], unseen: Collection[int]) -> Iterator[Proposal]:
     """The proposals for one run of ROWS, whose settled days ascend. COMMON are the
-    words of the recordings' names that tell no broadcast, MISSING as in `align`."""
+    words of the recordings' names that tell no broadcast, UNSEEN as in `align`."""
     days = sorted(guide)
     heard = [{w for title in guide[d] for w in _words(title)} for d in days]
     usual = _common(heard)
@@ -10362,7 +10362,7 @@ def _place(rows: Sequence[Recording], guide: Mapping[datetime.date, Sequence[str
                         + (_WRONG_LENGTH if long != (len(guide[d]) > 1) else 0)
                         + _OTHER_TITLE * (most - fits[i][j]) if open_days[j] else _NEVER for j, d in enumerate(days)])
     shares = [0 if _shares_day(r, rows[i - 1] if i else None) else _ODD_ONE for i, r in enumerate(rows)]
-    free = {i for i in range(1, len(rows)) if any(rows[i - 1].disc < disc < rows[i].disc for disc in missing)}
+    free = {i for i in range(1, len(rows)) if any(rows[i - 1].disc < disc < rows[i].disc for disc in unseen)}
     on, off = _Run(against, shares, [_ODD_ONE if r.day is None else _NEVER for r in rows], free).costs()
     for i, r in enumerate(rows):
         if r.day is not None:
@@ -10387,12 +10387,12 @@ def _place(rows: Sequence[Recording], guide: Mapping[datetime.date, Sequence[str
 
 
 def align(rows: Iterable[Recording], days: Iterable[tuple[datetime.date, str]],
-          missing: Collection[int] = (), show: Iterable[str] = ()) -> tuple[Proposal, ...]:
+          unseen: Collection[int] = (), show: Iterable[str] = ()) -> tuple[Proposal, ...]:
     """The broadcast days the recordings ROWS of one show can be, for those
     without a settled one: the discs were filled in the order of the
     broadcasts, so a recording lies between the settled ones around it. DAYS
-    are the guide's entries, (day, title) each. MISSING are the discs nobody
-    could read: any number of broadcasts can be on them. SHOW are the show's
+    are the guide's entries, (day, title) each. UNSEEN are the discs of which
+    nobody knows what is on them: it can be any number of broadcasts. SHOW are the show's
     names: a recording that says no more than them says nothing of its day, also
     where an episode's title has them. All days of the best ways to lay the
     recordings over the guide's days are given: ties stay alternatives."""
@@ -10411,7 +10411,7 @@ def align(rows: Iterable[Recording], days: Iterable[tuple[datetime.date, str]],
     out: list[Proposal] = []
     for run, ascending in _runs(ordered):
         if ascending:
-            out += _place(run, guide, common, missing)
+            out += _place(run, guide, common, unseen)
         else:
             out += [Proposal(r.disc, r.title, (), True, "the settled days around it run backwards") for r in run]
     return tuple(out)
@@ -10771,7 +10771,11 @@ def read_discs(folder: Path, known: Mapping[int, Disc]) -> dict[int, Disc]:
             about.append(f"Skipped {number}  {e}")
             continue
         if before is not None and before.reference != disc.reference:
-            about.append(f"{number} is another copy than before")
+            gone = sorted({title for title, _ in before.titles}.difference(title for title, _ in disc.titles))
+            about.append(f"{number} is another copy than before" + (f", without title {in_words(gone, 'and')}" if gone else ""))
+        moved = [old for old, its in known.items() if before is None and old not in copies and its.reference == disc.reference]
+        if moved:
+            about.append(f"{number} is the copy that was {moved[0]}: an answer for {moved[0]} does not count for {number}")
     finished = sum(disc.path is not None for disc in discs.values())
     for line in (f"Reading {finished} finished {'copy' if finished == 1 else 'copies'} in {folder}", *about):
         _say(line)
@@ -11128,11 +11132,13 @@ class _Said:
         """NAME is the menu's, on a disc WRITTEN that day, None when it does
         not tell; ANSWER the user's, whose show is a key of SERIES. LOOKUPS
         are the shows' by their names."""
-        day, wrong = name.date(), name.conflict
-        if day is None and name.day_month is not None and written is not None and not wrong:
-            day = _nearest(*name.day_month, written)
-            wrong = _wrong_weekday(name.weekday, day) if day is not None else ""
-        by_menu = _Said(name.series, None if wrong else day, notes=(wrong,) if wrong else ())
+        day, note = name.date(), name.conflict
+        if day is None and name.day_month is not None and written is not None and not note:
+            nearest = _nearest(*name.day_month, written)
+            note = _wrong_weekday(name.weekday, nearest) if nearest is not None else ""
+            if nearest is not None and not note:
+                day, note = nearest, f"the menu gives no year: {nearest.year} is nearest to the disc's {written}"
+        by_menu = _Said(name.series, day, notes=(note,) if note else ())
         if answer is None or answer.unreadable:
             return dataclasses.replace(by_menu, unreadable=answer.unreadable if answer is not None else "")
         show = by_menu.series if answer.series is None else series[answer.series].name
@@ -11152,11 +11158,13 @@ class _Said:
         changed = [str(menus) for menus, now in ((by_menu.series, show), (by_menu.day, day))
                    if menus is not None and now is not None and menus != now]
         notes = [f"the menu says {', '.join(changed)}"] if changed else []
-        if day is None:
+        if day is None or not (answer.day or answer.episodes):
             notes += by_menu.notes
         if lookup is not None and unchecked:
             notes.append(f"the guide is {lookup.state}: {in_words(unchecked, 'and')} "
                          f"{'is' if len(unchecked) == 1 else 'are'} not checked")
+            others = [its for its in lookup.numbers.get(day, ()) if its not in answer.episodes] if day else []
+            notes += [f"the guide has {in_words(others, 'and')} on {day}"] if others else []
         return _Said(show, day, answer.episodes, tuple(notes), answer.omit)
 
 
@@ -11236,7 +11244,9 @@ def settle(discs: Mapping[int, Disc], answers: Answers, replies: Mapping[str, Se
             rows.append(Row(recording, disc.number, title, seconds, disc.reference, disc.path, said.series, said.day,
                             None, episodes, folge, library, lookup is not None, name.text,
                             "; ".join(filter(None, notes)), said.omit, said.unreadable))
-    missing = set(range(min(discs, default=0), max(discs, default=0))).difference(discs)
+    # the discs that can hold broadcasts nobody sees: not there, of a menu that was not read, or with an unknown show
+    unseen = set(range(min(discs, default=0), max(discs, default=0))).difference(discs)
+    unseen.update(row.disc for row in rows if row.series is None)
     names = {show.name: (show.name, *show.aliases) for show in series.values()}
     proposals: dict[tuple[int, int], Proposal] = {}
     for show, recorded in of_show.items():
@@ -11244,7 +11254,7 @@ def settle(discs: Mapping[int, Disc], answers: Answers, replies: Mapping[str, Se
             continue
         gaps = lookups[show].state != "complete"   # what it lacks can be the day of any recording
         for p in align(recorded, [(entry.day, entry.title) for entry in replies[show].guide
-                                  if entry.day is not None and entry.day <= _today()], missing, names[show]):
+                                  if entry.day is not None and entry.day <= _today()], unseen, names[show]):
             proposals[p.disc, p.title] = dataclasses.replace(p, or_none=p.or_none or gaps)
 
     def finished(row: Row) -> Row:
@@ -11544,7 +11554,23 @@ def _look_up(command: str, shows: Collection[Series], needed: str) -> dict[str, 
                  f"is proposed, only a day it has gets a number, and an episode you type is not checked")
         elif reply.state == "missing":
             _say(f"{show.name}: the guide is missing: no day gets a number, and an episode you type is not checked")
+        _tell_undated(show.name, reply)
     return replies
+
+
+def _tell_undated(show: str, reply: SeriesReply) -> None:
+    """Say how many of the library's files of SHOW no recording can be compared
+    with, as REPLY gives them neither a day nor a number of the guide; with -V
+    each by its name."""
+    numbers = {entry.episode for entry in reply.guide}
+    names = sorted(Path(file.path).name for file in reply.held if not file.days and numbers.isdisjoint(file.episodes))
+    if names:
+        one = len(names) == 1
+        _say(f"{show}: {len(names)} {'file' if one else 'files'} of the library {'has' if one else 'have'} neither a day "
+             f"nor a number of the guide: a recording that is {'it' if one else 'one of them'} counts as new"
+             + ("" if verbose else f"; {'it is' if one else 'the first is'} {names[0]}"))
+        for name in names if verbose else ():
+            _say(f"  {name}")
 
 
 def _tell_answers(answers: Answers, rows: Iterable[Row], form: str) -> bool:
@@ -25687,6 +25713,22 @@ class TestReadDiscs(_CopiesTest):
         self.assertEqual((discs[469].titles, discs[469].menu), (((1, 2682),), Menu("", (MenuCell(1, "Quiz Extra"),))))
         self.assertEqual(self.read(discs), (discs, []), "named once")
 
+    def test_another_copy_that_lacks_a_title_says_so(self) -> None:
+        self.copy("469 - DVD")
+        before, _ = self.read()
+        two = {469: dataclasses.replace(before[469], reference="000000", titles=(*before[469].titles, (2, 5280)))}
+        self.assertEqual(self.read(two)[1], ["469 is another copy than before, without title 2"])
+
+    def test_a_folder_under_another_number_says_where_the_answers_stay(self) -> None:
+        # the menu of disc 469 calls it 468: its folder gets the other number by hand
+        self.copy("469 - DVD")
+        before, _ = self.read()
+        (self.folder / "469 - DVD").rename(self.folder / "468 - DVD")
+        discs, said = self.read(before)
+        self.assertEqual(said, ["468 is the copy that was 469: an answer for 469 does not count for 468"])
+        self.assertEqual((discs[468].reference, discs[469].path), (before[469].reference, None))
+        self.assertEqual(self.read(discs)[1], [], "said once")
+
     def test_a_refused_copy_leaves_what_was_known(self) -> None:
         self.copy("469 - DVD")
         before, _ = self.read()
@@ -26236,6 +26278,8 @@ class TestSettle(unittest.TestCase):
         for state, menu, answer, day, episodes, note in (
                 ("partial", "Quiz Night 23.1.18", "S07E99", "2018-01-23", "S07E99", f"{partial}S07E99 is not checked"),
                 ("partial", "Quiz Night", "S07E99", None, "S07E99", f"{partial}S07E99 is not checked"),
+                ("partial", "Quiz Night 22.1.18", "S07E99", "2018-01-22", "S07E99",
+                 f"{partial}S07E99 is not checked; the guide has S07E03 on 2018-01-22"),
                 ("missing", "Quiz Night", "S07E04", None, "S07E04", f"{missing}S07E04 is not checked"),
                 ("missing", "Quiz Night 23.1.18", "S07E04-E05", "2018-01-23", "S07E04 S07E05",
                  f"{missing}S07E04 and S07E05 are not checked"),
@@ -26269,7 +26313,13 @@ class TestSettle(unittest.TestCase):
     def test_a_day_without_its_year_is_the_one_nearest_to_the_discs(self) -> None:
         for written, day in (("2018-02-01", "2018-01-22"), ("2017-12-20", "2018-01-22"), ("2019-01-03", "2019-01-22")):
             with self.subTest(written=written):
-                self.assertEqual(self.settle("Quiz Night 22.1.", written=written)["D-243.1"].day, self.day(day))
+                note = f"the menu gives no year: {day[:4]} is nearest to the disc's {written}"
+                for answer in ("", "D-243.1 quiz-night\n"):
+                    row = self.settle("Quiz Night 22.1.", written=written, answers=answer)["D-243.1"]
+                    self.assertEqual((row.day, row.note.partition("; ")[0]), (self.day(day), note))
+        for answer in ("22.1.18", "S07E03"):   # the user says which: nothing is left to note
+            row = self.settle("Quiz Night 22.1.", written="2018-02-01", answers=f"D-243.1 {answer}\n")["D-243.1"]
+            self.assertEqual((row.day, row.note), (self.day("2018-01-22"), ""))
         row = self.settle("Quiz Night 22.1.")["D-243.1"]
         self.assertEqual((row.day, row.proposed), (None, self.day("2018-01-22")), "the only one of the guide")
 
@@ -26287,15 +26337,19 @@ class TestSettle(unittest.TestCase):
         self.assertEqual((rows["D-243.2"].proposed, rows["D-243.2"].note),
                          (None, "2018-01-15 or a day the guide lacks"))
 
-    def test_a_disc_that_is_not_there_parts_its_neighbours(self) -> None:
+    def test_a_disc_nobody_knows_parts_its_neighbours(self) -> None:
         def disc(number: int, written: str, name: str, seconds: int) -> Disc:
             return Disc(number, Path(f"/copies/{number}/VIDEO_TS"), "3f9a21", self.day(written), ((1, seconds),),
                         Menu("", (MenuCell(1, name),)))
 
         ends = [disc(243, "2018-01-08", "Quiz Night 8.1.18", 2700), disc(246, "2018-02-12", "Quiz Night", 5280)]
-        between = [disc(n, "2018-01-20", "Cooking Duel", 2700) for n in (244, 245)]
-        for discs, proposed in (([*ends, *between], None), ([*ends, *between[:1]], self.day("2018-02-12"))):
-            with self.subTest(discs=len(discs)):
+        known, other = (disc(n, "2018-01-20", "Cooking Duel", 2700) for n in (244, 245))
+        # disc 245: there, of a show nobody knows yet, with a menu nobody could read; and not there
+        for between, proposed in (([other], None), ([disc(245, "2018-01-20", "Evening", 2700)], self.day("2018-02-12")),
+                                  ([dataclasses.replace(other, menu=None)], self.day("2018-02-12")),
+                                  ([], self.day("2018-02-12"))):
+            discs = [*ends, known, *between]
+            with self.subTest(between=between):
                 rows = self.rows({its.number: its for its in discs}, "", {"Quiz Night": self.reply()})
                 self.assertEqual(rows["D-246.1"].proposed, proposed)
 
@@ -26850,6 +26904,25 @@ class TestCatalog(_CatalogTest):
             "called 'Chess TV'")))
         self.shows("cooking = Cooking Duel", "garden = Garden Hour")
         self.assertEqual(self.run_it()[0], 0, "a guide with gaps is no failure")
+
+    def test_files_of_the_library_without_day_and_number_are_said(self) -> None:
+        # the real ones: `Folge von 4. Januar 2016`, a day in words that the lookup does not read, under a year's number
+        from unittest import mock
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        in_words_, year = "Quiz Night S2017E01 - Folge von 23. Januar 2017.avi", "Quiz Night S2016E05 - Special.avi"
+        rows = [f"-\tS2017E01\t-\t/library/{in_words_}", "-\tS07E02\t-\t/library/S07E02 - Quiz.mkv",
+                "2017-01-30\t-\t-\t/library/2017-01-30.mkv", f"-\tS2016E05\t-\t/library/{year}"]
+        guide, end = self.GUIDE.split("# end")[0], "# end\t{}\tQuiz Night\n"
+        self.reply("Quiz Night", guide + rows[0] + "\n" + end.format(3))
+        self.assertTrue(self.run_it()[2].endswith(
+            "Quiz Night: 1 file of the library has neither a day nor a number of the guide: a recording that is it counts "
+            f"as new; it is {in_words_}"))
+        self.reply("Quiz Night", guide + "\n".join(rows) + "\n" + end.format(6))
+        said = "Quiz Night: 2 files of the library have neither a day nor a number of the guide: a recording that is one " \
+               "of them counts as new"
+        self.assertTrue(self.run_it()[2].endswith(f"{said}; the first is {year}"))
+        with mock.patch(f"{__name__}.verbose", True):
+            self.assertTrue(self.run_it()[2].endswith(f"{said} {year} {in_words_}"))
 
     def test_without_a_lookup_the_lists_have_no_numbers(self) -> None:
         self.copy("243 - DVD", text="Quiz Night 23.1.17")
