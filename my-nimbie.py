@@ -9984,13 +9984,15 @@ def _menu_picture(video_ts: Path, picture: Path) -> bool:
 
 
 def read_menus(copies: Iterable[Path]) -> dict[Path, Menu | None]:
-    """The menu of each of COPIES, VIDEO_TS folders. A copy without a menu
-    picture, or with one that cannot be read, is named and gets None; the menu
-    of a disc nobody named is empty."""
+    """The menu of each of COPIES, VIDEO_TS folders. A copy whose menu film
+    gives no picture, or one that cannot be read, is named and gets None; the
+    menu of a disc nobody named is empty, as is that of a DVD without one."""
+    copies = tuple(copies)
     zoom, (left, top, _, _) = _MENU_ZOOM, _MENU_CROP
     with tempfile.TemporaryDirectory(prefix="my-nimbie-menus.") as tmp, \
             concurrent.futures.ThreadPoolExecutor(8) as pool:
-        pictures = {copy: Path(tmp) / f"{i}.png" for i, copy in enumerate(copies)}
+        pictures = {copy: Path(tmp) / f"{i}.png" for i, copy in enumerate(copies)
+                    if os.path.lexists(copy / "VIDEO_TS.VOB")}
         try:
             made = list(pool.map(_menu_picture, pictures, pictures.values()))
         except OSError as e:
@@ -9999,9 +10001,10 @@ def read_menus(copies: Iterable[Path]) -> dict[Path, Menu | None]:
     for copy, picture in pictures.items():
         if picture in unreadable:
             warn(f"the menu of {copy} cannot be read: {unreadable[picture]}")
-    return {copy: read_menu(TextLine(t.text, t.x / zoom + left, t.y / zoom + top, t.width / zoom, t.height / zoom)
-                            for t in lines[picture]) if picture in lines else None
-            for copy, picture in pictures.items()}
+    menus = {copy: read_menu(TextLine(t.text, t.x / zoom + left, t.y / zoom + top, t.width / zoom, t.height / zoom)
+                             for t in lines[picture]) if picture in lines else None
+             for copy, picture in pictures.items()}
+    return {copy: menus.get(copy, Menu("", ())) for copy in copies}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -24521,6 +24524,7 @@ class _ReaderTest(_CopyTest):
         """Give the copy VIDEO_TS a menu whose picture holds LINES, for the fake ffmpeg, which it puts in place."""
         self.fake_ffmpeg()
         zoom, (left, top, _, _) = _MENU_ZOOM, _MENU_CROP
+        (video_ts / "VIDEO_TS.VOB").touch()
         (video_ts / "menu").write_text("".join(
             f"{(t.x - left) * zoom}\t{(t.y - top) * zoom}\t{t.width * zoom}\t{t.height * zoom}\t{t.text}\n"
             for t in lines))
@@ -24716,10 +24720,19 @@ class TestReadMenu(_ReaderTest):
         self.fake_ffmpeg()
         bare = Path(self.s) / "bare"
         bare.mkdir()
+        (bare / "VIDEO_TS.VOB").touch()
         got: list[dict[Path, Menu | None]] = []
         said = self.quietly(lambda: got.append(read_menus([bare])))
         self.assertEqual(got, [{bare: None}])
         self.assertIn(f"no menu picture in {bare}: no video in it", said)
+
+    def test_a_dvd_without_a_menu_film_has_an_empty_menu(self) -> None:
+        self.fake_ffmpeg()
+        bare = Path(self.s) / "bare"
+        bare.mkdir()
+        got: list[dict[Path, Menu | None]] = []
+        said = self.quietly(lambda: got.append(read_menus(iter([bare]))))
+        self.assertEqual((got, said, calls(self.s)), ([{bare: Menu("", ())}], "", []))
 
     def test_a_menu_that_cannot_be_read_is_said_and_none_and_the_others_are_read(self) -> None:
         copies = [Path(self.s) / name for name in ("one", "two", "without text")]
@@ -24736,7 +24749,11 @@ class TestReadMenu(_ReaderTest):
         self.assertIn(f"the menu of {copies[0]} cannot be read: no picture", said)
 
     def test_ffmpeg_missing_is_one_error(self) -> None:
-        said = self.quietly(lambda: read_menus([Path(self.s) / "a", Path(self.s) / "b"]))
+        copies = [Path(self.s) / "a", Path(self.s) / "b"]
+        for copy in copies:
+            copy.mkdir()
+            (copy / "VIDEO_TS.VOB").touch()
+        said = self.quietly(lambda: read_menus(copies))
         self.assertEqual(said.count("ERROR 244 [1]: the DVD menus cannot be read: ffmpeg: "), 1, said)
 
 
@@ -25450,6 +25467,12 @@ class TestReadDiscs(_CopiesTest):
         self.assertEqual((discs[243].menu, [line for line in said if "No menu" in line]), (Menu("", ()), []))
         self.assertEqual(self.read(discs), (discs, []))
         self.assertEqual(self.menus_read(), 1)
+
+    def test_a_dvd_without_a_menu_film_is_read_and_done(self) -> None:
+        path = self.copy("243 - DVD")
+        (path / "VIDEO_TS.VOB").unlink()
+        discs, said = self.read()
+        self.assertEqual((discs[243].menu, said, self.menus_read()), (Menu("", ()), [], 0))
 
     def test_an_unfinished_rescue_is_no_copy(self) -> None:
         # its files have their full length, zeros where the disc gave nothing

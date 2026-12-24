@@ -151,6 +151,7 @@ _menu_picture	TestReadMenu.test_a_copy_without_a_menu_picture_is_said_and_has_no
 _joined	TestReadMenu.test_a_name_wrapped_inside_a_word_is_one_again	names broken inside a word
 _joined	TestReadMenu.test_two_pieces_on_one_line_keep_a_blank	one line read as two pieces
 read_menus	TestReadMenu.test_a_menu_that_cannot_be_read_is_said_and_none_and_the_others_are_read	one copy's menu picture the reader cannot open, and one without text
+read_menus	TestReadMenu.test_a_dvd_without_a_menu_film_has_an_empty_menu	a DVD whose folder has no VIDEO_TS.VOB
 _folded	TestParseName.test_letters_the_reader_mixes_up_still_name_the_show	1 for i, a Cyrillic letter
 _LOOK_ALIKES	TestParseName.test_letters_the_reader_mixes_up_still_name_the_show	1 for i, a Cyrillic letter
 _nearest	TestParseName.test_what_contradicts_itself_is_a_question_and_no_date	a typed year that is not the disc's
@@ -226,6 +227,7 @@ _read_copy	TestReadDiscs.test_a_file_that_is_no_film_and_cannot_be_read_costs_it
 _dvd_files	TestReadDiscs.test_a_copy_whose_files_names_are_in_small_letters_is_the_same	all its files but one, on a disk that takes either case
 read_discs	TestReadDiscs.test_a_menu_without_text_is_read_once	a disc that nobody named
 read_discs	TestReadDiscs.test_a_folder_without_a_copys_name_tells_which_names_are_read	a folder of copies named by their titles
+read_discs	TestReadDiscs.test_a_dvd_without_a_menu_film_is_read_and_done	a DVD whose folder has no VIDEO_TS.VOB: exit 1 at every run
 _dvd_files	TestDiscDate.test_the_finders_files_have_no_say	a `.DS_Store` and a `._VTS_01_0.IFO` beside the DVD's own files
 _series_reply	TestKnownEpisodes.test_the_guide_and_what_the_library_holds	an entry and files without a day, a file without a number, one of two spans
 _series_reply	TestKnownEpisodes.test_a_guide_that_is_not_whole_and_files_of_one_number_on_many_days	a guide of one entry, 400 files numbered S01E01
