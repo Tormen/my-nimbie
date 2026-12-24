@@ -328,7 +328,7 @@ a path it is printed to stdout)
     # on_load_DEFAULT = ripdvd          # synonym for an existing flavor
     on_validate =                        # optional validation command
     get_episode_infos =                  # `catalog`'s lookup, e.g. my-plex --get-episode-infos {{series}}
-    encode =                             # `catalog`'s encoder, e.g. my-handbrake tsv - encode tvDVD
+    encode =                             # `catalog`'s encoder (see "Encoder interface")
 ```
 
 Available variables in commands (`$VAR` or `${VAR}` syntax):

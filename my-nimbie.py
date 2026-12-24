@@ -3906,7 +3906,7 @@ def generate_example_config():
     get_episode_infos =         # default: (empty)
 
     # For "catalog --encode": the encoder. It gets on its stdin what "catalog --ready" prints
-    # (README, "Encoder interface"), e.g. my-handbrake tsv - encode tvDVD
+    # (README, "Encoder interface")
     encode =                    # default: (empty)
 
 [target_dirs]
@@ -11541,6 +11541,7 @@ def _look_up(command: str, shows: Collection[Series], needed: str) -> dict[str, 
         _say(f"Asking for the {'guide' if len(shows) == 1 else 'guides'} of {len(shows)} "
              f"{'show' if len(shows) == 1 else 'shows'}")
     replies: dict[str, SeriesReply] = {}
+    failed: dict[str, list[str]] = {}   # the shows by the reason, which is said once
     for show in shows:
         reply = replies[show.name] = known_episodes(command, show.name)
         entries = len(reply.guide)
@@ -11548,13 +11549,16 @@ def _look_up(command: str, shows: Collection[Series], needed: str) -> dict[str, 
             _tell(f"{show.name}: nothing of it can be encoded now", reply.failed,
                   "put that right and run the same command again; -F encodes without asking the library")
         elif reply.failed:
-            _tell(f"{show.name}: no guide and no library files, so no numbers", reply.failed)
+            failed.setdefault(reply.failed.replace(show.name, "<show>"), []).append(show.name)
         elif reply.state == "partial":
             _say(f"{show.name}: the guide is partial, with {entries} {'entry' if entries == 1 else 'entries'}: no day "
                  f"is proposed, only a day it has gets a number, and an episode you type is not checked")
         elif reply.state == "missing":
             _say(f"{show.name}: the guide is missing: no day gets a number, and an episode you type is not checked")
         _tell_undated(show.name, reply)
+    for why, names in failed.items():
+        _tell(f"{in_words(names, 'and')}: the lookup failed, so no numbers, and nothing is known of the library",
+              why.replace("<show>", names[0]) if len(names) == 1 else why)
     return replies
 
 
@@ -11641,8 +11645,8 @@ def _bring_up_to_date(config: configparser.ConfigParser, folder: Path, series: M
                  f"has to name its recording anew, every disc is read again, and the rows of copies that are gone are "
                  f"lost")
             form = kept.recording_tag
-        discs = read_discs(folder, kept.discs if kept else {})
         text = answers_text(folder / ANSWERS_FILE, kept is not None)
+        discs = read_discs(folder, kept.discs if kept else {})
         now = DiscsFile(form, discs)
         answers = read_answers(text, form, series)
         replies = _look_up(command, series.values(), needed) if command else {}
@@ -11791,12 +11795,12 @@ def _encode(config: configparser.ConfigParser, folder: Path, series: Mapping[str
     """`catalog --encode`: start the config's encoder with what is to encode of
     ORDER, and end with its status. It holds a lock of its own as long as it
     runs, whatever becomes of this run, so there is only ever one."""
-    argv = _command_for(config, "encode", order.show, "encodes, such as `my-handbrake tsv - encode tvDVD`")
+    argv = _command_for(config, "encode", order.show, "encodes the rows it gets on its standard input")
     with (contextlib.nullcontext() if dry_run
           else _held_alone(folder, "encode.lock", "an encoder that `my-nimbie catalog --encode` started is at work")) as held:
         table, count, rc = _to_encode_now(config, folder, series, min_minutes, order, shlex.join(argv))
         if dry_run:
-            msg("  [DRY-RUN] Nothing was written, no encoder started")
+            msg("  [DRY-RUN] No list was written, no encoder started")
         if not count or held is None:
             return rc
         with tempfile.TemporaryFile("w+", encoding="utf-8", errors="surrogateescape", newline="\n") as rows:
@@ -11827,6 +11831,8 @@ def _candidates(config: configparser.ConfigParser, series: Mapping[str, Series],
         key = _shows_by_word(series).get(_folded(word), "")
         try:
             path = Path(config.get("target_dirs", "read_dvd").strip()) / f"{key}.tsv"
+            if not _made_here(path):
+                return
             _, columns, *lines = path.read_text(encoding="utf-8").splitlines()
         except (OSError, ValueError):
             return
@@ -11865,9 +11871,12 @@ def cmd_catalog(config: configparser.ConfigParser, args: argparse.Namespace, tab
     elif not series:
         _say("No show is known yet, so every recording is in unknown.tsv: name your shows in the config's [series], "
              "a line each such as `quiz-night = Quiz Night | quiz night, qn` (`my-nimbie config` says where it is)")
+    elif f"{_NO_SHOW}.tsv" in brought.lists:
+        _say(f"What stands in {_NO_SHOW}.tsv is not encoded until it has a show: say it in your answers, or add it to "
+             f"the config's [series]")
     msg(f"Your answers go into {folder / ANSWERS_FILE}")
     if dry_run:
-        msg("  [DRY-RUN] Nothing was written")
+        msg("  [DRY-RUN] No list was written")
     return int(brought.wrong or any(reply.failed for reply in brought.replies.values()))
 
 
@@ -26806,7 +26815,8 @@ class TestCatalog(_CatalogTest):
                                          "unknown.tsv     1 recording of no known show",
                                          f"Your answers go into {self.answers}"]))
         self.assertEqual(said, f"Reading 2 finished copies in {self.folder} Skipped 351 title 1 ends in zeros: read the "
-                               "disc again Asking for the guide of 1 show")
+                               "disc again Asking for the guide of 1 show What stands in unknown.tsv is not encoded until "
+                               "it has a show: say it in your answers, or add it to the config's [series]")
         row = self.cells("quiz-night.tsv")["D-243.1"]
         self.assertEqual((row["date"], row["episode"], row["folge"]), ("2017-01-23", "S07E03", "Folge 703"))
         self.assertEqual(list(self.cells("unknown.tsv")), ["D-244.1"])
@@ -26863,6 +26873,7 @@ class TestCatalog(_CatalogTest):
             with self.assertRaises(Stopped), contextlib.redirect_stderr(said):
                 self.catalog()
             self.assertIn("ERROR 247 [1]", said.getvalue())
+            self.assertNotIn("Reading", said.getvalue(), "it is refused before the discs are read, which takes a minute")
             self.assertEqual({**self.files(), "answers.tsv": before["answers.tsv"]}, before)
             self.answers.with_suffix(".away").rename(self.answers)
 
@@ -26900,10 +26911,13 @@ class TestCatalog(_CatalogTest):
             "Cooking Duel: the guide is partial, with 1 entry: no day is proposed, only a day it has gets a number, and "
             "an episode you type is not checked",
             "Garden Hour: the guide is missing: no day gets a number, and an episode you type is not checked",
-            f"Chess TV: no guide and no library files, so no numbers why: {self.s}/bin/guide ended with 1: no show is "
-            "called 'Chess TV'")))
+            f"Chess TV: the lookup failed, so no numbers, and nothing is known of the library why: {self.s}/bin/guide "
+            "ended with 1: no show is called 'Chess TV'")))
         self.shows("cooking = Cooking Duel", "garden = Garden Hour")
         self.assertEqual(self.run_it()[0], 0, "a guide with gaps is no failure")
+        self.shows("chess = Chess TV", "cooking = Cooking Duel", "poker = Poker TV")
+        self.assertIn("Chess TV and Poker TV: the lookup failed, so no numbers, and nothing is known of the library why: "
+                      f"{self.s}/bin/guide ended with 1: no show is called '<show>'", self.run_it()[2])
 
     def test_files_of_the_library_without_day_and_number_are_said(self) -> None:
         # the real ones: `Folge von 4. Januar 2016`, a day in words that the lookup does not read, under a year's number
@@ -26955,13 +26969,13 @@ class TestCatalog(_CatalogTest):
             dry = self.run_it()
         self.assertEqual(os.listdir(self.folder), ["243 - DVD"])
         rc, out, said = self.run_it()
-        self.assertEqual(dry, (rc, [*out, "  [DRY-RUN] Nothing was written"], said))
+        self.assertEqual(dry, (rc, [*out, "  [DRY-RUN] No list was written"], said))
         self.shows("quiz = Quiz Night")
         (self.folder / "quiz.tsv").write_text("mine\n")
         before = self.files()
         with mock.patch(f"{__name__}.dry_run", True):
             rc, out, said = self.run_it()
-        self.assertEqual((rc, out), (1, [f"Your answers go into {self.answers}", "  [DRY-RUN] Nothing was written"]))
+        self.assertEqual((rc, out), (1, [f"Your answers go into {self.answers}", "  [DRY-RUN] No list was written"]))
         self.assertIn(f"{self.folder / 'quiz.tsv'} is not my-nimbie's and stays as it is", said)
         self.assertIn("[DRY-RUN] Would move quiz-night.tsv to the trash: no recording belongs in it any more", said)
         self.assertEqual(self.files(), before)
@@ -27237,7 +27251,7 @@ class TestCatalogEncode(_CatalogTest):
         self.assertEqual(self.encodings(), [])
         rc, out, said = self.run_it("--ready", "cooking", "-F")
         self.assertEqual((rc, out[0]), (0, "1 to encode"))
-        self.assertIn("Cooking Duel: no guide and no library files, so no numbers", said)
+        self.assertIn("Cooking Duel: the lookup failed, so no numbers, and nothing is known of the library", said)
         # one that another show lacks is no matter of this one's
         self.assertEqual(self.run_it("--ready", "quiz-night")[0], 0)
         self.set("get_episode_infos", "")
@@ -27263,8 +27277,8 @@ class TestCatalogEncode(_CatalogTest):
                 ("--ready", "encoded", "", "ERROR 263 [1]: [target_dirs] encoded = `` is no folder: it names the one the "
                                            "encoder writes to"),
                 ("--encode", "encoded", f"{self.s}/none", f"[target_dirs] encoded = `{self.s}/none` is no folder"),
-                ("--encode", "encode", "", "ERROR 267 [1]: [commands] encode is not set: it is the command that encodes, "
-                                           "such as `my-handbrake tsv - encode tvDVD`"),
+                ("--encode", "encode", "", "ERROR 267 [1]: [commands] encode is not set: it is the command that encodes "
+                                           "the rows it gets on its standard input"),
                 ("--encode", "encode", "no-such-tool x", "ERROR 267 [1]: [commands] encode = `no-such-tool x`: there is no "
                                                          "program `no-such-tool`"),
                 ("--encode", "encode", "encoder {{show}}", "ERROR 245 [1]:")):
@@ -27346,7 +27360,7 @@ class TestCatalogEncode(_CatalogTest):
         with mock.patch(f"{__name__}.dry_run", True):
             rc, out, _ = self.run_it("--encode", "quiz-night")
         self.assertEqual((rc, out), (0, [f"1 to encode: {self.s}/bin/encoder tsv - encode 'a preset'",
-                                         "  [DRY-RUN] Nothing was written, no encoder started"]))
+                                         "  [DRY-RUN] No list was written, no encoder started"]))
         self.assertEqual((self.encodings(), self.files()), ([], {}))
 
     def test_ctrl_c_ends_the_encoder_and_then_the_run(self) -> None:
@@ -27399,6 +27413,9 @@ class TestCatalogEncode(_CatalogTest):
         self.assertEqual(self.run_it("--candidates", "mo-quiz"), (0, [], ""), "there is no list yet")
         self.assertEqual(self.run_it("--candidates", "no show"), (0, [], ""))
         self.assertEqual((os.listdir(self.folder), calls(self.s)), ([], []))
+        (self.folder / "quiz-night.tsv").write_text("mine\na\tb\n1\t2\n")
+        self.assertEqual(self.run_it("--candidates", "mo-quiz"), (0, [], ""), "a file that is no list of ours")
+        (self.folder / "quiz-night.tsv").unlink()
         self.copy("243 - DVD", text="Quiz Night 23.1.17")
         self.copy("244 - DVD")
         self.run_it()
