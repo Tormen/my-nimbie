@@ -169,6 +169,7 @@ _Run	TestAlign.test_one_recording_too_many_can_be_either	more recordings than br
 _place	TestAlign.test_a_broadcast_not_recorded_leaves_alternatives	fewer recordings than broadcasts
 _place	TestAlign.test_a_long_recording_goes_to_the_day_with_two_episodes	88 minutes are two episodes
 align	TestAlign.test_each_hidden_date_of_a_full_row_is_found_again	one date hidden at a time
+_Run	TestAlign.test_the_days_of_a_disc_nobody_could_read_are_passed_over_freely	two copied discs, 32 missing between them
 _tag_reader	TestRecordingTag.test_a_form_that_makes_no_one_word_is_refused	`{{disc}}{{title}}`, `DVD {{disc}}.{{title}}`
 _TAG_FORM	TestRecordingTag.test_a_form_that_makes_no_one_word_is_refused	`{{disc}}{{title}}`, `DVD {{disc}}.{{title}}`
 _TAG_FORM	TestRecordingTag.test_any_form_that_keeps_the_numbers_apart	`QN2.{{DISC}}_1{{Title}}.x`
@@ -260,6 +261,7 @@ _Lookup	TestSettle.test_a_number_the_library_has_under_another_day_is_noted_and_
 settle	TestSettle.test_each_show_has_its_proposals_from_its_own_guide	two shows in turn on one disc
 settle	TestSettle.test_a_name_that_is_in_an_episodes_title_speaks_for_its_day	a word that one title of the guide has
 settle	TestSettle.test_a_recording_that_the_menu_does_not_name_says_so	an empty cell, with an answer
+settle	TestSettle.test_a_disc_that_is_not_there_parts_its_neighbours	two copied discs, 32 missing between them
 write_lists	TestWriteLists.test_a_list_for_each_show_and_one_for_the_rest	the columns, their order, the modes, the lists' order
 _COLUMNS	TestWriteLists.test_what_a_cell_shows	each column's text; tabs and line ends of a menu
 _spans	TestWriteLists.test_what_a_cell_shows	two in a row, a gap, another season

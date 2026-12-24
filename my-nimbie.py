@@ -529,7 +529,7 @@ import time
 import tty
 import unicodedata
 from array import array
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import FrameType
 from typing import Any, Final, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeVar, cast
@@ -10134,7 +10134,7 @@ class Proposal:
 
 # What speaks against a way to lay the recordings over the guide's days, all in days: a recording costs the days
 # between its broadcast and its disc's date, and beside them weigh:
-_NOT_RECORDED: Final = 31     # a day of the guide passed over
+_NOT_RECORDED: Final = 31     # a day of the guide passed over, where no disc is missing that can have it
 _ODD_ONE: Final = 93          # a recording without a day, or a second one of a day that its name does not explain
 _WRONG_LENGTH: Final = 62     # a long recording of a day with one episode, a short one of a day with several
 _OTHER_TITLE: Final = 62      # for each word of the name that another day's title has and this day's lacks
@@ -10178,10 +10178,12 @@ class _Run:
     """Recordings in their order on the discs, and the guide's days in theirs:
     AGAINST[i][j] is what speaks against recording i on day j, SHARES[i] what
     it costs that recording i has the day of the one before it, SKIPS[i] what
-    it costs that it has none."""
+    it costs that it has none. For the i in FREE, days passed over between
+    recording i and the one before it cost nothing."""
     against: list[list[int]]
     shares: list[int]
     skips: list[int]
+    free: Collection[int]
 
     def costs(self) -> tuple[list[list[int]], list[int]]:
         """For each recording: the cost of the best way to lay all of them over
@@ -10219,6 +10221,11 @@ class _Run:
         laid = _Laid([_NEVER] * m, [_NEVER] * m, 0)
         out = [laid] * len(order)
         for i in order:
+            if (i + 1 if backwards else i) in self.free:
+                last = list(laid.last)
+                for behind, day in zip(days, days[1:]):
+                    last[day] = min(last[day], last[behind])
+                laid = dataclasses.replace(laid, last=last)
             out[i] = laid
             reached = self._reached(laid, days, laid.share if backwards else [x + self.shares[i] for x in laid.last])
             here = [reached[j] + self.against[i][j] for j in range(m)]
@@ -10256,9 +10263,9 @@ def _shares_day(row: Recording, before: Recording | None) -> bool:
 
 
 def _place(rows: Sequence[Recording], guide: Mapping[datetime.date, Sequence[str]],
-           common: set[str]) -> Iterator[Proposal]:
+           common: set[str], missing: Collection[int]) -> Iterator[Proposal]:
     """The proposals for one run of ROWS, whose settled days ascend. COMMON are
-    the words of the show's names that tell no broadcast."""
+    the words of the show's names that tell no broadcast, MISSING as in `align`."""
     days = sorted(guide)
     heard = [{w for title in guide[d] for w in _words(title)} for d in days]
     usual = _common(heard)
@@ -10287,7 +10294,8 @@ def _place(rows: Sequence[Recording], guide: Mapping[datetime.date, Sequence[str
                         + (_WRONG_LENGTH if long != (len(guide[d]) > 1) else 0)
                         + _OTHER_TITLE * (most - fits[i][j]) if open_days[j] else _NEVER for j, d in enumerate(days)])
     shares = [0 if _shares_day(r, rows[i - 1] if i else None) else _ODD_ONE for i, r in enumerate(rows)]
-    on, off = _Run(against, shares, [_ODD_ONE if r.day is None else _NEVER for r in rows]).costs()
+    free = {i for i in range(1, len(rows)) if any(rows[i - 1].disc < disc < rows[i].disc for disc in missing)}
+    on, off = _Run(against, shares, [_ODD_ONE if r.day is None else _NEVER for r in rows], free).costs()
     for i, r in enumerate(rows):
         if r.day is not None:
             continue
@@ -10308,12 +10316,15 @@ def _place(rows: Sequence[Recording], guide: Mapping[datetime.date, Sequence[str
             yield Proposal(r.disc, r.title, dates, off[i] <= good, ", ".join([*order, *own, f"{r.seconds // 60} min"]))
 
 
-def align(rows: Iterable[Recording], days: Iterable[tuple[datetime.date, str]]) -> tuple[Proposal, ...]:
+def align(rows: Iterable[Recording], days: Iterable[tuple[datetime.date, str]],
+          missing: Collection[int] = ()) -> tuple[Proposal, ...]:
     """The broadcast days the recordings ROWS of one show can be, for those
     without a settled one: the discs were filled in the order of the
     broadcasts, so a recording lies between the settled ones around it. DAYS
-    are the guide's entries, (day, title) each. All days of the best ways to
-    lay the recordings over the guide's days are given: ties stay alternatives."""
+    are the guide's entries, (day, title) each. MISSING are the discs nobody
+    could read: any number of broadcasts can be on them. All days of the best
+    ways to lay the recordings over the guide's days are given: ties stay
+    alternatives."""
     ordered = sorted(rows, key=lambda r: (r.disc, r.title))
     guide: dict[datetime.date, list[str]] = {}
     for day, title in days:
@@ -10327,7 +10338,7 @@ def align(rows: Iterable[Recording], days: Iterable[tuple[datetime.date, str]]) 
     out: list[Proposal] = []
     for run, ascending in _runs(ordered):
         if ascending:
-            out += _place(run, guide, common)
+            out += _place(run, guide, common, missing)
         else:
             out += [Proposal(r.disc, r.title, (), True, "the settled days around it run backwards") for r in run]
     return tuple(out)
@@ -11088,13 +11099,14 @@ def settle(discs: Mapping[int, Disc], answers: Answers, replies: Mapping[str, Se
             rows.append(Row(recording, disc.number, title, seconds, disc.reference, disc.path, said.series, said.day,
                             None, episodes, folge, library, lookup is not None, name.text,
                             "; ".join(filter(None, notes)), said.omit, said.unreadable))
+    missing = set(range(min(discs, default=0), max(discs, default=0))).difference(discs)
     proposals: dict[tuple[int, int], Proposal] = {}
     for show, recorded in of_show.items():
         if show not in lookups:
             continue
         gaps = lookups[show].state != "complete"   # what it lacks can be the day of any recording
         for p in align(recorded, [(entry.day, entry.title) for entry in replies[show].guide
-                                  if entry.day is not None and entry.day <= _today()]):
+                                  if entry.day is not None and entry.day <= _today()], missing):
             proposals[p.disc, p.title] = dataclasses.replace(p, or_none=p.or_none or gaps)
 
     def finished(row: Row) -> Row:
@@ -24624,10 +24636,11 @@ class TestAlign(unittest.TestCase):
         one = [(day, (titles or {}).get(i, f"Folge {i}")) for i, day in enumerate(self.MONDAYS)]
         return one + [(self.MONDAYS[i], f"Folge {i} B") for i in double]
 
-    def weeks(self, rows: Sequence[Recording], guide: Iterable[tuple[datetime.date, str]]) -> dict[int, list[int]]:
+    def weeks(self, rows: Sequence[Recording], guide: Iterable[tuple[datetime.date, str]],
+              missing: Collection[int] = ()) -> dict[int, list[int]]:
         """By title: the weeks proposed, -1 for `none` beside or instead of them."""
         return {p.title: [self.MONDAYS.index(d) for d in p.days] + ([-1] if p.or_none else [])
-                for p in align(rows, guide)}
+                for p in align(rows, guide, missing)}
 
     def test_each_hidden_date_of_a_full_row_is_found_again(self) -> None:
         rows = [self.settled(i + 1, i) for i in range(10)]
@@ -24713,6 +24726,20 @@ class TestAlign(unittest.TestCase):
         # one more before it: the week's broadcast again, or none; never the day the guide does not know
         rows = [self.settled(1, 1), self.row(2), self.row(3, day=special)]
         self.assertEqual(self.weeks(rows, self.guide()), {2: [1, -1]})
+
+    def test_the_days_of_a_disc_nobody_could_read_are_passed_over_freely(self) -> None:
+        # the discs around it are written six and three weeks from the settled ones, and long as that week's broadcast
+        for own, other, own_week, other_week in ((250, 243, 6, 0), (243, 250, 3, 9)):
+            row = dataclasses.replace(self.row(1, minutes=88, disc=self.MONDAYS[own_week]), disc=own)
+            rows = [dataclasses.replace(self.settled(2, other_week), disc=other), row]
+            for missing, proposed in (({245}, [own_week]), (set(range(243, 251)), [own_week]),
+                                      ({242, 243, 250, 251}, None), (set[int](), None)):
+                with self.subTest(disc=own, missing=missing):
+                    got = next(iter(self.weeks(rows, self.guide(own_week), missing).values()))
+                    if proposed is None:   # each day passed over counts: the days near the settled one, or none
+                        self.assertEqual((own_week in got, got[-1]), (False, -1))
+                    else:
+                        self.assertEqual(got, proposed)
 
     def test_the_evidence_names_the_neighbours(self) -> None:
         got, = align([self.settled(1, 0), self.row(2, "Mo-Quiz", disc=self.MONDAYS[3]), self.settled(3, 2)],
@@ -25670,6 +25697,18 @@ class TestSettle(unittest.TestCase):
         rows = self.settle("Quiz Night 15.1.18", "Quiz Night", "Quiz Night 18.1.18")
         self.assertEqual((rows["D-243.2"].proposed, rows["D-243.2"].note),
                          (None, "2018-01-15 or a day the guide lacks"))
+
+    def test_a_disc_that_is_not_there_parts_its_neighbours(self) -> None:
+        def disc(number: int, written: str, name: str, seconds: int) -> Disc:
+            return Disc(number, Path(f"/copies/{number}/VIDEO_TS"), "3f9a21", self.day(written), ((1, seconds),),
+                        Menu("", (MenuCell(1, name),)))
+
+        ends = [disc(243, "2018-01-08", "Quiz Night 8.1.18", 2700), disc(246, "2018-02-12", "Quiz Night", 5280)]
+        between = [disc(n, "2018-01-20", "Cooking Duel", 2700) for n in (244, 245)]
+        for discs, proposed in (([*ends, *between], None), ([*ends, *between[:1]], self.day("2018-02-12"))):
+            with self.subTest(discs=len(discs)):
+                rows = self.rows({its.number: its for its in discs}, "", {"Quiz Night": self.reply()})
+                self.assertEqual(rows["D-246.1"].proposed, proposed)
 
     def test_each_show_has_its_proposals_from_its_own_guide(self) -> None:
         duel = SeriesReply("", "complete", tuple(Entry(self.day(f"2018-01-{day}"), f"S01E{day}", "") for day in (10, 17, 24)))
