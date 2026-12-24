@@ -26426,8 +26426,8 @@ class TestToEncode(unittest.TestCase):
                                         ((rows[1], "you said omit"), (rows[3], "you said omit"))))
 
 
-class TestCatalog(_CopiesTest):
-    """The verb `catalog`: from the copies, the answers and the lookups to the lists."""
+class _CatalogTest(_CopiesTest):
+    """Copies, a config and a stand-in lookup for the tests of the verb `catalog`."""
 
     GUIDE: Final = ("# guide\tcomplete\t/library/quiz\tQuiz Night\n2017-01-16\tS07E02\tFolge 702\t-\n"
                     "2017-01-23\tS07E03\tFolge 703\t-\n# end\t2\tQuiz Night\n")
@@ -26498,6 +26498,15 @@ class TestCatalog(_CopiesTest):
         """Each file beside the copies and below `.catalog`, with what changes when it is written."""
         return {str(path.relative_to(self.folder)): (path.stat().st_ino, path.stat().st_mtime_ns)
                 for path in [*self.folder.glob("*.tsv"), *self.folder.glob(".catalog/*")]}
+
+    def start(self, *argv: str) -> subprocess.Popen[str]:
+        return subprocess.Popen([sys.executable, "-I", "-B", os.path.realpath(__file__), "-c", str(self.conf), *argv],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                                env=test_env(self.s))
+
+
+class TestCatalog(_CatalogTest):
+    """The verb `catalog`: from the copies, the answers and the lookups to the lists."""
 
     def test_a_run_writes_the_lists_and_says_what_they_hold(self) -> None:
         self.copy("243 - DVD", text="Mo-Quiz 23.1.17")
@@ -26757,11 +26766,6 @@ class TestCatalog(_CopiesTest):
                          {"quiz-night": Series("100% Quiz", ("quiz night", "qn")), "k\u00fcche.2": Series("K\u00fcchenduell")})
         self.shows()
         self.assertEqual(config_series(load_config(str(self.conf))), {})
-
-    def start(self, *argv: str) -> subprocess.Popen[str]:
-        return subprocess.Popen([sys.executable, "-I", "-B", os.path.realpath(__file__), "-c", str(self.conf), *argv],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
-                                env=test_env(self.s))
 
     def test_a_second_run_is_refused_and_an_interrupted_one_is_made_good(self) -> None:
         self.copy("243 - DVD")
