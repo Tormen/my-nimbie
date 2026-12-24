@@ -23256,6 +23256,13 @@ class TestDiscDate(_CopyTest):
         self.assertIsNone(disc_date(self.video_ts))
 
 
+# A fake ffmpeg for the menus: the picture is the copy's text file `menu`; $5 is -i's file, ${10} the picture to make.
+_FAKE_MENU_FFMPEG: Final = r"""printf '%s\n' "ffmpeg $*" >> '{S}/calls'
+d=$(dirname "$5")
+if [ ! -f "$d/menu" ]; then echo 'no video in it' >&2; exit 1; fi
+cp "$d/menu" "${10}"
+"""
+
 # A fake swiftc: its version is <scratch>/swift-version; the program it "compiles" reads as pictures text files
 # holding `x TAB y TAB width TAB height TAB text`, and answers as the real one does.
 _FAKE_SWIFTC: Final = r"""printf '%s\n' "swiftc $*" >> '{S}/calls'
@@ -23287,6 +23294,24 @@ class _ReaderTest(_CopyTest):
         path = Path(self.s) / name
         path.write_text("".join(row + "\n" for row in rows), encoding="utf-8")
         return path
+
+    @staticmethod
+    def cell(number: int, *texts: str) -> list[TextLine]:
+        """What is read in cell NUMBER: its number, and TEXTS below it."""
+        x, y = _MENU_COLUMNS_X[(number - 1) % 2] + 3, _MENU_CELLS_Y + _MENU_ROW * ((number - 1) // 2) + 4
+        return [TextLine(f"{number:02d}", x, y, 20, 14),
+                *(TextLine(t, x, y + 20 * i, 8 * len(t), 14) for i, t in enumerate(texts, 1))]
+
+    def fake_ffmpeg(self) -> None:
+        write_fake_tool(self.s, "ffmpeg", _FAKE_MENU_FFMPEG)
+
+    def menu_film(self, video_ts: Path, lines: Iterable[TextLine]) -> None:
+        """Give the copy VIDEO_TS a menu whose picture holds LINES, for the fake ffmpeg, which it puts in place."""
+        self.fake_ffmpeg()
+        zoom, (left, top, _, _) = _MENU_ZOOM, _MENU_CROP
+        (video_ts / "menu").write_text("".join(
+            f"{(t.x - left) * zoom}\t{(t.y - top) * zoom}\t{t.width * zoom}\t{t.height * zoom}\t{t.text}\n"
+            for t in lines))
 
     def quietly(self, call: Callable[[], object]) -> str:
         """CALL's stderr; it may stop."""
@@ -23391,13 +23416,6 @@ def _drawn(text: str) -> bytes:
 class TestReadMenu(_ReaderTest):
     """read_menu and read_menus: the names in the recorder's menu, by their place."""
 
-    @staticmethod
-    def cell(number: int, *texts: str) -> list[TextLine]:
-        """What is read in cell NUMBER: its number, and TEXTS below it."""
-        x, y = _MENU_COLUMNS_X[(number - 1) % 2] + 3, _MENU_CELLS_Y + _MENU_ROW * ((number - 1) // 2) + 4
-        return [TextLine(f"{number:02d}", x, y, 20, 14),
-                *(TextLine(t, x, y + 20 * i, 8 * len(t), 14) for i, t in enumerate(texts, 1))]
-
     def test_eight_cells_two_in_a_row_under_the_bar(self) -> None:
         lines = [TextLine("0001 Quiz-243", 70, 90, 120, 14), TextLine("01/01", 520, 90, 45, 14)]
         for n in range(8, 0, -1):   # in no order: the reader gives none
@@ -23452,23 +23470,12 @@ class TestReadMenu(_ReaderTest):
         x = _MENU_COLUMNS_X[1]
         self.assertEqual(read_menu([TextLine("NE Quiz Night", x - 25, 150, 110, 14)]).name(2), "NE Quiz Night")
 
-    # the picture is the copy's text file `menu`; $5 is -i's file, ${10} the picture to make
-    _FFMPEG: Final = r"""printf '%s\n' "ffmpeg $*" >> '{S}/calls'
-d=$(dirname "$5")
-if [ ! -f "$d/menu" ]; then echo 'no video in it' >&2; exit 1; fi
-cp "$d/menu" "${10}"
-"""
-
     def test_each_copys_enlarged_picture_is_read_at_the_menus_own_places(self) -> None:
-        write_fake_tool(self.s, "ffmpeg", self._FFMPEG)
-        zoom, (left, top, _, _) = _MENU_ZOOM, _MENU_CROP
         copies: list[Path] = []
         for name, lines in (("one", self.cell(1, "Quiz Night mit Zwil", "lingen")), ("two", self.cell(8, "Extra"))):
             copies.append(Path(self.s) / name)
             copies[-1].mkdir()
-            (copies[-1] / "menu").write_text("".join(
-                f"{(t.x - left) * zoom}\t{(t.y - top) * zoom}\t{t.width * zoom}\t{t.height * zoom}\t{t.text}\n"
-                for t in lines))
+            self.menu_film(copies[-1], lines)
         got: list[dict[Path, Menu]] = []
         self.quietly(lambda: got.append(read_menus(copies)))
         self.assertEqual(got, [{copies[0]: Menu("", (MenuCell(1, "Quiz Night mit Zwillingen"),)),
@@ -23476,7 +23483,7 @@ cp "$d/menu" "${10}"
         self.assertEqual([c for c in calls(self.s) if c.startswith("read-text")], ["read-text 2"])
 
     def test_a_copy_without_a_menu_picture_is_said_and_empty(self) -> None:
-        write_fake_tool(self.s, "ffmpeg", self._FFMPEG)
+        self.fake_ffmpeg()
         bare = Path(self.s) / "bare"
         bare.mkdir()
         got: list[dict[Path, Menu]] = []
