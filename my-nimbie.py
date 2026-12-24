@@ -6055,6 +6055,87 @@ def _verify_disc_read(mount_point: str | None, dir_name: str, source_size: int, 
     return True, ""   # disc size unknown — cannot verify, pass
 
 
+def _find_video_ts(root: str, max_depth: int = 0) -> str | None:
+    """Locate the VIDEO_TS directory (case-insensitive) under ROOT up to MAX_DEPTH
+    (0 = direct child of ROOT; 1 = also one level down, as dvdbackup writes
+    <dir_name>/<volume>/VIDEO_TS). Skips symlinks; None if absent or unreadable."""
+    try:
+        with os.scandir(root) as it:
+            entries = sorted(it, key=lambda e: e.name)
+    except OSError:
+        return None
+    for entry in entries:
+        if entry.name.lower() == "video_ts" and entry.is_dir(follow_symlinks=False):
+            return entry.path
+    if max_depth >= 1:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                found = _find_video_ts(entry.path, max_depth - 1)
+                if found is not None:
+                    return found
+    return None
+
+
+def preserve_video_ts_times(source_dir: str | None, copy_dir: str) -> int:
+    """Copy the disc's own timestamps from SOURCE_DIR/VIDEO_TS onto COPY_DIR's
+    VIDEO_TS and its matching files (files first, then the directory) so a
+    dvdbackup copy keeps the time the recorder finished the disc. Skips entries
+    whose mtime already matches (a second run changes nothing) and symlinks.
+    Returns the number of entries updated; any OSError warns and leaves the
+    verified read intact."""
+    if not source_dir or not copy_dir:
+        return 0
+    src_vts = _find_video_ts(source_dir, max_depth=0)
+    if src_vts is None:
+        return 0
+    dst_vts = _find_video_ts(copy_dir, max_depth=1)
+    if dst_vts is None:
+        return 0
+
+    try:
+        with os.scandir(src_vts) as it:
+            src_files: dict[str, str] = {
+                e.name.lower(): e.path
+                for e in it
+                if e.is_file(follow_symlinks=False)
+            }
+        with os.scandir(dst_vts) as it:
+            dst_entries = sorted(it, key=lambda e: e.name)
+    except OSError as e:
+        warn(f"  Could not read VIDEO_TS timestamps ({src_vts} -> {dst_vts}): {e}")
+        return 0
+
+    updated = 0
+    errors: list[str] = []
+
+    def _sync_one(src_path: str, dst_path: str) -> None:
+        nonlocal updated
+        try:
+            src_st = os.stat(src_path, follow_symlinks=False)
+            dst_st = os.stat(dst_path, follow_symlinks=False)
+            if dst_st.st_mtime_ns != src_st.st_mtime_ns:
+                os.utime(dst_path, ns=(src_st.st_atime_ns, src_st.st_mtime_ns))
+                updated += 1
+        except OSError as exc:
+            errors.append(f"{dst_path}: {exc}")
+
+    for entry in dst_entries:
+        if not entry.is_file(follow_symlinks=False):
+            continue
+        src_path = src_files.get(entry.name.lower())
+        if src_path is not None:
+            _sync_one(src_path, entry.path)
+
+    # Set the directory's own time last, after its children.
+    _sync_one(src_vts, dst_vts)
+
+    if errors:
+        warn(f"  Could not preserve disc timestamps ({len(errors)} error(s); first: {errors[0]})")
+    if updated:
+        dbg(f"preserve_video_ts_times: updated {updated} timestamp(s) in {dst_vts} from {src_vts}")
+    return updated
+
+
 ExistAction = Literal["ok", "overwrite", "stop"]
 
 
@@ -8860,6 +8941,9 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
             stop("148", "the read", Place("D"),
                  (verify_fail_reason or read_failure(rc, limit, dir_name, source_size)) + answered)
 
+        if not dry_run and mount_point and mounted(mount_point):
+            preserve_video_ts_times(mount_point, dir_name)
+
         index_val = disc_nr + (effective_offset or 0)
         status.at_nr = index_val
         dbg(f"cmd_next: unmounting disc before eject")
@@ -9263,6 +9347,9 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 drop_unreadable(nimbie, status, index_val, why, rc, dir_name, source_size, elapsed)
                 front_base, lower_base = _sync_emptied_bins(status, front_base, lower_base)
                 continue
+
+            if not dry_run and mount_point and mounted(mount_point):
+                preserve_video_ts_times(mount_point, dir_name)
 
             unmount_read(status, mount_point, index_val, dir_name, source_size, elapsed)
 
@@ -11625,6 +11712,134 @@ class TestVerifyDiscRead(unittest.TestCase):
             self.assertIn("[Incomplete read", line)
         finally:
             os.unlink(rf)
+
+
+class TestPreserveVideoTsTimes(unittest.TestCase):
+    """After a successful DVD read, VIDEO_TS and its files take the disc's own
+    timestamps (before unmount/eject); a second run changes nothing."""
+
+    # Disc 471's real recorder timestamp: 2024-01-09 02:17:28 UTC
+    DISC_TS: Final = 1704766648
+    DISC_TS_NS: Final = 1704766648 * 1_000_000_000
+
+    @staticmethod
+    def _write_with_mtime(path: str, data: bytes, mtime_ns: int) -> None:
+        with open(path, "wb") as f:
+            f.write(data)
+        os.utime(path, ns=(mtime_ns, mtime_ns))
+
+    def test_a_nested_video_ts_preserves_disc_timestamps_and_second_run_changes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "disc")
+            src_vts = os.path.join(src, "VIDEO_TS")
+            os.makedirs(src_vts)
+            t1 = self.DISC_TS_NS
+            t2 = (self.DISC_TS + 120) * 1_000_000_000
+            t_dir = (self.DISC_TS + 180) * 1_000_000_000
+            self._write_with_mtime(os.path.join(src_vts, "VIDEO_TS.IFO"), b"ifo", t1)
+            self._write_with_mtime(os.path.join(src_vts, "VTS_01_0.IFO"), b"vts", t2)
+            self._write_with_mtime(os.path.join(src_vts, "VTS_01_1.VOB"), b"vob", t2)
+            os.utime(src_vts, ns=(t_dir, t_dir))
+
+            copy_dir = os.path.join(tmp, "471 - DVD")
+            dst_vts = os.path.join(copy_dir, "DVD_VIDEO_RECORDER", "VIDEO_TS")
+            os.makedirs(dst_vts)
+            for name in ("VIDEO_TS.IFO", "VTS_01_0.IFO", "VTS_01_1.VOB", "EXTRA.TMP"):
+                with open(os.path.join(dst_vts, name), "wb") as f:
+                    f.write(b"new")
+            extra_mtime_before = os.stat(os.path.join(dst_vts, "EXTRA.TMP")).st_mtime_ns
+            # Symlink inside dst_vts must be ignored
+            os.symlink(os.path.join(dst_vts, "EXTRA.TMP"), os.path.join(dst_vts, "LINK.VOB"))
+
+            updated = preserve_video_ts_times(src, copy_dir)
+            self.assertEqual(updated, 4)
+            self.assertEqual(os.stat(os.path.join(dst_vts, "VIDEO_TS.IFO")).st_mtime_ns, t1)
+            self.assertEqual(os.stat(os.path.join(dst_vts, "VTS_01_0.IFO")).st_mtime_ns, t2)
+            self.assertEqual(os.stat(os.path.join(dst_vts, "VTS_01_1.VOB")).st_mtime_ns, t2)
+            self.assertEqual(os.stat(dst_vts).st_mtime_ns, t_dir)
+            self.assertEqual(os.stat(os.path.join(dst_vts, "EXTRA.TMP")).st_mtime_ns, extra_mtime_before)
+
+            # Second run must be a no-op: 0 updates and os.utime never called
+            from unittest import mock
+            with mock.patch.object(os, "utime") as m_utime:
+                self.assertEqual(preserve_video_ts_times(src, copy_dir), 0)
+                m_utime.assert_not_called()
+
+    def test_b_direct_video_ts_and_case_insensitive_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "disc")
+            src_vts = os.path.join(src, "video_ts")
+            os.makedirs(src_vts)
+            self._write_with_mtime(os.path.join(src_vts, "video_ts.ifo"), b"ifo", self.DISC_TS_NS)
+            os.utime(src_vts, ns=(self.DISC_TS_NS, self.DISC_TS_NS))
+
+            copy_dir = os.path.join(tmp, "copy")
+            dst_vts = os.path.join(copy_dir, "VIDEO_TS")
+            os.makedirs(dst_vts)
+            with open(os.path.join(dst_vts, "VIDEO_TS.IFO"), "wb") as f:
+                f.write(b"ifo")
+
+            self.assertEqual(preserve_video_ts_times(src, copy_dir), 2)
+            self.assertEqual(os.stat(os.path.join(dst_vts, "VIDEO_TS.IFO")).st_mtime_ns, self.DISC_TS_NS)
+            self.assertEqual(os.stat(dst_vts).st_mtime_ns, self.DISC_TS_NS)
+            self.assertEqual(preserve_video_ts_times(src, copy_dir), 0)
+
+    def test_c_missing_video_ts_or_none_is_noop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "cd")
+            copy_dir = os.path.join(tmp, "copy")
+            os.makedirs(src)
+            os.makedirs(copy_dir)
+            self.assertEqual(preserve_video_ts_times(None, copy_dir), 0)
+            self.assertEqual(preserve_video_ts_times(src, copy_dir), 0)
+
+    def test_d_utime_oserror_warns_and_does_not_raise(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "disc")
+            src_vts = os.path.join(src, "VIDEO_TS")
+            os.makedirs(src_vts)
+            self._write_with_mtime(os.path.join(src_vts, "VIDEO_TS.IFO"), b"ifo", self.DISC_TS_NS)
+            os.utime(src_vts, ns=(self.DISC_TS_NS, self.DISC_TS_NS))
+
+            copy_dir = os.path.join(tmp, "copy")
+            dst_vts = os.path.join(copy_dir, "VIDEO_TS")
+            os.makedirs(dst_vts)
+            with open(os.path.join(dst_vts, "VIDEO_TS.IFO"), "wb") as f:
+                f.write(b"ifo")
+
+            from unittest import mock
+            err_buf = io.StringIO()
+            with mock.patch.object(os, "utime", side_effect=PermissionError("read-only")), \
+                    contextlib.redirect_stderr(err_buf):
+                updated = preserve_video_ts_times(src, copy_dir)
+            self.assertEqual(updated, 0)
+            self.assertIn("WARNING:", err_buf.getvalue())
+            self.assertIn("Could not preserve disc timestamps", err_buf.getvalue())
+            self.assertIn("read-only", err_buf.getvalue())
+
+    def test_e_batch_and_next_preserve_timestamps_before_eject(self) -> None:
+        reader = _FAKE_TOOLS["reader"] + (
+            'for d in \'{S}\'/out/*/; do\n'
+            '  mkdir -p "$d/DVD_VIDEO_RECORDER/VIDEO_TS"\n'
+            '  printf \'ifo-data\' > "$d/DVD_VIDEO_RECORDER/VIDEO_TS/VIDEO_TS.IFO"\n'
+            '  printf \'vob-data\' > "$d/DVD_VIDEO_RECORDER/VIDEO_TS/VTS_01_1.VOB"\n'
+            'done\n'
+        )
+        for verb, argv in (("batch", ("batch", "readdvd", "--max", "1")), ("next", ("next", "readdvd"))):
+            s = new_scratch()
+            write_fake_tool(s, "reader", reader)
+            src_vts = os.path.join(s, "mnt", "VIDEO_TS")
+            os.makedirs(src_vts, exist_ok=True)
+            self._write_with_mtime(os.path.join(src_vts, "VIDEO_TS.IFO"), b"ifo-data", self.DISC_TS_NS)
+            self._write_with_mtime(os.path.join(src_vts, "VTS_01_1.VOB"), b"vob-data", self.DISC_TS_NS)
+            os.utime(src_vts, ns=(self.DISC_TS_NS, self.DISC_TS_NS))
+
+            rc, out = TestStop._child("normal", *argv)   # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(rc, 0, f"{verb}: {out[-800:]}")
+            dst_vts = os.path.join(s, "out", "001 - DVD", "DVD_VIDEO_RECORDER", "VIDEO_TS")
+            self.assertEqual(os.stat(os.path.join(dst_vts, "VIDEO_TS.IFO")).st_mtime_ns, self.DISC_TS_NS, verb)
+            self.assertEqual(os.stat(os.path.join(dst_vts, "VTS_01_1.VOB")).st_mtime_ns, self.DISC_TS_NS, verb)
+            self.assertEqual(os.stat(dst_vts).st_mtime_ns, self.DISC_TS_NS, verb)
 
 
 class TestSiteConf(unittest.TestCase):

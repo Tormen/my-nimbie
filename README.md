@@ -480,7 +480,9 @@ the next one; `eject go` and `reject go` typed by hand keep their ERROR 136 stop
 `dvdbackup` by itself does not tell a damaged disc: for blocks it cannot read it writes zeros
 and exits 0. So my-nimbie adds `-r a` to a `dvdbackup` in `[commands]` that has no `-r` of its
 own: the read ends at the first such block, with rc 255. `-r m` in the command keeps the rest
-of a damaged disc, but then exit 0 no longer says that it is complete.
+of a damaged disc, but then exit 0 no longer says that it is complete. After a successful read,
+while the disc is still mounted, my-nimbie copies the disc's own timestamps onto the copy's
+`VIDEO_TS` folder and its files so the copy keeps the time the recorder finished the disc.
 
 **A slow read is waited out; only one that stands still is ended.** A slow disc without read
 errors (e.g. 2x, ~159 MB/min, 24 min for 3.7 GB) is read to its end; about 2 minutes in, when
