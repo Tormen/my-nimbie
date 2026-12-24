@@ -10107,8 +10107,10 @@ def parse_name(text: str, series: Iterable[Series], disc_date: datetime.date | N
 
 @dataclasses.dataclass(frozen=True)
 class Recording:
-    """One recording of a show, for `align`. DAY is its broadcast day where
-    that is settled: written in full in its name, or confirmed by the user."""
+    """One recording of a show, for `align`: TITLE of DISC, which RECORDING
+    names for good. DAY is its broadcast day where that is settled: written in
+    full in its menu's NAME, or confirmed by the user."""
+    recording: str
     disc: int
     title: int
     seconds: int
@@ -10303,15 +10305,17 @@ def _place(rows: Sequence[Recording], guide: Mapping[datetime.date, Sequence[str
         lower, upper = bounds[i]
         good = min(off[i], *on[i]) + _A_TIE
         found = [j for j in range(len(days)) if on[i][j] <= good]
-        order = [f"{side} {x.day} ({x.disc}/{x.title:02d})" for side, x in (("after", lower), ("before", upper)) if x]
+        order = [f"{side} {x.day} ({x.recording})" for side, x in (("after", lower), ("before", upper)) if x]
         own = [_WEEKDAYS[r.name.weekday]] if r.name.weekday is not None else []
         own += ["{}.{}.".format(*r.name.day_month)] if r.name.day_month is not None else []
-        own += [f"disc of {r.disc_date}"] if r.disc_date is not None else []
-        own += sorted({f"\"{title}\"" for j in found if fits[i][j] for title in guide[days[j]]})
         dates = tuple(days[j] for j in found)
+        # a disc is written after its broadcasts: an earlier date led to the day by its nearness, but is no reason for it
+        if r.disc_date is not None and all(day <= r.disc_date for day in dates):
+            own.append(f"disc of {r.disc_date}")
+        own += sorted({f"\"{title}\"" for j in found if fits[i][j] for title in guide[days[j]]})
         if not found:
             yield Proposal(r.disc, r.title, (), True, "no day of the guide fits")
-        elif not own and len(order) < 2:
+        elif not own and r.disc_date is None and len(order) < 2:
             yield Proposal(r.disc, r.title, (), True, f"only the order speaks for {', '.join(map(str, dates))}")
         else:
             yield Proposal(r.disc, r.title, dates, off[i] <= good, ", ".join([*order, *own, f"{r.seconds // 60} min"]))
@@ -11094,7 +11098,7 @@ def settle(discs: Mapping[int, Disc], answers: Answers, replies: Mapping[str, Se
                 notes.append("library not asked")
             if said.series is not None:
                 of_show.setdefault(said.series, []).append(
-                    Recording(disc.number, title, seconds, name, disc.written, said.day))
+                    Recording(recording, disc.number, title, seconds, name, disc.written, said.day))
                 if said.day is not None:
                     of_day.setdefault((said.series, said.day), []).append(recording)
             rows.append(Row(recording, disc.number, title, seconds, disc.reference, disc.path, said.series, said.day,
@@ -24647,7 +24651,7 @@ class TestAlign(unittest.TestCase):
     def row(title: int, text: str = "Quiz Night", minutes: int = 45, disc: datetime.date | None = None,
             day: datetime.date | None = None) -> Recording:
         name = parse_name(text, (Series("Quiz Night"),), None)
-        return Recording(243, title, minutes * 60, name, disc, day or name.date())
+        return Recording(f"D-243.{title}", 243, title, minutes * 60, name, disc, day or name.date())
 
     def settled(self, title: int, week: int) -> Recording:
         return self.row(title, day=self.MONDAYS[week])
@@ -24763,10 +24767,13 @@ class TestAlign(unittest.TestCase):
                         self.assertEqual(got, proposed)
 
     def test_the_evidence_names_the_neighbours(self) -> None:
-        got, = align([self.settled(1, 0), self.row(2, "Mo-Quiz", disc=self.MONDAYS[3]), self.settled(3, 2)],
-                     self.guide())
-        self.assertEqual(got.evidence, "after 2018-01-08 (243/01), before 2018-01-22 (243/03), Mo, "
-                                       "disc of 2018-01-29, 45 min")
+        for written, said in (("2018-01-29", " disc of 2018-01-29,"), ("2018-01-15", " disc of 2018-01-15,"),
+                              ("2018-01-14", ""), ("2017-12-24", "")):   # a disc is written after the broadcast
+            with self.subTest(written=written):
+                row = self.row(2, "Mo-Quiz", disc=datetime.date.fromisoformat(written))
+                got, = align([self.settled(1, 0), row, self.settled(3, 2)], self.guide())
+                self.assertEqual((str(got.day()), got.evidence), (
+                    "2018-01-15", f"after 2018-01-08 (D-243.1), before 2018-01-22 (D-243.3), Mo,{said} 45 min"))
 
     def test_an_empty_guide_proposes_nothing(self) -> None:
         got, = align([self.row(1)], [])
@@ -25709,7 +25716,7 @@ class TestSettle(unittest.TestCase):
         dated = ("Quiz Night 8.1.18", "Quiz Night", "Quiz Night 22.1.18")
         row = self.settle(*dated)["D-243.2"]
         self.assertEqual((row.day, row.proposed, row.episodes, row.note), (
-            None, self.day("2018-01-15"), (), "proposed: after 2018-01-08 (243/01), before 2018-01-22 (243/03), 45 min"))
+            None, self.day("2018-01-15"), (), "proposed: after 2018-01-08 (D-243.1), before 2018-01-22 (D-243.3), 45 min"))
         rows = self.settle("Quiz Night 8.1.18", "Quiz Night", "Quiz Night 29.1.18", "Quiz Night")
         self.assertEqual((rows["D-243.2"].proposed, rows["D-243.2"].note), (None, "2018-01-15 or 2018-01-22"))
         row = self.settle(("Quiz Night", 5400), written="2014-05-01")["D-243.1"]
@@ -25747,7 +25754,7 @@ class TestSettle(unittest.TestCase):
     def test_a_guide_with_gaps_proposes_nothing_and_notes_the_day(self) -> None:
         menu = ("Quiz Night 8.1.18", "Quiz Night", "Quiz Night 22.1.18")
         for state, proposed, note in (
-                ("complete", self.day("2018-01-15"), "proposed: after 2018-01-08 (243/01), before 2018-01-22 (243/03), "
+                ("complete", self.day("2018-01-15"), "proposed: after 2018-01-08 (D-243.1), before 2018-01-22 (D-243.3), "
                                                      "45 min"),
                 ("partial", None, "2018-01-15 or a day the guide lacks")):
             with self.subTest(state=state):
