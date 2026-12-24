@@ -11546,13 +11546,16 @@ def _tell_row(row: Row) -> None:
 
 @dataclasses.dataclass(frozen=True)
 class _Brought:
-    """What a run brought up to date: the ROWS of all recordings, the LISTS that
-    hold them, by name, what each show's lookup said (REPLIES, by the show's
-    name), and whether a menu or an answer could not be read, or a list not be
-    written: WRONG."""
+    """What a run brought up to date: the ROWS of all recordings, named by FORM,
+    the LISTS that hold them, by name, and what each show's lookup said (REPLIES,
+    by the show's name). LOST are the lines of the answers file that name no
+    recording; WRONG is whether there is one, or another answer or a menu could
+    not be read, or a list not be written."""
+    form: str
     rows: tuple[Row, ...]
     lists: Mapping[str, Sequence[Row]]
     replies: Mapping[str, SeriesReply]
+    lost: tuple[int, ...]
     wrong: bool
 
 
@@ -11591,8 +11594,8 @@ def _bring_up_to_date(config: configparser.ConfigParser, folder: Path, series: M
         lists = lists_of(rows, series)
         left = write_lists(folder, lists)
     unread = any(disc.path is not None and disc.menu is None for disc in discs.values())
-    return _Brought(rows, {name: its for name, its in lists.items() if name not in left}, replies,
-                    wrong or unread or bool(left))
+    return _Brought(form, rows, {name: its for name, its in lists.items() if name not in left}, replies,
+                    answers.lost, wrong or unread or bool(left))
 
 
 def cmd_catalog(config: configparser.ConfigParser, _args: argparse.Namespace) -> int:
@@ -26464,11 +26467,15 @@ class TestCatalog(_CopiesTest):
         self.answers.write_text(text)
         os.utime(self.answers, (time.time() - 60, time.time() - 60))
 
-    def run_it(self) -> tuple[int, list[str], str]:
+    def catalog(self, *argv: str) -> int:
+        """The status of `catalog` with ARGV."""
+        return cmd_catalog(load_config(str(self.conf)), build_parser().parse_args(["catalog", *argv]))
+
+    def run_it(self, *argv: str) -> tuple[int, list[str], str]:
         """`catalog`'s status, its lines, and what it says on stderr as one line."""
         out, said = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(said):
-            rc = cmd_catalog(load_config(str(self.conf)), argparse.Namespace())
+            rc = self.catalog(*argv)
         lines = said.getvalue().splitlines()
         self.assertLessEqual(max(map(len, [*lines, *out.getvalue().splitlines()])), STOP_WIDTH + len(self.s))
         return rc, out.getvalue().splitlines(), " ".join(" ".join(x for x in lines if "Building the" not in x).split())
@@ -26477,7 +26484,7 @@ class TestCatalog(_CopiesTest):
         """What `catalog` says that stops at its start, nothing read or made."""
         said = io.StringIO()
         with self.assertRaises(Stopped), contextlib.redirect_stderr(said):
-            cmd_catalog(load_config(str(self.conf)), argparse.Namespace())
+            self.catalog()
         self.assertEqual((os.listdir(self.folder), calls(self.s)), ([], []))
         return " ".join(said.getvalue().split())
 
@@ -26555,7 +26562,7 @@ class TestCatalog(_CopiesTest):
             self.answers.rename(self.answers.with_suffix(".away"))
             said = io.StringIO()
             with self.assertRaises(Stopped), contextlib.redirect_stderr(said):
-                cmd_catalog(load_config(str(self.conf)), argparse.Namespace())
+                self.catalog()
             self.assertIn("ERROR 247 [1]", said.getvalue())
             self.assertEqual({**self.files(), "answers.tsv": before["answers.tsv"]}, before)
             self.answers.with_suffix(".away").rename(self.answers)
