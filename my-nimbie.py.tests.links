@@ -187,7 +187,7 @@ _the_one	TestReadAnswers.test_two_lines_for_one_recording_leave_it_none	two line
 _ISO_DAY	TestReadAnswers.test_every_form_of_an_answer	`2017-01-23`
 _EPISODE_SPAN	TestReadAnswers.test_every_form_of_an_answer	`S03E07-E08`
 _typed_year	TestReadAnswers.test_every_form_of_an_answer	`3.9.99`, a show's first evening, is 1999
-read_answers	TestReadAnswers.test_a_shows_key_or_name_goes_before_another_shows_words	`quiz` is a word of one show and the key of another
+_shows_by_word	TestReadAnswers.test_a_shows_key_or_name_goes_before_another_shows_words	`quiz` is a word of one show and the key of another
 _read_answer	TestReadAnswers.test_a_day_yet_to_come_is_none_of_a_recording	`2071-01-23`
 _read_answer	TestReadAnswers.test_a_day_before_television_is_a_mistyped_one	`23.1.27` in 2026, the last day of 1949, the first of 1950
 ANSWERS_REST	TestAnswersText.test_a_file_changed_just_now_is_read_again_once_it_rests	a file caught half saved
@@ -229,7 +229,7 @@ _series_reply	TestKnownEpisodes.test_a_reply_that_does_not_hold_together_is_fail
 _series_reply	TestKnownEpisodes.test_the_next_free_number_only_when_asked_for	`# result next unavailable`, its reason on stderr
 known_episodes	TestKnownEpisodes.test_a_show_the_library_lacks_says_what_the_command_said	no series of the library is called so: exit 1
 known_episodes	TestKnownEpisodes.test_the_show_is_one_argument_and_no_shell_reads_it	a show with quotes and `$(...)` in its name
-known_episodes	TestKnownEpisodes.test_a_command_that_cannot_be_one_stops_naming_its_key	a quote not closed, `{{show}}`
+_command_words	TestKnownEpisodes.test_a_command_that_cannot_be_one_stops_naming_its_key	a quote not closed, `{{show}}`
 _LOOKUP_SECONDS	TestKnownEpisodes.test_no_command_and_one_that_does_not_run_or_end_are_failed	a lookup that hangs
 expand_vars	TestKnownEpisodes.test_a_command_that_cannot_be_one_stops_naming_its_key	`{{show}}` in a command, not in a folder's name
 _ask	TestKnownEpisodes.test_what_a_command_leaves_running_costs_no_whole_reply	a whole reply, exit 0 and a child that sleeps on
@@ -273,23 +273,24 @@ write_lists	TestWriteLists.test_a_list_no_recording_belongs_in_goes_to_the_trash
 write_lists	TestWriteLists.test_the_answers_file_is_made_once_and_never_opened_for_writing_again	also with a whole list pasted at its top
 write_lists	TestWriteLists.test_a_folder_that_takes_no_file_says_why	a read-only folder
 cmd_catalog	TestCatalog.test_a_run_writes_the_lists_and_says_what_they_hold	two lists, and a copy that is damaged
-cmd_catalog	TestCatalog.test_what_nothing_changed_is_not_written_again	a third run writes no file
-cmd_catalog	TestCatalog.test_a_recording_keeps_its_row_when_its_copy_goes	its row, its menu read once
+_bring_up_to_date	TestCatalog.test_what_nothing_changed_is_not_written_again	a third run writes no file
+_bring_up_to_date	TestCatalog.test_a_recording_keeps_its_row_when_its_copy_goes	its row, its menu read once
 _tell_answers	TestCatalog.test_an_answer_counts_and_one_that_does_not_is_named_by_its_line	lines without a recording, two for one, an episode the guide lacks, a recording no list has
-cmd_catalog	TestCatalog.test_answers_that_counted_are_not_lost_with_their_file	answers.tsv gone after a run took it
-cmd_catalog	TestCatalog.test_what_is_typed_during_a_run_stays_and_counts_in_the_next	typed while a show is looked up
+_bring_up_to_date	TestCatalog.test_answers_that_counted_are_not_lost_with_their_file	answers.tsv gone after a run took it
+_bring_up_to_date	TestCatalog.test_what_is_typed_during_a_run_stays_and_counts_in_the_next	typed while a show is looked up
 _look_up	TestCatalog.test_each_show_that_lacks_its_guide_is_named_once	partial, missing and failed
-cmd_catalog	TestCatalog.test_without_a_lookup_the_lists_have_no_numbers	get_episode_infos empty
+_bring_up_to_date	TestCatalog.test_without_a_lookup_the_lists_have_no_numbers	get_episode_infos empty
 cmd_catalog	TestCatalog.test_without_shows_it_says_how_to_name_one	an empty [series], with no copy and with one
-cmd_catalog	TestCatalog.test_dry_says_the_same_and_writes_nothing	the first run, a file of the owner's, a list for the trash
+_bring_up_to_date	TestCatalog.test_dry_says_the_same_and_writes_nothing	the first run, a file of the owner's, a list for the trash
 write_lists	TestCatalog.test_dry_says_the_same_and_writes_nothing	with --dry
 _tell_list	TestCatalog.test_verbose_adds_a_line_for_each_recording_and_nothing_else	-V beside the default output
-cmd_catalog	TestCatalog.test_the_first_run_fixes_the_recordings_names	a recording_tag changed later
-cmd_catalog	TestCatalog.test_what_could_not_be_done_ends_with_1	a list not written, a menu not read
+_bring_up_to_date	TestCatalog.test_the_first_run_fixes_the_recordings_names	a recording_tag changed later
+_bring_up_to_date	TestCatalog.test_what_could_not_be_done_ends_with_1	a list not written, a menu not read
 config_series	TestCatalog.test_a_config_it_cannot_work_with_stops_it_at_the_start	keys and names that cannot be
+_target_folder	TestCatalog.test_a_config_it_cannot_work_with_stops_it_at_the_start	no folder, none set
 _min_minutes	TestCatalog.test_a_config_it_cannot_work_with_stops_it_at_the_start	no number, below 0, nan, empty
 config_series	TestCatalog.test_the_shows_of_the_config	a % and an umlaut in a name, blanks and commas too many
-_catalog_lock	TestCatalog.test_a_second_run_is_refused_and_an_interrupted_one_is_made_good	two runs at once, a Ctrl-C
+_held_alone	TestCatalog.test_a_second_run_is_refused_and_an_interrupted_one_is_made_good	two runs at once, a Ctrl-C
 _needs_usb	TestCatalog.test_it_needs_no_usb_and_so_no_environment_of_its_own	behind global options, and a file called catalog
 _ask	TestCatalog.test_a_second_run_is_refused_and_an_interrupted_one_is_made_good	a Ctrl-C while it runs
 _install_zsh_completions	TestZshCompletionInstall.test_a_test_run_leaves_the_users_shell_as_it_is	a test run of one copy put its completion over the installed one's

@@ -532,7 +532,7 @@ from array import array
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import FrameType
-from typing import Any, Final, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeVar, cast
+from typing import IO, Any, Final, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeVar, cast
 
 def test_mode() -> str:
     """The scratch folder of the test that runs this process, "" outside the
@@ -10465,14 +10465,10 @@ def _the_one(answers: Sequence[Answer]) -> Answer:
 _RECORDING: Final = "recording"   # the lists' first column, and so the first word of a header copied along
 
 
-def read_answers(text: str, form: str, series: Mapping[str, Series]) -> Answers:
-    """The answers in TEXT, the user's file: a line is a recording, named by
-    FORM, and behind blanks or tabs what is right of it (`Answer`). A show of
-    SERIES is its key, else its name, else one of its words, whole; of equal
-    words the first show's counts, as in a menu. Empty lines, those
-    that start with `#`, a list's header (`recording ...`) copied along and a
-    recording with nothing behind it say nothing. A recording with two lines or
-    more has no readable answer."""
+def _shows_by_word(series: Mapping[str, Series]) -> dict[str, str]:
+    """The key of each show of SERIES by all that a person may type for it, as
+    `_folded` writes it: its key, else its name, else one of its words. Of equal
+    words the first show's counts, as in a menu."""
     calls = [(key, key) for key in series]
     calls += [(show.name, key) for key, show in series.items()]
     calls += [(word, key) for key, show in series.items() for word in show.aliases]
@@ -10480,6 +10476,17 @@ def read_answers(text: str, form: str, series: Mapping[str, Series]) -> Answers:
     for word, key in calls:
         shows.setdefault(_folded(word), key)
     shows.pop("", None)   # no word at all, or signs alone: it would be in every answer without a show
+    return shows
+
+
+def read_answers(text: str, form: str, series: Mapping[str, Series]) -> Answers:
+    """The answers in TEXT, the user's file: a line is a recording, named by
+    FORM, and behind blanks or tabs what is right of it (`Answer`). A show of
+    SERIES is one of its words (`_shows_by_word`), whole. Empty lines, those
+    that start with `#`, a list's header (`recording ...`) copied along and a
+    recording with nothing behind it say nothing. A recording with two lines or
+    more has no readable answer."""
+    shows = _shows_by_word(series)
     found: dict[str, list[Answer]] = {}
     lost: list[int] = []
     # newline=None: a line may end in CR, LF or both; a spreadsheet puts quotes around a field
@@ -10820,21 +10827,55 @@ def _ask(argv: Sequence[str], text: str) -> tuple[int, str, str]:
         return rc, out.read(), said.read()
 
 
+def _command_words(key: str, command: str, fillings: dict[str, str]) -> list[str]:
+    """The words of COMMAND, the config's [commands] KEY, their placeholders
+    filled from FILLINGS: each is one argument whatever it holds, as no shell
+    reads it. None for an empty one; one that cannot be a command stops the run
+    (ERROR 253, 245)."""
+    try:
+        words = shlex.split(command)
+    except ValueError as e:
+        err("253", f"[commands] {key} = `{command}` is no command: {e}")
+    return [expand_vars(word, fillings, f"the command `{command}`", f"  It stands in the config's [commands] {key}.")
+            for word in words]
+
+
+def run_on_terminal(argv: Sequence[str], who: str, meanwhile: str, stdin: IO[str] | None = None,
+                    keep: Sequence[int] = ()) -> tuple[int, bool]:
+    """Run ARGV on this terminal to its end, on STDIN when given, the
+    descriptors KEEP open in it: its rc (128+N for a signal N, 127 when it
+    cannot start), and whether a Ctrl-C came. That reaches the command, which
+    shares the terminal; here WHO only says so, and what holds MEANWHILE."""
+    interrupted_here = False
+
+    def on_int(_signum: int, _frame: FrameType | None) -> None:
+        nonlocal interrupted_here
+        interrupted_here = True
+        with contextlib.suppress(OSError):
+            os.write(2, f"\n  {who}: Ctrl-C went to the command; {meanwhile}\n".encode())
+    old = signal.signal(signal.SIGINT, on_int)
+    try:
+        try:
+            p = subprocess.Popen(argv, stdin=stdin, pass_fds=keep)
+        except OSError as e:
+            print(f"  {who}: cannot start {argv[0]}: {e.strerror}", file=sys.stderr)
+            return 127, interrupted_here
+        rc = p.wait()
+        return 128 - rc if rc < 0 else rc, interrupted_here
+    finally:
+        signal.signal(signal.SIGINT, old)
+
+
 def known_episodes(command: str, series: str, ask_next: bool = False) -> SeriesReply:
     """What COMMAND, the config's lookup, says of the show SERIES, whose name
     takes the place of `{{series}}`: one argument whatever it holds, as no shell
     reads it. ASK_NEXT asks for the show's next free number too. No command, one
     that fails or hangs, and a reply that is not whole make the reply FAILED;
     a command that cannot be one stops the run (ERROR 253, 245)."""
-    try:
-        words = shlex.split(command)
-    except ValueError as e:
-        err("253", f"[commands] get_episode_infos = `{command}` is no command: {e}")
-    if not words:
+    argv = _command_words("get_episode_infos", command, {"SERIES": series})
+    if not argv:
         return SeriesReply("[commands] get_episode_infos is not set")
-    name = " ".join(word for word in words if "{{" not in word)
-    argv = [expand_vars(word, {"SERIES": series}, f"the command `{command}`",
-                        "  It stands in the config's [commands] get_episode_infos.") for word in words]
+    name = " ".join(word for word in shlex.split(command) if "{{" not in word)
     dbg(f"known_episodes: {argv}")
     try:
         rc, text, said = _ask(argv, "next\t-\t-\t-\t-\n" if ask_next else "")
@@ -11280,11 +11321,21 @@ def _min_minutes(config: configparser.ConfigParser) -> float:
     err("260", f"[catalog] min_minutes = `{value}`: it is a number of minutes, such as 2")
 
 
+def _target_folder(config: configparser.ConfigParser, key: str, whose: str) -> Path:
+    """The folder that the config's [target_dirs] KEY names, the one WHOSE;
+    ERROR 263 when it is none."""
+    value = config.get("target_dirs", key).strip()
+    if not value or not Path(value).is_dir():
+        err("263", f"[target_dirs] {key} = `{value}` is no folder: it names the one {whose}")
+    return Path(value)
+
+
 @contextlib.contextmanager
-def _catalog_lock(folder: Path) -> Generator[None]:
-    """The catalog of the copies in FOLDER for this run alone, until it ends in
-    whatever way; a second run is refused (ERROR 262)."""
-    path = folder / DISCS_FILE.parent / "lock"
+def _held_alone(folder: Path, name: str, busy: str) -> Generator[int]:
+    """The lock NAME beside the catalog of the copies in FOLDER, for this run
+    alone until it ends in whatever way: its descriptor. ERROR 262 says BUSY
+    when another holds it."""
+    path = folder / DISCS_FILE.parent / name
     try:
         path.parent.mkdir(exist_ok=True)
         held = open(path, "a")
@@ -11294,9 +11345,9 @@ def _catalog_lock(folder: Path) -> Generator[None]:
         try:
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as e:
-            err("262", f"another `my-nimbie catalog` is at work in {folder}: wait until it has ended"
+            err("262", f"{busy} in {folder}: wait until it has ended"
                 if isinstance(e, BlockingIOError) else f"{path} cannot be locked: {e.strerror}")
-        yield
+        yield held.fileno()
 
 
 def _tell(what: str, why: str) -> None:
@@ -11345,25 +11396,39 @@ def _tell_list(name: str, rows: Sequence[Row], width: int) -> None:
              f"{dated} with a day" if dated else "", f"{proposed} proposed" if proposed else ""]
     msg(f"{name:<{width}}  {', '.join(filter(None, parts))}")
     for row in rows if verbose else ():
-        when = str(row.day or (f"{row.proposed} proposed" if row.proposed else "no day"))
-        cells = (row.recording, _COLUMNS["length"](row), when, _spans(row.episodes), row.menu, _note(row))
-        msg("\n".join(wrap_kept("  ".join(filter(None, cells)), STOP_WIDTH, "  ", "      ")))
+        _tell_row(row)
 
 
-def cmd_catalog(config: configparser.ConfigParser, _args: argparse.Namespace) -> int:
-    """`catalog`: bring the lists beside the finished copies up to date. 1 when
-    a menu or an answer could not be read, a show could not be looked up or a
-    list not be written, the rest being done; else 0."""
-    copies = config.get("target_dirs", "read_dvd").strip()
-    folder = Path(copies)
-    if not copies or not folder.is_dir():
-        err("263", f"[target_dirs] read_dvd = `{copies}` is no folder: it names the one that holds the DVD copies")
-    series, min_minutes = config_series(config), _min_minutes(config)
+def _tell_row(row: Row) -> None:
+    """The line that -V says of ROW."""
+    when = str(row.day or (f"{row.proposed} proposed" if row.proposed else "no day"))
+    cells = (row.recording, _COLUMNS["length"](row), when, _spans(row.episodes), row.menu, _note(row))
+    msg("\n".join(wrap_kept("  ".join(filter(None, cells)), STOP_WIDTH, "  ", "      ")))
+
+
+@dataclasses.dataclass(frozen=True)
+class _Brought:
+    """What a run brought up to date: the ROWS of all recordings, the LISTS that
+    hold them, by name, what each show's lookup said (REPLIES, by the show's
+    name), and whether a menu or an answer could not be read, or a list not be
+    written: WRONG."""
+    rows: tuple[Row, ...]
+    lists: Mapping[str, Sequence[Row]]
+    replies: Mapping[str, SeriesReply]
+    wrong: bool
+
+
+def _bring_up_to_date(config: configparser.ConfigParser, folder: Path, series: Mapping[str, Series],
+                      min_minutes: float) -> _Brought:
+    """Read what is new among the copies in FOLDER, with the answers, and what
+    the lookups say of SERIES, and write it down there: DISCS_FILE and the
+    lists. No other run does so meanwhile; with --dry nothing is written."""
     form = config.get("catalog", "recording_tag", raw=True).strip()
     recording_tag(form, 1, 1)   # refuses a form that names no recording, before anything is read
     command = config.get("commands", "get_episode_infos", raw=True).strip()
     answers_file = folder / ANSWERS_FILE
-    with contextlib.nullcontext() if dry_run else _catalog_lock(folder):
+    with (contextlib.nullcontext() if dry_run
+          else _held_alone(folder, "lock", "another `my-nimbie catalog` is at work")):
         kept = read_discs_file(folder)
         if kept is not None and kept.recording_tag != form:
             _say(f"The recordings here keep the names of the first run, by `{kept.recording_tag}`: your answers go by "
@@ -11381,19 +11446,29 @@ def cmd_catalog(config: configparser.ConfigParser, _args: argparse.Namespace) ->
         if now != kept and not dry_run:
             write_discs_file(folder, now)
         left = write_lists(folder, rows, series)
-    lists = {name: its for name, its in lists_of(rows, series).items() if name not in left}
-    for name, its in lists.items():
-        _tell_list(name, its, max(map(len, lists)))
-    if not rows:
+    unread = any(disc.path is not None and disc.menu is None for disc in discs.values())
+    return _Brought(rows, {name: its for name, its in lists_of(rows, series).items() if name not in left}, replies,
+                    wrong or unread or bool(left))
+
+
+def cmd_catalog(config: configparser.ConfigParser, _args: argparse.Namespace) -> int:
+    """`catalog`: bring the lists beside the finished copies up to date. 1 when
+    a menu or an answer could not be read, a show could not be looked up or a
+    list not be written, the rest being done; else 0."""
+    folder = _target_folder(config, "read_dvd", "that holds the DVD copies")
+    series, min_minutes = config_series(config), _min_minutes(config)
+    brought = _bring_up_to_date(config, folder, series, min_minutes)
+    for name, its in brought.lists.items():
+        _tell_list(name, its, max(map(len, brought.lists)))
+    if not brought.rows:
         msg(f"No list: no copy has a recording of {min_minutes:g} minutes or more")
     elif not series:
         _say("No show is known yet, so every recording is in unknown.tsv: name your shows in the config's [series], "
              "a line each such as `quiz-night = Quiz Night | quiz night, qn` (`my-nimbie config` says where it is)")
-    msg(f"Your answers go into {answers_file}")
+    msg(f"Your answers go into {folder / ANSWERS_FILE}")
     if dry_run:
         msg("  [DRY-RUN] Nothing was written")
-    unread = any(disc.path is not None and disc.menu is None for disc in discs.values())
-    return int(wrong or unread or bool(left) or any(reply.failed for reply in replies.values()))
+    return int(brought.wrong or any(reply.failed for reply in brought.replies.values()))
 
 
 # ---------------------------------------------------------------------------
@@ -26970,26 +27045,6 @@ def _read_text(path: str) -> str:
         return ""
 
 
-def _camera_run(argv: list[str]) -> int:
-    """Run ARGV on this terminal to its end; its rc (128+N for a signal N, 127
-    when it cannot start). A Ctrl-C reaches the command, which shares the
-    terminal; here it only says that the film goes on until the command ends."""
-    def on_int(_signum: int, _frame: FrameType | None) -> None:
-        try:
-            os.write(2, b"\n  camera: Ctrl-C went to the command; the film goes on until it ends\n")
-        except OSError:
-            pass
-    old = signal.signal(signal.SIGINT, on_int)
-    try:
-        try:
-            p = subprocess.Popen(argv)
-        except OSError as e:
-            print(f"  camera: cannot start {argv[0]}: {e.strerror}", file=sys.stderr)
-            return 127
-        rc = p.wait()
-        return 128 - rc if rc < 0 else rc
-    finally:
-        signal.signal(signal.SIGINT, old)
 
 
 def _camera_wait_frame(base: str, opener: subprocess.Popen[bytes], opened: float) -> tuple[float, str]:
@@ -27081,7 +27136,7 @@ def cmd_camera(config: configparser.ConfigParser, args: argparse.Namespace) -> i
         deadline = time.time() + (seconds or 0) + 30
         if run:
             a = time.time() - start
-            rc = _camera_run(run)
+            rc, _ = run_on_terminal(run, "camera", "the film goes on until it ends")
             b = time.time() - start
             span = f"`{shlex.join(run)}` ran from +{a:.1f} s to +{b:.1f} s of the film, rc {rc}"
             time.sleep(2)
