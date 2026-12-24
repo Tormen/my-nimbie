@@ -206,6 +206,7 @@ read_discs	TestReadDiscs.test_two_links_to_one_copy_are_two_discs	two links to o
 _say	TestReadDiscs.test_a_refused_copy_leaves_what_was_known	disc 469: named with its reason
 _read_copy	TestReadDiscs.test_a_copy_moved_without_its_files_times_keeps_its_day	a copy moved to another disk, its files stamped anew
 read_discs	TestReadDiscs.test_the_copies_are_counted_before_their_menus_are_read	nothing said while 295 copies are read
+_read_copy	TestReadDiscs.test_a_day_the_files_correct_is_corrected	a copy first read with wrong file times
 _dvd_files	TestDiscDate.test_the_finders_files_have_no_say	a `.DS_Store` and a `._VTS_01_0.IFO` beside the DVD's own files
 _series_reply	TestKnownEpisodes.test_the_guide_and_what_the_library_holds	an entry and files without a day, a file without a number, one of two spans
 _series_reply	TestKnownEpisodes.test_a_guide_that_is_not_whole_and_files_of_one_number_on_many_days	a guide of one entry, 400 files numbered S01E01

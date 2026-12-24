@@ -10540,8 +10540,9 @@ _COPY_FOLDER: Final = re.compile(r"([0-9]+) - DVD(\.FAILED(?:-[0-9]+)?)?")
 
 def _read_copy(number: int, folders: Sequence[Path], before: Disc | None) -> Disc:
     """Disc NUMBER as the one copy in FOLDERS holds it, with what was read
-    BEFORE of the same content, its menu and its day: a copy that was moved may
-    have lost its files' times. UnusableCopy says why it is no usable copy."""
+    BEFORE of the same content: its menu, and its day while the copy tells none,
+    as one that was moved may have lost its files' times. UnusableCopy says why
+    it is no usable copy."""
     if not folders:
         raise UnusableCopy("failed copy")
     if len(folders) > 1:
@@ -10560,7 +10561,7 @@ def _read_copy(number: int, folders: Sequence[Path], before: Disc | None) -> Dis
         raise UnusableCopy(str(e)) from e
     if before is None or before.reference != reference:
         return Disc(number, video_ts, reference, disc_date(video_ts), titles, None)
-    return Disc(number, video_ts, reference, before.written or disc_date(video_ts), titles, before.menu)
+    return Disc(number, video_ts, reference, disc_date(video_ts) or before.written, titles, before.menu)
 
 
 def _say(text: str) -> None:
@@ -24395,6 +24396,13 @@ class TestReadDiscs(_ReaderTest):
         self.assertIsNone(disc_date(path))
         self.assertEqual(self.read(before), (before, []))
         self.assertIsNone(self.read()[0][243].written, "a disc not known yet has none")
+
+    def test_a_day_the_files_correct_is_corrected(self) -> None:
+        self.copy("243 - DVD")
+        right, _ = self.read()
+        self.assertEqual(right[243].written, datetime.date(2017, 2, 1))
+        wrong = {243: dataclasses.replace(right[243], written=datetime.date(2026, 12, 1))}
+        self.assertEqual(self.read(wrong), (right, []))
 
     def test_a_copy_removed_leaves_what_was_known(self) -> None:
         self.copy("243 - DVD")
