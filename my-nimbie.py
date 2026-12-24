@@ -10699,9 +10699,10 @@ def read_discs(folder: Path, known: Mapping[int, Disc]) -> dict[int, Disc]:
     """The discs by number: KNOWN, what the last run kept, brought up to date
     with the copies in FOLDER, the folders `<number> - DVD` or links to them. A
     copy that cannot be used is named with its reason, and what is known of its
-    disc stays, without a path, as it does when the copy is gone. A menu is
-    read once per content, and again as long as nothing could be read in it;
-    how many copies can be used is said before that, which takes its time."""
+    disc stays, without a path, as it does when the copy is gone. Where no disc
+    is known and no folder has such a name, the form is said. A menu is read
+    once per content, and again as long as nothing could be read in it; how many
+    copies can be used is said before that, which takes its time."""
     copies: dict[int, list[Path]] = {}
     try:
         for entry in sorted(folder.iterdir()):
@@ -10710,7 +10711,8 @@ def read_discs(folder: Path, known: Mapping[int, Disc]) -> dict[int, Disc]:
     except OSError as e:
         err("252", f"the copies in {folder} cannot be listed: {e.strerror}")
     discs = {number: dataclasses.replace(disc, path=None) for number, disc in known.items()}
-    about: list[str] = []
+    about = [] if copies or known else ["No folder there is named `<number> - DVD`, such as `200 - DVD` for disc 200: "
+                                        "only those are read"]
     for number, folders in sorted(copies.items()):
         before = known.get(number)
         try:
@@ -25305,6 +25307,14 @@ class TestReadDiscs(_CopiesTest):
         self.assertEqual(discs, {469: dataclasses.replace(before[469], path=None)})
         self.assertEqual(self.read()[0], {}, "a disc never known has no entry")
 
+    def test_a_folder_without_a_copys_name_tells_which_names_are_read(self) -> None:
+        self.copy("Quiz Night (243)")
+        discs, said = self.read()
+        self.assertEqual((discs, " ".join(" ".join(said).split())), (
+            {}, "No folder there is named `<number> - DVD`, such as `200 - DVD` for disc 200: only those are read"))
+        self.copy("244 - DVD.FAILED")
+        self.assertEqual(self.read(), ({}, ["Skipped 244  failed copy"]), "one that failed has such a name")
+
     def test_a_copy_whose_files_names_are_in_small_letters_is_the_same(self) -> None:
         path = self.copy("243 - DVD")
         before, _ = self.read()
@@ -26377,7 +26387,8 @@ class TestCatalog(_CopiesTest):
         rc, out, said = self.run_it()
         self.assertEqual((rc, out), (0, ["No list: no copy has a recording of 2 minutes or more",
                                          f"Your answers go into {self.answers}"]))
-        self.assertEqual(said, f"Reading 0 finished copies in {self.folder}")
+        self.assertEqual(said, f"Reading 0 finished copies in {self.folder} No folder there is named `<number> - DVD`, "
+                               "such as `200 - DVD` for disc 200: only those are read")
         self.copy("243 - DVD")
         rc, out, said = self.run_it()
         self.assertEqual((rc, out[0]), (0, "unknown.tsv  1 recording of no known show"))

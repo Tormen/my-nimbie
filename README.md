@@ -453,7 +453,8 @@ my-nimbie batch --prefix "{{DATE}}_{{INDEX}}" --name " - {{DVD_TITLE}}" readdvd
 ## Naming Recordings with `catalog`
 
 `my-nimbie catalog` lists the recordings on the finished DVD copies in `[target_dirs]
-read_dvd`. Beside the copies it writes one list for each show of `[series]`, such as
+read_dvd`. It reads the folders named `<number> - DVD`, as `batch` names them by default,
+and no other. Beside them it writes one list for each show of `[series]`, such as
 `quiz-night.tsv`; recordings of no known show stand in `unknown.tsv`. A copy on another
 disk is linked in, one link for each disc, such as `200 - DVD` pointing at that disc's
 copy. It needs no drive and no Nimbie. The DVDs' menus are read with `ffmpeg` and the
