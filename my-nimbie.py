@@ -897,8 +897,8 @@ DEFAULT_CONFIG = {
         "read_dvd":    "",
     },
     "naming": {
-        "name_prefix": "{INDEX}",
-        "name":        " - {MEDIA_TYPE}",
+        "name_prefix": "{{INDEX}}",
+        "name":        " - {{MEDIA_TYPE}}",
         "name_postfix": "",
         "idx_padding":  "3",
         "idx_offset":   "0",
@@ -3870,42 +3870,42 @@ def generate_example_config():
 [naming]
     # Per-disc subdirectory naming within TARGET_DIR.
     #
-    # The directory name is assembled as:  {NAME_PREFIX}{NAME}{NAME_POSTFIX}
+    # The directory name is name_prefix, name and name_postfix joined.
     #
-    # Supported {VARIABLE} placeholders (case-insensitive):
-    #   {INDEX}       — disc index (see idx_offset below), zero-padded to idx_padding digits
-    #   {DISC_NR}     — raw disc number (1, 2, 3, ...) without padding or offset
-    #   {MEDIA_TYPE}  — "DVD" or "CD" (auto-detected from disc content)
-    #   {DVD_TITLE}   — volume name of the disc (read only when needed, e.g. "LOTR_DISC_1")
-    #   {FLAVOR}      — batch flavor name ("default", "ripdvd", "ripaudio", "readdvd")
-    #   {DATE}        — current date as YYYY-MM-DD
+    # Placeholders (upper or lower case); any other brace stops the run (ERROR 245):
+    #   {{INDEX}}       — disc index (see idx_offset below), zero-padded to idx_padding digits
+    #   {{DISC_NR}}     — raw disc number (1, 2, 3, ...) without padding or offset
+    #   {{MEDIA_TYPE}}  — "DVD" or "CD" (auto-detected from disc content)
+    #   {{DVD_TITLE}}   — volume name of the disc (read only when needed, e.g. "LOTR_DISC_1")
+    #   {{FLAVOR}}      — batch flavor name ("default", "ripdvd", "ripaudio", "readdvd")
+    #   {{DATE}}        — current date as YYYY-MM-DD
     #
     # Examples:
-    #   name_prefix = {INDEX}                 → "001"
-    #   name        =  - {MEDIA_TYPE}         → " - DVD"
+    #   name_prefix = {{INDEX}}               → "001"
+    #   name        =  - {{MEDIA_TYPE}}       → " - DVD"
     #   name_postfix =                        → ""
     #   Result: "001 - DVD"
     #
-    #   name_prefix = {DVD_TITLE}             → "LOTR_DISC_1"
-    #   name        =  ({INDEX})              → " (001)"
+    #   name_prefix = {{DVD_TITLE}}           → "LOTR_DISC_1"
+    #   name        =  ({{INDEX}})            → " (001)"
     #   Result: "LOTR_DISC_1 (001)"
     #
-    #   name_prefix = {DATE}_{INDEX}          → "2026-03-28_0005"
-    #   name        =  - {DVD_TITLE}          → " - LOTR_DISC_1"
+    #   name_prefix = {{DATE}}_{{INDEX}}      → "2026-03-28_0005"
+    #   name        =  - {{DVD_TITLE}}        → " - LOTR_DISC_1"
     #   Result: "2026-03-28_0005 - LOTR_DISC_1"
 
-    name_prefix = {INDEX}       # default: {INDEX}
-    name = " - {MEDIA_TYPE}"    # default: " - {MEDIA_TYPE}"
+    name_prefix = {{INDEX}}     # default: {{INDEX}}
+    name = " - {{MEDIA_TYPE}}"  # default: " - {{MEDIA_TYPE}}"
     name_postfix =              # default: (empty)
 
-    # Zero-padding width for {INDEX} (e.g. 3 → "001", 2 → "01")
+    # Zero-padding width for {{INDEX}} (e.g. 3 → "001", 2 → "01")
     idx_padding = 3             # default: 3
 
-    # Offset added to disc number for {INDEX}.
-    # {INDEX} = DISC_NR + offset, where DISC_NR starts at 1.
+    # Offset added to disc number for {{INDEX}}.
+    # {{INDEX}} = DISC_NR + offset, where DISC_NR starts at 1.
     # With the default (0), numbering starts at 1: 001, 002, 003, ...
     # To continue from a previous batch of 50 discs: idx_offset = 50
-    #   → first disc gets {INDEX} = 051, then 052, 053, ...
+    #   → first disc gets {{INDEX}} = 051, then 052, 053, ...
     idx_offset = 0              # default: 0
 
 [batch]
@@ -4125,14 +4125,21 @@ _dvd_title_cache: dict[str, str] = {}  # mount_point → title (lazy, read once 
 
 
 def expand_naming_vars(template: str, variables: dict[str, str]) -> str:
-    """Expand {VARIABLE} placeholders in a naming template. Case-insensitive."""
-    def replacer(m: re.Match[str]) -> str:
-        key = m.group(1).upper()
-        if key in variables:
-            return variables[key]
-        # Unknown variable — leave as-is
-        return m.group(0)
-    return re.sub(r"\{([^}]+)\}", replacer, template)
+    """TEMPLATE with each {{NAME}} replaced by its value in VARIABLES, in upper
+    or lower case; a value filled in is not searched again. Any other brace
+    stops the run (245): the first name is built before a disc is moved, and a
+    folder with an unfilled placeholder in its name would be found only after
+    the read."""
+    def fill(m: re.Match[str]) -> str:
+        name = m[0].strip("{}$: ").upper()
+        if m[0].upper() == "{{" + name + "}}" and name in variables:
+            return variables[name]
+        known = ", ".join("{{" + n + "}}" for n in variables)
+        meant = f"write `{{{{{name}}}}}`" if name in variables else f"the placeholders are {known}"
+        err("245", f"`{m[0]}` in the folder name `{template.strip()}` is no placeholder: {meant}\n\n"
+            f"  It stands in the config's [naming] (name_prefix, name, name_postfix),\n"
+            f"  or was given with --prefix, --name or --postfix.")
+    return re.sub(r"\{+[^{}]*\}*|\}+", fill, template)
 
 
 class CliNaming(TypedDict, total=False):
@@ -4144,7 +4151,7 @@ class CliNaming(TypedDict, total=False):
     idx_offset: int | None
 
 
-OFFSET_HELP: Final = ("offset added to the disc number for {INDEX} (default: 0): the first disc's number - 1. "
+OFFSET_HELP: Final = ("offset added to the disc number for {{INDEX}} (default: 0): the first disc's number - 1. "
                       "E.g. --offset 209 → first disc is 210, then 211, ...")
 
 
@@ -4165,8 +4172,8 @@ def build_dir_name(config: configparser.ConfigParser, disc_nr: int, mount_point:
     # Read naming settings: CLI overrides > config
     cli_prefix, cli_name, cli_postfix = cli_naming.get("prefix"), cli_naming.get("name"), cli_naming.get("postfix")
     cli_padding, cli_offset = cli_naming.get("idx_padding"), cli_naming.get("idx_offset")
-    name_prefix  = cli_prefix  if cli_prefix  is not None else _strip_quotes(config.get("naming", "name_prefix",  fallback="{INDEX}"))
-    name         = cli_name    if cli_name    is not None else _strip_quotes(config.get("naming", "name",         fallback=" - {MEDIA_TYPE}"))
+    name_prefix  = cli_prefix  if cli_prefix  is not None else _strip_quotes(config.get("naming", "name_prefix",  fallback="{{INDEX}}"))
+    name         = cli_name    if cli_name    is not None else _strip_quotes(config.get("naming", "name",         fallback=" - {{MEDIA_TYPE}}"))
     name_postfix = cli_postfix if cli_postfix is not None else _strip_quotes(config.get("naming", "name_postfix", fallback=""))
     idx_padding  = cli_padding if cli_padding is not None else config.getint("naming", "idx_padding", fallback=3)
     idx_offset   = cli_offset  if cli_offset  is not None else config.getint("naming", "idx_offset",  fallback=0)
@@ -4189,8 +4196,8 @@ def build_dir_name(config: configparser.ConfigParser, disc_nr: int, mount_point:
 
     # Build variables dict — lazy-evaluate DVD_TITLE only if referenced
     full_template = name_prefix + name + name_postfix
-    needs_dvd_title = "{DVD_TITLE}" in full_template.upper()
-    needs_media_type = "{MEDIA_TYPE}" in full_template.upper()
+    needs_dvd_title = "{{DVD_TITLE}}" in full_template.upper()
+    needs_media_type = "{{MEDIA_TYPE}}" in full_template.upper()
 
     media_type = ""
     if needs_media_type or needs_dvd_title:
@@ -10242,16 +10249,6 @@ def align(rows: Iterable[Recording], days: Iterable[tuple[datetime.date, str]]) 
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
-NAMING_VARS_HELP = """\
-  {INDEX}       — disc index: DISC_NR + idx_offset (default offset 0 → starts at 1)
-                  E.g. --offset 50 → first disc is 051, then 052, ...
-  {DISC_NR}     — raw disc number (1, 2, 3, ...) without padding or offset
-  {MEDIA_TYPE}  — "DVD" or "CD" (auto-detected from disc content)
-  {DVD_TITLE}   — volume name of the disc (lazy: only read when referenced)
-  {FLAVOR}      — batch flavor name ("default", "ripdvd", "ripaudio", "readdvd")
-  {DATE}        — current date as YYYY-MM-DD"""
-
-
 class _NimbieFormatter(argparse.RawDescriptionHelpFormatter):
     """Custom formatter: short options same cyan as long options; command names green in description."""
 
@@ -10290,11 +10287,11 @@ class _HelpfulParser(argparse.ArgumentParser):
 
     HINTS = {
         "--offset":  "  --offset requires a number, e.g.: --offset 50\n"
-                     "  {INDEX} = DISC_NR + offset, where DISC_NR starts at 1.\n"
+                     "  {{INDEX}} = DISC_NR + offset, where DISC_NR starts at 1.\n"
                      "  With --offset 50, numbering starts at 051, 052, 053, ...\n"
                      "  With --offset 209, numbering starts at 210, 211, 212, ...",
         "--padding": "  --padding requires a number, e.g.: --padding 3\n"
-                     "  Controls zero-padding width for {INDEX}: 3 → 001, 4 → 0001",
+                     "  Controls zero-padding width for {{INDEX}}: 3 → 001, 4 → 0001",
     }
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -10321,17 +10318,39 @@ import unittest
 
 class TestExpandNamingVars(unittest.TestCase):
     def test_basic(self) -> None:
-        self.assertEqual(expand_naming_vars("{INDEX}", {"INDEX": "001"}), "001")
+        self.assertEqual(expand_naming_vars("{{INDEX}}", {"INDEX": "001"}), "001")
 
     def test_case_insensitive(self) -> None:
-        self.assertEqual(expand_naming_vars("{index}", {"INDEX": "001"}), "001")
+        self.assertEqual(expand_naming_vars("{{index}}", {"INDEX": "001"}), "001")
 
     def test_multiple(self) -> None:
-        result = expand_naming_vars("{INDEX} - {MEDIA_TYPE}", {"INDEX": "005", "MEDIA_TYPE": "DVD"})
+        result = expand_naming_vars("{{INDEX}} - {{MEDIA_TYPE}}", {"INDEX": "005", "MEDIA_TYPE": "DVD"})
         self.assertEqual(result, "005 - DVD")
 
-    def test_unknown_left_alone(self) -> None:
-        self.assertEqual(expand_naming_vars("{UNKNOWN}", {}), "{UNKNOWN}")
+    def test_any_other_brace_stops_naming_the_form_meant(self) -> None:
+        # until 2.17 the form was one pair of braces, and an unknown name went into the folder's name as it stood
+        import contextlib, io
+        names = {"INDEX": "001", "DATE": "2026-12-24"}
+        for template, meant in (("{" + "INDEX}", "write `{{INDEX}}`"), ("{{$date}} x", "write `{{DATE}}`"),
+                                ("{{NUMBER}}", "the placeholders are {{INDEX}}, {{DATE}}"),
+                                ("a } b", "the placeholders are {{INDEX}}, {{DATE}}"),
+                                ("{{INDEX}", "write `{{INDEX}}`")):
+            said = io.StringIO()
+            with self.assertRaises(Stopped, msg=template), contextlib.redirect_stderr(said):
+                expand_naming_vars(template, names)
+            self.assertIn("ERROR 245 [1]: ", said.getvalue(), template)
+            self.assertIn(f"is no placeholder: {meant}", " ".join(said.getvalue().split()), template)
+
+    def test_a_filled_value_is_not_searched_again(self) -> None:
+        self.assertEqual(expand_naming_vars("{{DVD_TITLE}}", {"DVD_TITLE": "{{INDEX}}", "INDEX": "001"}), "{{INDEX}}")
+
+    def test_every_shown_placeholder_is_filled(self) -> None:
+        # the example config, the help texts and the README show the form the tool reads, and no other
+        shown = generate_example_config() + CONFIG_VARS_HELP + OFFSET_HELP + build_parser().format_help() + "".join(
+            sub.format_help() for sub in subcommand_parsers(build_parser()).values()) + readme_or_skip(self)
+        names = {"INDEX", "DISC_NR", "MEDIA_TYPE", "DVD_TITLE", "FLAVOR", "DATE"}
+        self.assertEqual({m for m in re.findall(r"\{\{(\w+)\}\}", shown)}, names)
+        self.assertEqual(re.findall(r"(?<!\{)\{(?:%s)\}" % "|".join(sorted(names)), shown), [])
 
     def test_no_vars(self) -> None:
         self.assertEqual(expand_naming_vars("plain text", {}), "plain text")
@@ -10652,8 +10671,8 @@ class TestOffsetIndex(unittest.TestCase):
         cp = configparser.ConfigParser()
         cp.read_dict({
             "naming": {
-                "name_prefix": "{INDEX}",
-                "name": " - {MEDIA_TYPE}",
+                "name_prefix": "{{INDEX}}",
+                "name": " - {{MEDIA_TYPE}}",
                 "name_postfix": "",
                 "idx_padding": str(idx_padding),
                 "idx_offset": str(idx_offset),
@@ -10912,8 +10931,8 @@ class TestStripQuotes(unittest.TestCase):
         # _strip_quotes is local to build_dir_name, test indirectly via config
         cp = configparser.ConfigParser()
         cp.read_dict({"naming": {
-            "name_prefix": "{INDEX}",
-            "name": '" - {MEDIA_TYPE}"',  # configparser stores: " - {MEDIA_TYPE}"
+            "name_prefix": "{{INDEX}}",
+            "name": '" - {{MEDIA_TYPE}}"',  # configparser stores: " - {{MEDIA_TYPE}}"
             "name_postfix": "",
             "idx_padding": "3",
             "idx_offset": "0",
@@ -15808,6 +15827,16 @@ rm -f '{s}/mounted'
                 self.assertNotIn("W " + bytes([0, 0, *CMD_LIFT_DISC, 0, 0, 0, 0]).hex(), fakedev_log(s), out5)
             else:
                 self.assertEqual(self._tray_moves(), open_close * 5, out5)
+
+    def test_zc_a_brace_that_is_no_placeholder_stops_before_a_disc_moves(self) -> None:
+        for verb in ("batch", "next"):
+            new_scratch()
+            rc, out = self._main([verb, "--prefix", "{" + "INDEX}"], IdleDev("1100001xx"), real=True)
+            self.assertEqual(rc, 1, f"{verb}: {out}")
+            self.assertIn("ERROR 245 [1]: `{" + "INDEX}` in the folder name", self._flat(out), verb)
+            self.assertIn("write `{{INDEX}}`", self._flat(out), verb)
+            self.assertEqual(self._tray_moves(), [], f"{verb}: {out}")
+            self.assertEqual(os.listdir(os.path.join(scratch(), "out")), [], verb)
 
 
 def _hanging_case(argv: list[str]) -> None:
@@ -24282,6 +24311,22 @@ def cmd_camera(config: configparser.ConfigParser, args: argparse.Namespace) -> i
     return rc
 
 
+# a plain string: an f-string would turn each {{NAME}} into {NAME}
+NAMING_VARS_HELP: Final = """\
+Placeholders in [naming] and in --prefix, --name, --postfix, upper or lower case:
+  DIR_NAME = TARGET_DIR / name_prefix, name and name_postfix joined
+  Defaults:  --prefix "{{INDEX}}" --name " - {{MEDIA_TYPE}}" --postfix ""
+  Example result: "/out/001 - DVD"
+
+  {{INDEX}}       — disc index: DISC_NR + idx_offset (default offset 0 → starts at 1)
+                    E.g. --offset 50 → first disc is 051, then 052, ...
+  {{DISC_NR}}     — raw disc number (1, 2, 3, ...) without padding or offset
+  {{MEDIA_TYPE}}  — "DVD" or "CD" (auto-detected from disc content)
+  {{DVD_TITLE}}   — volume name of the disc (lazy: only read when referenced)
+  {{FLAVOR}}      — batch flavor name ("default", "ripdvd", "ripaudio", "readdvd")
+  {{DATE}}        — current date as YYYY-MM-DD
+  Any other brace stops the run before a disc is moved (ERROR 245)."""
+
 CONFIG_VARS_HELP = f"""\
 Config file locations (searched in order):
 {CONFIG_SEARCH_ORDER_HELP}
@@ -24305,18 +24350,7 @@ Variables in [commands] ($VAR or ${{VAR}} syntax):
   $DISC_NR      — sequential disc number (1, 2, 3, ...)
   $DEVICE       — raw device path (e.g. /dev/disk4), resolved from mount_point
 
-Variables in [naming] ({{VAR}} syntax in --prefix, --name, --postfix):
-  DIR_NAME = TARGET_DIR / {{NAME_PREFIX}}{{NAME}}{{NAME_POSTFIX}}
-  Defaults:  --prefix "{{INDEX}}" --name " - {{MEDIA_TYPE}}" --postfix ""
-  Example result: "/out/001 - DVD"
-
-  {{INDEX}}       — disc index: DISC_NR + idx_offset (default offset 0 → starts at 1)
-                    E.g. --offset 50 → first disc is 051, then 052, ...
-  {{DISC_NR}}     — raw disc number (1, 2, 3, ...) without padding or offset
-  {{MEDIA_TYPE}}  — "DVD" or "CD" (auto-detected from disc content)
-  {{DVD_TITLE}}   — volume name of the disc (lazy: only read when referenced)
-  {{FLAVOR}}      — batch flavor name ("default", "ripdvd", "ripaudio", "readdvd")
-  {{DATE}}        — current date as YYYY-MM-DD"""
+{NAMING_VARS_HELP}"""
 
 
 def cmd_config(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
@@ -24844,26 +24878,26 @@ Flavors select which command from the config file to run:
   (none)      run [commands] on_load_DEFAULT     (optional, allows "next" without flavor)
 
 Per-disc directory naming:
-  DIR_NAME = TARGET_DIR / {NAME_PREFIX}{NAME}{NAME_POSTFIX}
-  Defaults: --prefix "{INDEX}" --name " - {MEDIA_TYPE}" --postfix ""
+  DIR_NAME = TARGET_DIR / name_prefix, name and name_postfix joined
+  Defaults: --prefix "{{INDEX}}" --name " - {{MEDIA_TYPE}}" --postfix ""
   Example result: "/out/001 - DVD"
 
-  For supported {VARIABLE} placeholders: my-nimbie config --help""")
+  The placeholders: my-nimbie config --help""")
     next_parser.add_argument("flavor", nargs="?", default=None,
                              choices=list(BATCH_FLAVORS.keys()),
                              help="processing flavor (omit to list available or use on_load_DEFAULT)")
     next_parser.add_argument("--target-dir", "-t", metavar="DIR",
                              help="base output directory (overrides [target_dirs] from config)")
     next_parser.add_argument("--prefix", metavar="STR",
-                             help="directory name prefix (default: \"{INDEX}\", overrides [naming] name_prefix)")
+                             help="directory name prefix (default: \"{{INDEX}}\", overrides [naming] name_prefix)")
     next_parser.add_argument("--name", metavar="STR",
-                             help="directory name middle part (default: \" - {MEDIA_TYPE}\", overrides [naming] name)")
+                             help="directory name middle part (default: \" - {{MEDIA_TYPE}}\", overrides [naming] name)")
     next_parser.add_argument("--postfix", metavar="STR",
                              help="directory name postfix (default: \"\", overrides [naming] name_postfix)")
     next_parser.add_argument("--offset", metavar="N", type=int,
                              help=OFFSET_HELP)
     next_parser.add_argument("--padding", metavar="N", type=int,
-                             help="zero-padding width for {INDEX} (default: 3, e.g. 3 → \"001\")")
+                             help="zero-padding width for {{INDEX}} (default: 3, e.g. 3 → \"001\")")
     next_parser.add_argument("--read-limit", metavar="MIN", type=float,
                               help="end a read after MIN minutes standing still in all (<10 MB/min): the disc counts "
                               "as unreadable; a slow steady read is waited out (0 = no limit; "
@@ -24902,11 +24936,11 @@ Flavors select which command from the config file to run:
   (none)      run [commands] on_load_DEFAULT     (optional, allows "batch" without flavor)
 
 Per-disc directory naming:
-  DIR_NAME = TARGET_DIR / {NAME_PREFIX}{NAME}{NAME_POSTFIX}
-  Defaults: --prefix "{INDEX}" --name " - {MEDIA_TYPE}" --postfix ""
+  DIR_NAME = TARGET_DIR / name_prefix, name and name_postfix joined
+  Defaults: --prefix "{{INDEX}}" --name " - {{MEDIA_TYPE}}" --postfix ""
   Example result: "/out/001 - DVD"
 
-  For supported {VARIABLE} placeholders: my-nimbie config --help
+  The placeholders: my-nimbie config --help
 
 Progress is tracked in """ + STATE_DIR_HELP + """/status and can be queried:
   my-nimbie status              from another terminal
@@ -24917,15 +24951,15 @@ Progress is tracked in """ + STATE_DIR_HELP + """/status and can be queried:
     batch_parser.add_argument("--target-dir", "-t", metavar="DIR",
                               help="base output directory (overrides [target_dirs] from config)")
     batch_parser.add_argument("--prefix", metavar="STR",
-                              help="directory name prefix (default: \"{INDEX}\", overrides [naming] name_prefix)")
+                              help="directory name prefix (default: \"{{INDEX}}\", overrides [naming] name_prefix)")
     batch_parser.add_argument("--name", metavar="STR",
-                              help="directory name middle part (default: \" - {MEDIA_TYPE}\", overrides [naming] name)")
+                              help="directory name middle part (default: \" - {{MEDIA_TYPE}}\", overrides [naming] name)")
     batch_parser.add_argument("--postfix", metavar="STR",
                               help="directory name postfix (default: \"\", overrides [naming] name_postfix)")
     batch_parser.add_argument("--offset", metavar="N", type=int,
                               help=OFFSET_HELP)
     batch_parser.add_argument("--padding", metavar="N", type=int,
-                              help="zero-padding width for {INDEX} (default: 3, e.g. 3 → \"001\")")
+                              help="zero-padding width for {{INDEX}} (default: 3, e.g. 3 → \"001\")")
     batch_parser.add_argument("--read-limit", metavar="MIN", type=float,
                               help="end a read after MIN minutes standing still in all (<10 MB/min): the disc counts "
                               "as unreadable; a slow steady read is waited out (0 = no limit; "

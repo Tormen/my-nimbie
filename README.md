@@ -235,11 +235,11 @@ See also the vendor's [Operation manual](#operation-manual-the-vendors).
 | Option | Description |
 |--------|-------------|
 | `-t, --target-dir DIR` | Base output directory (overrides config) |
-| `--prefix STR` | Directory name prefix (default: `{INDEX}`) |
-| `--name STR` | Directory name middle part (default: `" - {MEDIA_TYPE}"`) |
+| `--prefix STR` | Directory name prefix (default: `{{INDEX}}`) |
+| `--name STR` | Directory name middle part (default: `" - {{MEDIA_TYPE}}"`) |
 | `--postfix STR` | Directory name postfix (default: empty) |
 | `--offset N` | The first disc is N+1: `--offset 205` reads #206 first |
-| `--padding N` | Zero-padding width for `{INDEX}` (default: 3) |
+| `--padding N` | Zero-padding width for `{{INDEX}}` (default: 3) |
 | `--pause-on-err` | On command error, keep disc in drive, wait for user action |
 | `--use-loaded` | Process a disc already in the drive (skip loading from hopper) |
 | `--read-limit MIN` | End a read after MIN minutes standing still in all (<10 MB/min): the disc counts as unreadable; a slow steady read is waited out (0 = no limit; default: `read_limit`, 15, for `readdvd`, no limit for other flavors) |
@@ -350,8 +350,8 @@ Available variables in commands (`$VAR` or `${VAR}` syntax):
 
 ```ini
 [naming]
-    name_prefix = {INDEX}
-    name = " - {MEDIA_TYPE}"
+    name_prefix = {{INDEX}}
+    name = " - {{MEDIA_TYPE}}"
     name_postfix =
     idx_padding = 3
     idx_offset = 0
@@ -403,18 +403,17 @@ makes it (`install -d -m 700 -o <user> <dir>`). `result_file`, `status_json` and
 
 ## Per-Disc Directory Naming
 
-The per-disc subdirectory is assembled as: `{NAME_PREFIX}{NAME}{NAME_POSTFIX}`
-
-Supported `{VARIABLE}` placeholders (case-insensitive):
+The per-disc subdirectory is `name_prefix`, `name` and `name_postfix` joined. The placeholders,
+in upper or lower case; any other brace stops the run before a disc is moved (ERROR 245):
 
 | Variable | Description |
 |----------|-------------|
-| `{INDEX}` | Disc index: `DISC_NR + idx_offset`, zero-padded to `idx_padding` digits |
-| `{DISC_NR}` | Raw disc number (1, 2, 3, ...) without padding or offset |
-| `{MEDIA_TYPE}` | `"DVD"` or `"CD"` (auto-detected from disc content) |
-| `{DVD_TITLE}` | Volume name of the disc (lazy: only read when referenced) |
-| `{FLAVOR}` | Batch flavor name |
-| `{DATE}` | Current date as `YYYY-MM-DD` |
+| `{{INDEX}}` | Disc index: `DISC_NR + idx_offset`, zero-padded to `idx_padding` digits |
+| `{{DISC_NR}}` | Raw disc number (1, 2, 3, ...) without padding or offset |
+| `{{MEDIA_TYPE}}` | `"DVD"` or `"CD"` (auto-detected from disc content) |
+| `{{DVD_TITLE}}` | Volume name of the disc (lazy: only read when referenced) |
+| `{{FLAVOR}}` | Batch flavor name |
+| `{{DATE}}` | Current date as `YYYY-MM-DD` |
 
 ### Examples
 
@@ -423,14 +422,14 @@ Supported `{VARIABLE}` placeholders (case-insensitive):
 my-nimbie batch readdvd
 
 # Named by disc title: "LOTR_DISC_1 (001)", "LOTR_DISC_2 (002)", ...
-my-nimbie batch --prefix "{DVD_TITLE}" --name " ({INDEX})" readdvd
+my-nimbie batch --prefix "{{DVD_TITLE}}" --name " ({{INDEX}})" readdvd
 
 # Continue numbering from a previous batch of 50 discs
 my-nimbie batch --offset 50 readdvd
 # First disc: 051, then 052, 053, ...
 
 # Date-stamped: "2026-03-28_001 - LOTR_DISC_1"
-my-nimbie batch --prefix "{DATE}_{INDEX}" --name " - {DVD_TITLE}" readdvd
+my-nimbie batch --prefix "{{DATE}}_{{INDEX}}" --name " - {{DVD_TITLE}}" readdvd
 ```
 
 ---
