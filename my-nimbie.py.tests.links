@@ -288,6 +288,7 @@ _made_here	TestWriteLists.test_a_list_saved_under_another_name_is_the_users	a li
 write_lists	TestWriteLists.test_answers_in_an_old_list_that_answers_tsv_links_to_stay	the answers file is a link
 write_lists	TestWriteLists.test_without_a_trash_an_old_list_stays_and_is_named	no trash program
 make_answers_file	TestWriteLists.test_a_folder_that_takes_no_file_says_why	a read-only folder
+_list_text	TestWriteLists.test_no_character_of_a_menu_ends_a_line_or_a_cell	U+0085 and U+2028 in a menu
 cmd_catalog	TestCatalog.test_a_run_writes_the_lists_and_says_what_they_hold	two lists, and a copy that is damaged
 _bring_up_to_date	TestCatalog.test_what_nothing_changed_is_not_written_again	a third run writes no file
 _bring_up_to_date	TestCatalog.test_a_recording_keeps_its_row_when_its_copy_goes	its row, its menu read once
@@ -313,4 +314,6 @@ _bring_up_to_date	TestCatalog.test_what_was_read_is_kept_when_a_run_ends_before_
 _bring_up_to_date	TestCatalog.test_a_run_that_found_no_disc_fixes_no_names	a first run in an empty folder, then the form changed
 _bring_up_to_date	TestCatalog.test_answers_alone_keep_the_names_they_go_by	answers typed before the first copy
 _as_on_disk	TestCatalog.test_a_config_it_cannot_work_with_stops_it_at_the_start	keys such as `strasse` beside the same word with a sharp s
+_bring_up_to_date	TestCatalog.test_a_copy_that_is_gone_owes_no_menu	exit 1 at every run for a menu nobody can read any more
+settle	TestCatalog.test_the_config_says_how_long_a_recording_is	min_minutes not handed on
 _install_zsh_completions	TestZshCompletionInstall.test_a_test_run_leaves_the_users_shell_as_it_is	a test run of one copy put its completion over the installed one's

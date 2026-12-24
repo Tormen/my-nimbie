@@ -26149,6 +26149,11 @@ class TestWriteLists(unittest.TestCase):
         self.assertEqual(list(lists_of((self.UNKNOWN, self.COOKING, self.ROW), self.SERIES)),
                          ["quiz-night.tsv", "cooking.tsv", "unknown.tsv"], "in the order of [series], the rest last")
 
+    def test_no_character_of_a_menu_ends_a_line_or_a_cell(self) -> None:
+        # a spreadsheet and a reader in Python end a line at the last three too
+        row = dataclasses.replace(self.ROW, menu="Quiz\tNight\r\nlive\x85from\u2028the\u2029arena")
+        self.assertEqual(self.cells(row)["menu"], "Quiz Night live from the arena")
+
     def test_what_a_cell_shows(self) -> None:
         day = datetime.date(2016, 1, 11)
         files = (HeldFile("/library/a.mkv", (day,), ("S18E46", "S18E47")), HeldFile("/library/b - 3.mkv", (day,), ()))
@@ -26576,6 +26581,23 @@ class TestCatalog(_CopiesTest):
         rc, _, said = self.run_it()
         self.assertEqual((rc, "No menu could be read of #244" in said), (1, True), said)
         self.assertEqual(self.cells("unknown.tsv")["D-244.1"]["note"], "its menu could not be read")
+
+    def test_a_copy_that_is_gone_owes_no_menu(self) -> None:
+        self.copy("243 - DVD")
+        write_fake_tool(self.s, "ffmpeg", "exit 1\n")
+        self.assertEqual(self.run_it()[0], 1)
+        shutil.rmtree(self.folder / "243 - DVD")
+        self.assertEqual(self.run_it()[0], 0, "no run can read it any more")
+        self.assertEqual(self.cells("unknown.tsv")["D-243.1"]["note"], "copy not there; its menu could not be read")
+
+    def test_the_config_says_how_long_a_recording_is(self) -> None:
+        self.copy("243 - DVD", seconds=2700)
+        for minutes, first in (("45.5", "No list: no copy has a recording of 45.5 minutes or more"),
+                               ("45", "quiz-night.tsv  1 recording")):
+            with self.subTest(minutes=minutes):
+                self.set("min_minutes", minutes)
+                rc, out, _ = self.run_it()
+                self.assertEqual((rc, out[0].partition(",")[0]), (0, first))
 
     def test_a_config_it_cannot_work_with_stops_it_at_the_start(self) -> None:
         good = self.conf.read_text()
