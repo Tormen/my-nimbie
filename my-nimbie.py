@@ -11346,8 +11346,7 @@ def _tell_list(name: str, rows: Sequence[Row], width: int) -> None:
     msg(f"{name:<{width}}  {', '.join(filter(None, parts))}")
     for row in rows if verbose else ():
         when = str(row.day or (f"{row.proposed} proposed" if row.proposed else "no day"))
-        cells = (row.recording, _COLUMNS["length"](row), when, _spans(row.episodes), row.menu, _note(row),
-                 _COLUMNS["dir"](row))
+        cells = (row.recording, _COLUMNS["length"](row), when, _spans(row.episodes), row.menu, _note(row))
         msg("\n".join(wrap_kept("  ".join(filter(None, cells)), STOP_WIDTH, "  ", "      ")))
 
 
@@ -26191,16 +26190,16 @@ class TestCatalog(_CopiesTest):
         from unittest import mock
         self.copy("243 - DVD", text="Quiz Night 23.1.17")
         self.copy("244 - DVD")
+        self.copy("245 - DVD", text="Evening")
         self.answer("D-244.1 omit\n")
         rc, out, said = self.run_it()
         with mock.patch(f"{__name__}.verbose", True):
             more = self.run_it()
-        added = [line for line in more[1] if line not in out]
         self.assertEqual((more[0], [line for line in more[1] if line in out], more[2]), (rc, out, said))
-        text = " ".join(" ".join(added).split())
-        self.assertIn(f"D-243.1 0:45:00 2017-01-23 S07E03 Quiz Night 23.1.17 {os.path.realpath(self.folder)}/243 - DVD",
-                      text)
-        self.assertIn("D-244.1 0:45:00 no day Quiz Night you said omit ", text)
+        self.assertEqual([line for line in more[1] if line.startswith("  ")], [
+            "  D-243.1  0:45:00  2017-01-23  S07E03  Quiz Night 23.1.17",
+            "  D-244.1  0:45:00  no day  Quiz Night  you said omit",
+            "  D-245.1  0:45:00  no day  Evening  no show of [series] is in its menu"])
 
     def test_the_first_run_fixes_the_recordings_names(self) -> None:
         self.copy("243 - DVD")
@@ -27611,7 +27610,7 @@ Your answers go into {ANSWERS_FILE} beside the lists, one line each:
 To accept proposals, copy the columns recording and proposed into it.
 
 --dry reads and says the same and writes nothing; -V also names each recording,
-with its day, its episode, its menu's text and its folder.
+with its day, its episode, its menu's text and its note.
 
 Exit 0 done, also when nothing was to do; 1 a menu or an answer could not be
 read, a show could not be looked up or something could not be written; 2 usage;
