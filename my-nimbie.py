@@ -28679,14 +28679,15 @@ recording add up:
   D-042.3  Quiz Night 23.1.17      its show, its day, or both
   D-042.4  S03E07-E08              its episode
   D-042.5  omit                    never encode it
-To accept proposals, copy the columns recording and proposed into it.
+A proposal is a guess, its note says why. To accept some, copy the columns
+recording and proposed into the file.
 
 --ready and --encode do the same first, so an answer typed a moment ago counts,
 and then select what is not encoded yet and not in the library. SERIES is a show
 of [series], by its list or its name; RECORDING ... takes only these, such as
 D-042.2.
 
---dry reads and says the same, writes nothing and starts no encoder; -V also names
+--dry reads and says the same, writes no list and starts no encoder; -V also names
 each recording, with its day, its episode, its menu's text and its note.
 
 Exit 0 done, also when nothing was to do; 1 a menu or an answer could not be

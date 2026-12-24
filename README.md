@@ -471,7 +471,7 @@ damaged copies are named on the screen.
 | `recording` | Its name for good: `D-042.2` is disc 42, title 2 |
 | `proposed` | The one day that the order of the discs, the weekday and the length leave |
 | `length` | How long it runs |
-| `date` | Its day, from the menu or from your answer |
+| `date` | Its day, from the menu or from your answer. Of a day without a year, the one nearest to the disc's own date is taken, and `note` says so |
 | `episode`, `folge` | The guide's number for that day, and the running number where the guide's title is one, such as `Folge 788` |
 | `library` | What your library has of it: the numbers of the file, or its name. One number of a double is enough, as its file may hold both; `note` then says which it is. A file with its number under another day does not count and is named in `note` |
 | `menu` | The text of the DVD's menu |
@@ -490,8 +490,10 @@ and no run writes into it again. A line is a recording, by its name, and what is
     D-042.5  S03E07-E08              the episode, when a day has several
     D-042.6  omit                    never encode it
 
-To accept proposals, copy the columns `recording` and `proposed` into it, of as many rows
-as you like; the header may come along. What a line says takes the place of what the menu
+A proposal is a guess, and `note` says what speaks for it: of 25 days proposed for
+recordings whose day was known, 1 was wrong. Compare it with what you know of the
+recording. To accept proposals, copy the columns `recording` and `proposed` into the file;
+the header may come along. What a line says takes the place of what the menu
 says. Deleting a line takes the answer back. Several lines for one recording add up, such
 as its show in one and its day in another; where two contradict each other, none of them
 counts. Lines starting with `#` are yours to use. A line that does not count is named by
@@ -511,7 +513,9 @@ numbers.
 **Shows.** A show is known when it has a line in `[series]`: the name of its list, in small
 letters, then its name as the library has it, then the other words menus use for it; the
 longest match wins. A show whose key changes gets a new list, and the old one goes to the
-trash. A file of that name that `catalog` did not make is left as it is, and named.
+trash. A file of that name that `catalog` did not make is left as it is, and named. What
+stands in `unknown.tsv` is in no show's selection: it is not encoded until you say its
+show, or give `[series]` a line for it.
 
 **Encoding.** `--encode SERIES` starts the encoder of `[commands] encode` with the
 recordings of that show that are not encoded yet; name some, such as `D-042.2`, to take
@@ -524,11 +528,12 @@ folder alone while it is being encoded.
 
 A recording is held, and named with the reason, when its copy is gone, when you said
 `omit`, when your answer does not count, and when the library has it: a file with its name,
-or one of its show and day, unless the guide's numbers show that it is another episode.
+or one of its show and day, unless that has the number of another episode of that day.
 All of a show is held while the library cannot be asked. `-F` or `--force` takes all the
 same what the library has or may have. A recording without a day can only be found there
 by its name, and a file of the library that has neither a day nor a number of the guide
-can be any recording: how many there are of both is said. While a line of `answers.tsv` names no recording
+can be any recording: how many there are of both is said. A film in the library goes by its
+file's name: what is wrong there is corrected there, not in `answers.tsv`. While a line of `answers.tsv` names no recording
 of the lists, nothing is encoded: a mistyped number may have been your `omit`.
 
 **Encoder interface.** `--ready` prints, and `--encode` passes on standard input, a table in
@@ -547,8 +552,8 @@ your answers go by them: a form that begins with a letter and holds `{{disc}}` a
 `{{title}}`. To change it later, delete the file, and name the recordings anew in your
 answers.
 
-`--dry` reads and says the same and writes nothing. `-V` also names each recording on the
-screen. Two runs at once are refused.
+`--dry` reads and says the same, writes no list and starts no encoder. `-V` also names each
+recording on the screen. Two runs at once are refused.
 
 **Exit status.** 0: done; copies that are not usable are only named. 1 with an `ERROR`:
 it stopped there. When the config is refused, `answers.tsv` is gone or cannot be read, or

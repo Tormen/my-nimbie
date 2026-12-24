@@ -235,7 +235,6 @@ _series_reply	TestKnownEpisodes.test_the_guide_and_what_the_library_holds	an ent
 _series_reply	TestKnownEpisodes.test_a_guide_that_is_not_whole_and_files_of_one_number_on_many_days	a guide of one entry, 400 files numbered S01E01
 _series_reply	TestKnownEpisodes.test_a_reply_cut_short_at_any_line_is_failed	a reply cut at a line's end, exit 0
 _series_reply	TestKnownEpisodes.test_a_reply_that_does_not_hold_together_is_failed	a row lost, another show's reply
-_series_reply	TestKnownEpisodes.test_the_next_free_number_only_when_asked_for	`# result next unavailable`, its reason on stderr
 known_episodes	TestKnownEpisodes.test_a_show_the_library_lacks_says_what_the_command_said	no series of the library is called so: exit 1
 known_episodes	TestKnownEpisodes.test_the_show_is_one_argument_and_no_shell_reads_it	a show with quotes and `$(...)` in its name
 _command_words	TestKnownEpisodes.test_a_command_that_cannot_be_one_stops_naming_its_key	a quote not closed, `{{show}}`
@@ -271,7 +270,7 @@ _Lookup	TestSettle.test_a_number_the_library_has_under_another_day_is_noted_and_
 settle	TestSettle.test_each_show_has_its_proposals_from_its_own_guide	two shows in turn on one disc
 settle	TestSettle.test_a_name_that_is_in_an_episodes_title_speaks_for_its_day	a word that one title of the guide has
 settle	TestSettle.test_a_recording_that_the_menu_does_not_name_says_so	an empty cell, with an answer; a text of no known show
-settle	TestSettle.test_a_disc_that_is_not_there_parts_its_neighbours	two copied discs, 32 missing between them
+settle	TestSettle.test_a_disc_nobody_knows_parts_its_neighbours	two copied discs, 32 missing between them
 _Said	TestSettle.test_a_day_typed_and_an_episode_agree	the day of a proposal and an episode typed below it
 settle	TestSettle.test_a_shows_name_in_an_episodes_title_speaks_for_no_day	the first disc: two names of one show
 _days_said	TestSettle.test_more_than_four_days_are_counted_not_listed	a list of 23 days in one note
