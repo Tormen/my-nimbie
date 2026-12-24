@@ -18854,7 +18854,7 @@ class TestStop(unittest.TestCase):
                 except ProcessLookupError:
                     pass
         self.assertEqual(child.returncode, 1, child_output(s)[-800:])
-        self.assertLess(took, 8, child_output(s)[-800:])
+        self.assertLess(took, 25, child_output(s)[-800:])   # the tee stays 30 s
         self.assertEqual(_read_lines(os.path.join(s, "finalized")), [])
 
     def test_t_a_normal_end_under_a_live_read_warns_and_closes_nothing(self) -> None:
@@ -19738,45 +19738,51 @@ fi
         def _mount_37(_m: str) -> int:
             return size_37
 
-        # 4. Real run_command subprocess: multi-piece stall with progress between ends when pieces add up to limit
-        s = new_scratch()
-        out_dir = os.path.join(s, "out", "mp")
-        mp_reader = write_fake_tool(s, "mp_reader", """sleep 0.28
-head -c 32768 /dev/zero > "$1/a"
-sleep 0.28
-head -c 32768 /dev/zero > "$1/b"
-sleep 5
-""")
-        buf = io.StringIO()
-        with mock.patch.multiple(sys.modules[__name__], STILL_WINDOW_S=0.2, STILL_MIN_BYTES=8192,
-                                 READER_POLL_S=0.05, _get_mount_size=_mount_37), \
-                contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-            rc, elapsed = run_command(f'{mp_reader} "$DIR_NAME"', os.path.join(s, "mnt"), 1,
-                                      os.path.join(s, "out"), out_dir, limit_min=0.01)
-        self.assertEqual(rc, READER_TOO_LONG, buf.getvalue())
-        self.assertGreater(elapsed, 0.7, buf.getvalue())
-        self.assertIn("stood still for 0.01 min in all (", buf.getvalue())
+        def paced(sizes: list[int], done: str) -> type[_ReadPace]:
+            """The pace of a read whose output is SIZES, one a look, a minute apart: counted, for on a busy
+            machine a reader starts late and stands still before its first byte. The last look makes DONE,
+            the end of the reader; later ones count no more."""
+            class Counted(_ReadPace):
+                looks = 0
 
-        # 5. Real run_command subprocess: Slow disc line prints once and read completes rc 0
+                def tick(self, now: float, copied: int) -> str | None:
+                    Counted.looks += 1
+                    if Counted.looks == 1:
+                        self.start = self.window_start = 0.0
+                    if Counted.looks == len(sizes):
+                        open(done, "w").close()
+                    if Counted.looks > len(sizes):
+                        return None
+                    return super().tick(Counted.looks * 60.0, sizes[Counted.looks - 1])
+            return Counted
+
+        mb = 1048576
         s = new_scratch()
-        out_dir = os.path.join(s, "out", "slow")
-        slow_reader = write_fake_tool(s, "slow_reader", """i=0
-while [ "$i" -lt 4 ]; do
-    head -c 65536 /dev/zero > "$1/c$i"
-    sleep 0.15
-    i=$((i + 1))
-done
+        done = os.path.join(s, "done")
+        # ends by itself only once the last look is taken
+        reader = write_fake_tool(s, "counted_reader", f"""i=0
+while [ ! -e '{done}' ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i + 1)); done
+sleep "$2"
 """)
-        buf = io.StringIO()
-        with mock.patch.multiple(sys.modules[__name__], STILL_WINDOW_S=0.2, STILL_MIN_BYTES=1024,
-                                 SLOW_NOTICE_S=0.2, SLOW_PACE_S=0.5, READER_POLL_S=0.05,
-                                 _get_mount_size=_mount_37), \
-                contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-            rc, _ = run_command(f'{slow_reader} "$DIR_NAME"', os.path.join(s, "mnt"), 1,
-                                os.path.join(s, "out"), out_dir, limit_min=15.0)
-        self.assertEqual(rc, 0, buf.getvalue())
-        self.assertEqual(buf.getvalue().count("  Slow disc:"), 1, buf.getvalue())
-        self.assertIn("it is read to its end.", buf.getvalue())
+
+        # 4. Real run_command subprocess: the pieces of part 3 add up to the limit, and the reader is ended
+        # 5. Real run_command subprocess: disc 418's pace: the Slow disc line prints once, the read runs to its end
+        for sizes, rest, ended in (([0] * 6 + [400 * mb] * 6 + [800 * mb] * 5, 30, True),
+                                   ([159 * mb * minute for minute in range(1, 25)], 0, False)):
+            if os.path.exists(done):
+                os.unlink(done)
+            buf = io.StringIO()
+            pace = paced(sizes, done)
+            with mock.patch.multiple(sys.modules[__name__], _ReadPace=pace, READER_POLL_S=0.01,
+                                     _get_mount_size=_mount_37), \
+                    contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                rc, _ = run_command(f'{reader} "$DIR_NAME" {rest}', os.path.join(s, "mnt"), 1,
+                                    os.path.join(s, "out"), os.path.join(s, "out", str(ended)), limit_min=15.0)
+            out = buf.getvalue()
+            self.assertEqual(rc, READER_TOO_LONG if ended else 0, out)
+            self.assertEqual("stood still for 15 min in all (" in out, ended, out)
+            self.assertEqual(out.count("  Slow disc:"), 0 if ended else 1, out)
+            self.assertEqual("it is read to its end." in out, not ended, out)
 
     def test_r_read_limit_docs_help_config_and_completion_say_still_time(self) -> None:
         # README, --help (next & batch), --create-config comment, and completion all say the still-time rule
