@@ -201,13 +201,13 @@ See also the vendor's [Operation manual](#operation-manual-the-vendors).
 | `eject [go]` | Plain: prints the plan, moves nothing. `go`: the disc in the drive (or on the open tray) to the front (accept) bin, a result line UNVERIFIED (#N from the run's recorded stop D or T, else `#?`); successful, with its recorded folder, when the run's READ-OK line names #N |
 | `reject [go]` | Plain: prints the plan, moves nothing. `go`: the disc in the drive (or on the open tray) to the lower (reject) bin, the space below the Nimbie, a result line UNVERIFIED (the plan says so too for a disc its READ-OK line names) |
 | `unmount` | Unmount the disc from the optical drive (no USB needed) |
-| `status`, or no command | The running batch or next with, for a batch, how full its bins are; with no run the device state |
+| `status`, or no command | The running batch or next, else the device state; and how full both bins are |
 | `next <flavor>` | Process exactly one disc (same setup as batch, for testing) |
 | `batch <flavor>` | Batch mode: load and read disc after disc until the hopper is empty; a disc it read goes to the front bin, one it cannot read drops below the Nimbie |
 | `accept` | Tell a paused batch/next to accept the current disc if its folder passes the read check (else it is a failed read) |
 | `retry` | Tell a paused batch/next to retry the command |
 | `stop` | Tell a paused batch or next to stop; the disc stays in the drive |
-| `empty [below]` | Tell a running batch that the front bin (plain `empty`) or the space below the Nimbie (`empty below`) was emptied: resets its count to 0, prints old/new count and next pause, and resumes a pause for that full bin |
+| `empty [below]` | Once you emptied the front bin (plain `empty`) or the space below the Nimbie (`empty below`), with or without a batch running: sets its count to 0, prints old/new count and next pause, and resumes a batch paused for that full bin |
 | `cancel` | Cancel a running batch/next (sends SIGINT to the process) |
 | `reset` | Show the device state; bootloader recovery; `--check-gripper`, the marker's last exit |
 | `camera [--seconds N] [-- <command>]` | Film the Nimbie: a still, N seconds, or a command while it runs (see [Filming the Nimbie](#filming-the-nimbie)) |
@@ -244,8 +244,8 @@ See also the vendor's [Operation manual](#operation-manual-the-vendors).
 | `--use-loaded` | Process a disc already in the drive (skip loading from hopper) |
 | `--read-limit MIN` | End a read after MIN minutes standing still in all (<10 MB/min): the disc counts as unreadable; a slow steady read is waited out (0 = no limit; default: `read_limit`, 15, for `readdvd`, no limit for other flavors) |
 | `--max N` | Max discs to process (batch only, 0 = unlimited) |
-| `--front-bin N` | Pause after every N discs until the front bin is emptied (batch only, 0 = never; default: `front_bin_capacity`, 25) |
-| `--lower-bin N` | Pause after every N unreadable discs until the space below the Nimbie is emptied (batch only, 0 = never; default: `lower_bin_capacity`, 15) |
+| `--front-bin N` | The front bin holds N discs: pause once so many lie in it, until it is emptied (batch only, 0 = never; default: `front_bin_capacity`, 30) |
+| `--lower-bin N` | The same for the space below the Nimbie, where unreadable discs drop (batch only, 0 = never; default: `lower_bin_capacity`, 15) |
 | `--stop-after-failures N` | Stop at N unreadable discs in a row, the last one in the drive (batch only, 1 = at the first, 0 = never; default: `stop_after_failures`, 3) |
 
 A flag is taken only as written: `--targ` is refused (rc 2), so a stop's
@@ -362,7 +362,7 @@ Available variables in commands (`$VAR` or `${VAR}` syntax):
 ```ini
 [batch]
     max_discs = 0               # 0 = unlimited
-    front_bin_capacity = 25     # discs the front bin holds: the batch pauses to have it emptied; 0 = never
+    front_bin_capacity = 30     # discs the front bin holds: the batch pauses to have it emptied; 0 = never
     lower_bin_capacity = 15     # the same for the space below the Nimbie, where unreadable discs drop
     stop_after_failures = 3     # unreadable discs in a row at which a batch stops; 0 = never
     read_limit = 15             # minutes a readdvd may stand still in all (<10 MB/min); slow steady reads wait; 0 = no limit
@@ -390,7 +390,9 @@ the log (`-L`) is `$LOG_BASE_DIR/<user>/my-nimbie.log`. What every user shares, 
 there is one machine, lives in `$DATA_BASE_DIR/my-nimbie/` (mode 2770, the group of
 `$DATA_BASE_DIR`; see "Upgrading from 2.3"): `cmd-child.pid`, the running reader's
 pid, `run`, the lock every verb that opens USB or runs `drutil` or `diskutil`
-holds (see "Monitoring"), and `disc-in-mechanism`, the marker (see "Error Recovery"). Both bases
+holds (see "Monitoring"), `disc-in-mechanism`, the marker (see "Error Recovery"), and
+`discs-in-front-bin` and `discs-below-nimbie`, one line for each disc that lies there
+(`my-nimbie empty` removes the file). Both bases
 come from `/LINKS/default/site.conf` (`DATA_BASE_DIR`, `LOG_BASE_DIR`); without it
 they are `/var/db` and `/var/log`. `<user>` is the user my-nimbie runs as.
 A missing `<base>/<user>` stops the run with ERROR 068 and the one root command that
@@ -453,33 +455,35 @@ cat result      # per-disc result log
 The status file contains key=value pairs: `state`, `mode`, `pid`, `flavor`,
 `disc_nr`, `accepted`, `rejected`, `started`, `last_update`, etc.
 
-Beside a batch `my-nimbie` says how full its bins are, an `empty` the batch has not taken
-yet (it takes it once its disc is done) already counted:
+`my-nimbie` alone says how full the bins are, with a run or without:
 
 ```
-  Front bin:   19 of 28 (pauses after 9 more)
+  Front bin:   19 of 30 (pauses after 11 more)
   Below:       0 of 15
 ```
 
+No sensor sees a bin, so my-nimbie counts every disc it drops there: those of a `batch`,
+of `eject go`, `reject go` and `reset --check-gripper`. **The count outlives the run**: a new
+batch, after a crash or a Ctrl-C too, goes on counting where the last one stopped, and only
+`my-nimbie empty` (front bin) or `my-nimbie empty below` (space below the Nimbie) sets it to
+0. So say it each time you emptied one, whether a batch runs or not.
+
 A `batch` without `--max` reads until the hopper is empty, so discs can be added on
 top while it runs: once a disc has dropped and the tray is closed, the reader runs for
-minutes and no wheel turns. After every `front_bin_capacity` discs (25; `--front-bin N`)
-it pauses with nothing in the drive, `PAUSED: the front bin is full`, until the bin is
-emptied: `y` at its terminal (`q` ends the batch), or `my-nimbie empty` (or `my-nimbie
-unpause`) from another one. No sensor sees the bin: the count is this run's, so start
-with an empty bin. If you empty a bin while the batch is running (so one run goes on
-across refills), tell the running batch from another terminal with `my-nimbie empty`
-(front bin) or `my-nimbie empty below` (space below the Nimbie): its count for that bin
-resets to 0 at once (printing the old and new count and after how many more discs the
-next pause comes), and at a pause for that full bin it also resumes the batch.
+minutes and no wheel turns. With `front_bin_capacity` discs in the front bin (30;
+`--front-bin N`) it pauses with nothing in the drive, `PAUSED: the front bin is full`,
+until the bin is emptied: `y` at its terminal (`q` ends the batch), or `my-nimbie empty`
+(or `my-nimbie unpause`) from another one. Each of them sets the count to 0. A bin emptied
+before that is told with `my-nimbie empty` too, while the batch goes on: it prints the old
+and new count and after how many more discs the next pause comes.
 
 **Only discs that were read lie in the front bin.** A `batch` accepts a disc when the reader
 exited 0 and the copy is complete. A disc that does not mount or cannot be read drops below
 the Nimbie, and the batch takes the next one: the result file says `FAILED` with the reason,
 its incomplete folder is renamed to `<folder>.FAILED`, so its number can be read again
-(`--offset <N - 1>`), and the summary names the numbers. It pauses as above after every
-`lower_bin_capacity` of them (15; `--lower-bin N`); `my-nimbie empty below` resets its
-count mid-run or resumes its full-bin pause. If the drive stops recognising a faulty disc
+(`--offset <N - 1>`), and the summary names the numbers. It pauses as above with
+`lower_bin_capacity` of them below the Nimbie (15; `--lower-bin N`), until `my-nimbie empty
+below`. If the drive stops recognising a faulty disc
 after the read (reporting No Media to `drutil`), the batch opens the tray to check bit 3
 (stopping with ERROR 138 if the open tray reads empty), waits, closes the tray again, and
 asks `drutil` again before opening to reject the disc below the Nimbie and continue with
@@ -1641,8 +1645,8 @@ only dropped in.
 - **Reject slot:** there is no bin. The machine stands on four feet, each 4-5 cm high,
   and a rejected disc falls through the air onto the surface below. 18 discs fit, with
   about 2 cm of air left to the underside of the machine (measured by the owner,
-  2026-12-20). It can block earlier, depending on how the discs land: a `batch` pauses after
-  15 to have them taken out. `REJECT` with a held disc put M1-391 there (2026-12-20).
+  2026-12-20). It can block earlier, depending on how the discs land: a `batch` pauses with
+  15 there to have them taken out. `REJECT` with a held disc put M1-391 there (2026-12-20).
 - Neither place has a sensor known to the device: the reject place is air, and for the
   accept place none is known. `AT+S08` ("output bin not attached properly", the vendor
   program's text, meaning on the NB21 unknown) is the only bin-related code seen.

@@ -118,6 +118,12 @@ cmd_next	TestPreserveVideoTsTimes.test_e_batch_and_next_preserve_timestamps_befo
 _main	TestLiveness.test_m_my_nimbie_alone_is_status_beside_a_run_real_case	my-nimbie typed alone during a run printed the help, rc 1, not the status
 cmd_status	TestLiveness.test_m_my_nimbie_alone_is_status_beside_a_run_real_case	status beside a batch with in_front=19 front_holds=28 said nothing of the bins
 run_status	TestLiveness.test_n_my_nimbie_alone_is_status_with_no_run_and_after_a_crash	my-nimbie and my-nimbie status the same, idle and after a crash
-bin_now	TestLiveness.test_o_status_counts_with_an_empty_the_batch_has_not_taken_yet_real_case	empty said 20 -> 0 at 21 accepted, the status file still in_front=20
-BinCount	TestLiveness.test_p_a_full_bin_one_that_never_pauses_and_a_run_without_bins	28 of 28; front_bin_capacity 0; a status file without bin keys; next
-BatchStatus	TestLiveness.test_q_a_disc_dropped_counts_in_its_bin_at_once	the status file said accepted=21 and in_front=20 until the next load
+cmd_status	TestLiveness.test_o_status_shows_both_bins_with_no_batch_running	19 discs lay in the front bin, status without a batch said nothing of them
+bin_text	TestLiveness.test_p_a_full_bin_one_that_never_pauses_and_a_run_of_an_older_version	28 of 28; front_bin_capacity 0; a status file without capacities; next
+bin_now	TestLiveness.test_q_a_count_that_cannot_be_read_is_unknown_and_never_0	a count file that cannot be read is shown as unknown
+cmd_empty	TestFrontBin.test_j_the_count_goes_on_from_batch_to_batch_until_empty_real_case	batches of 14 and 5, then empty said 0 -> 0 (next pause after 9 more), not 19 -> 0 (30 more)
+bins_have_room	TestFrontBin.test_k_without_empty_the_third_batch_pauses_at_the_bins_capacity	19 discs of two batches in the bin, the third batch counted from 0
+bin_clear	TestFrontBin.test_l_empty_between_two_batches_and_the_next_one_starts_at_0	empty with no batch running said nothing changed
+bin_count	TestFrontBin.test_m_a_batch_that_was_killed_or_ended_by_ctrl_c_keeps_its_count	a batch that crashed or got Ctrl-C took its count with it
+bin_emptied	TestFrontBin.test_n_a_batch_started_on_a_full_bin_waits_before_its_first_disc	a batch started on a full bin dropped discs onto it
+bin_in_batch	TestFrontBin.test_o_a_count_that_cannot_be_read_stops_before_the_load	a count that cannot be read, taken for 0, would overfill the bin
