@@ -212,7 +212,7 @@ See also the vendor's [Operation manual](#operation-manual-the-vendors).
 | `cancel` | Cancel a running batch/next (sends SIGINT to the process) |
 | `reset` | Show the device state; bootloader recovery; `--check-gripper`, the marker's last exit |
 | `camera [--seconds N] [-- <command>]` | Film the Nimbie: a still, N seconds, or a command while it runs (see [Filming the Nimbie](#filming-the-nimbie)) |
-| `catalog` | List the recordings on the finished DVD copies, one list for each show (see [Naming Recordings with `catalog`](#naming-recordings-with-catalog)) |
+| `catalog` | List the recordings on the finished DVD copies, one list for each show, and give them to an encoder (see [Naming Recordings with `catalog`](#naming-recordings-with-catalog)) |
 
 ### Global Options
 
@@ -328,6 +328,7 @@ a path it is printed to stdout)
     # on_load_DEFAULT = ripdvd          # synonym for an existing flavor
     on_validate =                        # optional validation command
     get_episode_infos =                  # `catalog`'s lookup, e.g. my-plex --get-episode-infos {{series}}
+    encode =                             # `catalog`'s encoder, e.g. my-handbrake tsv - encode tvDVD
 ```
 
 Available variables in commands (`$VAR` or `${VAR}` syntax):
@@ -347,6 +348,7 @@ Available variables in commands (`$VAR` or `${VAR}` syntax):
     rip_dvd = /Volumes/ext-data/
     rip_audiocd = /Volumes/ext-data/
     read_dvd = /Volumes/ext-data/
+    encoded =                            # where `catalog`'s encoder writes to
 ```
 
 **`[naming]`** -- per-disc subdirectory naming:
@@ -486,7 +488,7 @@ and no run writes into it again. A line is a recording, by its name, and what is
     D-042.3  Quiz Night              the show
     D-042.4  Quiz Night 23.1.17      both
     D-042.5  S03E07-E08              the episode, when a day has several
-    D-042.6  omit                    not wanted
+    D-042.6  omit                    never encode it
 
 To accept proposals, copy the columns `recording` and `proposed` into it, of as many rows
 as you like; the header may come along. What a line says takes the place of what the menu
@@ -511,6 +513,31 @@ letters, then its name as the library has it, then the other words menus use for
 longest match wins. A show whose key changes gets a new list, and the old one goes to the
 trash. A file of that name that `catalog` did not make is left as it is, and named.
 
+**Encoding.** `--encode SERIES` starts the encoder of `[commands] encode` with the
+recordings of that show that are not encoded yet; name some, such as `D-042.2`, to take
+only those. `--ready SERIES` prints the same selection and starts nothing. Both bring the
+lists up to date first, so an answer typed a moment ago counts. The encoder names each
+film by the recording and its copy, `[D-042.2] 3f9a21.mkv`, in the folder `[target_dirs]
+encoded`. A day or a number that is still open holds nothing, as the name for good is
+enough to find the film again. To encode one again, move its film away first. Leave a DVD
+folder alone while it is being encoded.
+
+A recording is held, and named with the reason, when its copy is gone, when you said
+`omit`, when your answer does not count, and when the library has it: a file with its name,
+or one of its show and day, unless the guide's numbers show that it is another episode.
+All of a show is held while the library cannot be asked. `-F` or `--force` takes all the
+same what the library has or may have. A recording without a day can only be found there
+by its name; how many those are is said. While a line of `answers.tsv` names no recording,
+nothing is encoded.
+
+**Encoder interface.** `--ready` prints, and `--encode` passes on standard input, a table in
+UTF-8 with a tab between the columns and a header: `disc title length dir output`. `dir` is
+the absolute folder that holds `VIDEO_TS`, `title` the title in it to encode, `length`,
+`H:MM:SS`, how long that runs, and `output` the absolute path of the film to write, without
+its suffix: `.mkv`, `.mp4`, `.m4v` or `.avi`. Until the film is whole, it has another name,
+such as `<output>.mkv.UNFINISHED`. An encoder also gets the descriptor of a lock that it
+holds until it ends, so a second one is refused.
+
 **What is kept.** `.catalog/discs.json`, beside the copies, holds what was read from each
 disc, so a menu is read once, and a recording keeps its row when you remove its copy.
 Without that file everything is read again, from the copies that are left. It also holds
@@ -526,7 +553,7 @@ screen. Two runs at once are refused.
 it stopped there. When the config is refused, `answers.tsv` is gone or cannot be read, or
 another run is active, the lists stay as they were. 1 without one: an answer, a menu or a
 show's guide could not be read, or a list is not `catalog`'s to write; the rest was done.
-2: usage. 130: interrupted.
+2: usage. 130: interrupted. `--encode` ends with its encoder's status.
 
 ---
 

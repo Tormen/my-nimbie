@@ -677,6 +677,27 @@ _my-nimbie() {
                     _arguments -s : \
                         '--seconds[Film N seconds instead of one still]:seconds:'
                     ;;
+                catalog)
+                    # the form typed, its show behind it, then recordings; what there is, the tool says itself
+                    local -i form=${words[(I)--(ready|encode)]}
+                    local -a ask offered
+                    ask=(my-nimbie ${opt_args[-c]:+-c} ${(Q)opt_args[-c]} ${opt_args[--config]:+--config} ${(Q)opt_args[--config]} catalog --candidates)
+                    if (( ! form )); then
+                        _arguments -s : \
+                            '--ready[Print the rows of a show to encode, as an encoder takes them]' \
+                            '--encode[Start the encoder with the recordings of a show]'
+                    elif [[ $words[CURRENT] == -* ]]; then
+                        _arguments -s : \
+                            '(-F --force)'{-F,--force}'[Also recordings that the library has, or may have]' \
+                            '*:'
+                    elif (( CURRENT == form + 1 )); then
+                        offered=(${(f)"$($ask 2>/dev/null)"})
+                        _describe 'show' offered
+                    else
+                        offered=(${(f)"$($ask ${(Q)words[form+1]} 2>/dev/null)"})
+                        _describe 'recording' offered
+                    fi
+                    ;;
             esac
             ;;
     esac
@@ -896,12 +917,14 @@ DEFAULT_CONFIG = {
         "on_load_read_dvd":    '',
         "on_validate": "",
         "get_episode_infos": "",
+        "encode": "",
     },
     "target_dirs": {
         "default":     "",
         "rip_dvd":     "",
         "rip_audiocd": "",
         "read_dvd":    "",
+        "encoded":     "",
     },
     "naming": {
         "name_prefix": "{{INDEX}}",
@@ -3882,6 +3905,10 @@ def generate_example_config():
     # argument. Empty: the lists are made without episode numbers.
     get_episode_infos =         # default: (empty)
 
+    # For "catalog --encode": the encoder. It gets on its stdin what "catalog --ready" prints
+    # (README, "Encoder interface"), e.g. my-handbrake tsv - encode tvDVD
+    encode =                    # default: (empty)
+
 [target_dirs]
     # Base output directories for each batch flavor.
     # REQUIRED: either set here or pass --target-dir on the command line.
@@ -3897,6 +3924,10 @@ def generate_example_config():
     rip_dvd = /Volumes/ext-data/
     rip_audiocd = /Volumes/ext-data/
     read_dvd = /Volumes/ext-data/
+
+    # The folder that the encoder of "catalog --encode" writes to: a film there, named by its
+    # recording, is encoded already.
+    encoded =                   # default: (empty)
 
 [naming]
     # Per-disc subdirectory naming within TARGET_DIR.
@@ -11484,16 +11515,18 @@ def _held_alone(folder: Path, name: str, busy: str) -> Generator[int]:
         yield held.fileno()
 
 
-def _tell(what: str, why: str) -> None:
-    """WHAT went wrong with a show or an answer, and WHY below it, on stderr."""
-    print("\n".join([*wrap_kept(what, STOP_WIDTH, "", "  "), *wrap_kept(why, STOP_WIDTH, "  why:    ", " " * 10)]),
-          file=sys.stderr)
+def _tell(what: str, why: str, way_on: str = "") -> None:
+    """WHAT went wrong with a show or an answer, WHY below it, and the WAY_ON
+    where it is not plain from that, on stderr."""
+    print("\n".join([*wrap_kept(what, STOP_WIDTH, "", "  "), *wrap_kept(why, STOP_WIDTH, "  why:    ", " " * 10),
+                     *wrap_kept(way_on, STOP_WIDTH, "  way on: ", " " * 10)]), file=sys.stderr)
 
 
-def _look_up(command: str, shows: Collection[Series]) -> dict[str, SeriesReply]:
+def _look_up(command: str, shows: Collection[Series], needed: str) -> dict[str, SeriesReply]:
     """What COMMAND says of each of SHOWS, by their names; it can take seconds
     for each, so that it is asked is said before. A show it says nothing of,
-    and a guide with gaps, is said once."""
+    and a guide with gaps, is said once. Without its reply nothing can be
+    encoded of the show NEEDED, "" for none."""
     if shows:
         _say(f"Asking for the {'guide' if len(shows) == 1 else 'guides'} of {len(shows)} "
              f"{'show' if len(shows) == 1 else 'shows'}")
@@ -11501,7 +11534,10 @@ def _look_up(command: str, shows: Collection[Series]) -> dict[str, SeriesReply]:
     for show in shows:
         reply = replies[show.name] = known_episodes(command, show.name)
         entries = len(reply.guide)
-        if reply.failed:
+        if reply.failed and show.name == needed:
+            _tell(f"{show.name}: nothing of it can be encoded now", reply.failed,
+                  "put that right and run the same command again; -F encodes without asking the library")
+        elif reply.failed:
             _tell(f"{show.name}: no guide and no library files, so no numbers", reply.failed)
         elif reply.state == "partial":
             _say(f"{show.name}: the guide is partial, with {entries} {'entry' if entries == 1 else 'entries'}: no day "
@@ -11560,10 +11596,11 @@ class _Brought:
 
 
 def _bring_up_to_date(config: configparser.ConfigParser, folder: Path, series: Mapping[str, Series],
-                      min_minutes: float) -> _Brought:
+                      min_minutes: float, needed: str = "") -> _Brought:
     """Read what is new among the copies in FOLDER, with the answers, and what
-    the lookups say of SERIES, and write it down there: DISCS_FILE and the
-    lists. No other run does so meanwhile; with --dry nothing is written."""
+    the lookups say of SERIES, that of the show NEEDED above all, and write it
+    down there: DISCS_FILE and the lists. No other run does so meanwhile; with
+    --dry nothing is written."""
     form = config.get("catalog", "recording_tag").strip()
     recording_tag(form, 1, 1)   # refuses a form that names no recording, before anything is read
     command = config.get("commands", "get_episode_infos").strip()
@@ -11582,7 +11619,7 @@ def _bring_up_to_date(config: configparser.ConfigParser, folder: Path, series: M
         text = answers_text(folder / ANSWERS_FILE, kept is not None)
         now = DiscsFile(form, discs)
         answers = read_answers(text, form, series)
-        replies = _look_up(command, series.values()) if command else {}
+        replies = _look_up(command, series.values(), needed) if command else {}
         if series and not command:
             _say("No episode numbers and nothing of the library: [commands] get_episode_infos is not set")
         rows = settle(discs, answers, replies, series, form, min_minutes)
@@ -11598,12 +11635,199 @@ def _bring_up_to_date(config: configparser.ConfigParser, folder: Path, series: M
                     answers.lost, wrong or unread or bool(left))
 
 
-def cmd_catalog(config: configparser.ConfigParser, _args: argparse.Namespace) -> int:
-    """`catalog`: bring the lists beside the finished copies up to date. 1 when
-    a menu or an answer could not be read, a show could not be looked up or a
-    list not be written, the rest being done; else 0."""
+def _show_named(series: Mapping[str, Series], word: str) -> Series:
+    """The show of SERIES that WORD, typed by a person, names; ERROR 265 says which there are."""
+    key = _shows_by_word(series).get(_folded(word))
+    if key is None:
+        there = (f"it has {in_words(series, 'and')}" if series
+                 else "name it there, on a line such as `quiz-night = Quiz Night | quiz night, qn`")
+        err("265", f"the config's [series] has no show `{word}`: {there}", rc=2)
+    return series[key]
+
+
+def _rows_named(brought: _Brought, show: Series, words: Iterable[str]) -> list[Row]:
+    """The rows of SHOW whose recordings WORDS name, or all without a word;
+    ERROR 266 for a word that names none of them."""
+    rows = {row.recording: row for row in brought.rows}
+    wanted: set[str] = set()
+    for word in words:
+        recording = recording_named(brought.form, word)
+        if recording is None:
+            err("266", f"`{word}` names no recording, such as {recording_tag(brought.form, 42, 2)} does", rc=2)
+        if recording not in rows:
+            err("270", f"no list has a recording {recording}", rc=2)
+        its = rows[recording].series
+        if its != show.name:
+            err("271", f"{recording} is of {its or 'no known show'}, not of {show.name}", rc=2)
+        wanted.add(recording)
+    return [row for row in brought.rows if row.series == show.name and (not wanted or row.recording in wanted)]
+
+
+def _encoder_table(rows: Iterable[Row], encoded: Path) -> str:
+    """ROWS as an encoder takes them: a TSV with a header, `dir` the folder that
+    holds VIDEO_TS and `output` the film to write in the folder ENCODED, without
+    its suffix."""
+    lines = [("disc", "title", "length", "dir", "output")]
+    for row in rows:
+        lines.append((str(row.disc), str(row.title), _COLUMNS["length"](row), _COLUMNS["dir"](row),
+                      str(encoded / _encoded_name(row))))
+        if odd := next((cell for cell in lines[-1] if re.search(r"[\t\r\n]", cell)), ""):
+            err("268", f"{odd!r} holds a tab or the end of a line, which no row for an encoder can: rename it")
+    return "".join("\t".join(line) + "\n" for line in lines)
+
+
+def _tell_selection(chosen: Selection, force: bool, command: str) -> None:
+    """How many recordings are to encode, how many are encoded already, and why
+    the others are held, those of one reason counted; with -V each is named. The
+    last line says COMMAND, when an encoder is started. How many of them the
+    library was not found to have for want of a day matters only without FORCE."""
+    count = f"{len(chosen.take)} to encode" if chosen.take else "Nothing to encode"
+    first = ", ".join(filter(None, (
+        "" if command and chosen.take else count,
+        f"{len(chosen.encoded)} encoded already" if chosen.encoded else "",
+        f"{len(chosen.held)} held" if chosen.held else "")))
+    if first:
+        msg(first + (":" if chosen.held else ""))
+    held: dict[str, list[str]] = {}
+    for row, why in chosen.held:
+        held.setdefault(why, []).append(row.recording)
+    for why, names in held.items():
+        who = names[0] if len(names) == 1 else f"{len(names)} recordings"
+        msg("\n".join(wrap_kept(f"{who}  {why}", STOP_WIDTH, "  ", "      ")))
+        if verbose and len(names) > 1:
+            msg("\n".join(wrap_kept(", ".join(names), STOP_WIDTH, "      ", "      ")))
+    if verbose and chosen.encoded:
+        names = ", ".join(row.recording for row in chosen.encoded)
+        msg("\n".join(wrap_kept(f"{names}  encoded already", STOP_WIDTH, "  ", "      ")))
+    for row in chosen.take if verbose else ():
+        _tell_row(row)
+    undated = 0 if force else sum(row.day is None for row in chosen.take)
+    if undated:
+        msg("\n".join(wrap_kept(
+            "1 to encode is without a day: only a file with its name would tell that the library has it" if undated == 1
+            else f"{undated} to encode are without a day: only a file with their name would tell that the library has them",
+            STOP_WIDTH, "", "  ")))
+    if command and chosen.take:
+        msg(f"{count}: {command}")   # not wrapped: a command is one line
+
+
+@dataclasses.dataclass(frozen=True)
+class _Order:
+    """What `--ready` or `--encode` is asked for: the recordings of SHOW that
+    WORDS name, all without a word, FORCE for also those that the library has or
+    may have. ENCODED is the folder their films go to."""
+    show: Series
+    words: tuple[str, ...]
+    force: bool
+    encoded: Path
+
+
+def _to_encode_now(config: configparser.ConfigParser, folder: Path, series: Mapping[str, Series], min_minutes: float,
+                   order: _Order, command: str = "") -> tuple[str, int, int]:
+    """Bring the lists beside the copies in FOLDER up to date, then select what
+    to encode now of ORDER. It is told, with COMMAND, the encoder's, when one is
+    to be started. Gives the encoder's table, "" when the answers forbid any, its
+    number of rows, and the status of a run that starts no encoder."""
+    name, force = order.show.name, order.force
+    brought = _bring_up_to_date(config, folder, series, min_minutes, "" if force else name)
+    rows = _rows_named(brought, order.show, order.words)
+    if brought.lost:
+        _say(f"Nothing is encoded while a line of {ANSWERS_FILE} names no recording: it may say omit of one of these")
+        return "", 0, 1
+    try:
+        there = os.listdir(order.encoded)
+    except OSError as e:
+        err("272", f"{order.encoded} cannot be read: {e.strerror}")
+    chosen = to_encode(rows, there, force)
+    table = _encoder_table(chosen.take, order.encoded)
+    _tell_selection(chosen, force, command)
+    reply = brought.replies.get(name)
+    unasked = not force and (reply is None or bool(reply.failed))
+    return table, len(chosen.take), int(brought.wrong or unasked)
+
+
+def _command_for(config: configparser.ConfigParser, key: str, show: Series, does: str) -> list[str]:
+    """The words of the config's [commands] KEY for SHOW, the command that DOES
+    what `catalog` starts it for; ERROR 267 when there is none to start."""
+    command = config.get("commands", key).strip()
+    argv = _command_words(key, command, {"SERIES": show.name})
+    if not argv or shutil.which(argv[0]) is None:
+        err("267", f"[commands] {key} " + (f"= `{command}`: there is no program `{argv[0]}`" if argv
+                                           else f"is not set: it is the command that {does}"))
+    return argv
+
+
+def _encode(config: configparser.ConfigParser, folder: Path, series: Mapping[str, Series], min_minutes: float,
+            order: _Order) -> int:
+    """`catalog --encode`: start the config's encoder with what is to encode of
+    ORDER, and end with its status. It holds a lock of its own as long as it
+    runs, whatever becomes of this run, so there is only ever one."""
+    argv = _command_for(config, "encode", order.show, "encodes, such as `my-handbrake tsv - encode tvDVD`")
+    with (contextlib.nullcontext() if dry_run
+          else _held_alone(folder, "encode.lock", "an encoder that `my-nimbie catalog --encode` started is at work")) as held:
+        table, count, rc = _to_encode_now(config, folder, series, min_minutes, order, shlex.join(argv))
+        if dry_run:
+            msg("  [DRY-RUN] Nothing was written, no encoder started")
+        if not count or held is None:
+            return rc
+        with tempfile.TemporaryFile("w+", encoding="utf-8", errors="surrogateescape", newline="\n") as rows:
+            rows.write(table)
+            rows.seek(0)
+            sys.stdout.flush()   # what is said here stands before what the encoder says
+            return run_on_terminal(argv, "catalog", "this ends when it has ended", rows, (held,))[0]
+
+
+def _write_table(text: str, table: IO[str]) -> None:
+    """Write TEXT, the encoder's rows, to TABLE, the run's stdout; ERROR 269
+    when whoever reads it is gone, or its disk is full."""
+    try:
+        table.write(text)
+        table.flush()
+    except OSError as e:
+        with open(os.devnull, "wb") as nowhere:
+            os.dup2(nowhere.fileno(), table.fileno())   # what is left of it goes there when Python ends
+        err("269", f"the rows could not be written: {e.strerror}")
+
+
+def _candidates(config: configparser.ConfigParser, series: Mapping[str, Series], word: str) -> None:
+    """What Tab offers behind a form of `catalog`, as zsh's _describe reads it,
+    a value and what it is on a line: the shows, or with WORD, one of them, the
+    recordings in its list as it is now, none when it cannot be read."""
+    offered = [(key, show.name) for key, show in series.items()]
+    if word:
+        key = _shows_by_word(series).get(_folded(word), "")
+        try:
+            path = Path(config.get("target_dirs", "read_dvd").strip()) / f"{key}.tsv"
+            _, columns, *lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, ValueError):
+            return
+        rows = [dict(zip(columns.split("\t"), line.split("\t"))) for line in lines]
+        offered = [(row[_RECORDING], "  ".join((row["length"], row["date"] or "no day", row["menu"]))) for row in rows]
+    for value, what in offered:
+        msg(f"{value.replace(':', chr(92) + ':')}:{what}")
+
+
+def cmd_catalog(config: configparser.ConfigParser, args: argparse.Namespace, table: IO[str]) -> int:
+    """`catalog`: bring the lists beside the finished copies up to date, and with
+    --ready or --encode give an encoder what is to encode, on TABLE or its stdin.
+    1 when a menu or an answer could not be read, a show could not be looked up
+    or a list not be written, the rest being done; else 0, or the encoder's."""
+    series = config_series(config)
+    if args.candidates is not None:
+        _candidates(config, series, args.candidates)
+        return 0
+    if args.force and not (args.ready or args.encode):
+        err("264", "-F goes with --ready or --encode", rc=2)
     folder = _target_folder(config, "read_dvd", "that holds the DVD copies")
-    series, min_minutes = config_series(config), _min_minutes(config)
+    min_minutes = _min_minutes(config)
+    if asked := args.ready or args.encode:
+        order = _Order(_show_named(series, asked[0]), tuple(asked[1:]), args.force,
+                       _target_folder(config, "encoded", "the encoder writes to").absolute())
+        if args.encode:
+            return _encode(config, folder, series, min_minutes, order)
+        rows, _, rc = _to_encode_now(config, folder, series, min_minutes, order)
+        _write_table(rows, table)
+        return rc
     brought = _bring_up_to_date(config, folder, series, min_minutes)
     for name, its in brought.lists.items():
         _tell_list(name, its, max(map(len, brought.lists)))
@@ -26468,8 +26692,9 @@ class _CatalogTest(_CopiesTest):
         os.utime(self.answers, (time.time() - 60, time.time() - 60))
 
     def catalog(self, *argv: str) -> int:
-        """The status of `catalog` with ARGV."""
-        return cmd_catalog(load_config(str(self.conf)), build_parser().parse_args(["catalog", *argv]))
+        """The status of `catalog` with ARGV; the rows it gives an encoder are then in `self.table`."""
+        self.table = io.StringIO()
+        return cmd_catalog(load_config(str(self.conf)), build_parser().parse_args(["catalog", *argv]), self.table)
 
     def run_it(self, *argv: str) -> tuple[int, list[str], str]:
         """`catalog`'s status, its lines, and what it says on stderr as one line."""
@@ -26477,16 +26702,23 @@ class _CatalogTest(_CopiesTest):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(said):
             rc = self.catalog(*argv)
         lines = said.getvalue().splitlines()
-        self.assertLessEqual(max(map(len, [*lines, *out.getvalue().splitlines()])), STOP_WIDTH + len(self.s))
+        self.assertLessEqual(max(map(len, [*lines, *out.getvalue().splitlines()]), default=0), STOP_WIDTH + len(self.s))
         return rc, out.getvalue().splitlines(), " ".join(" ".join(x for x in lines if "Building the" not in x).split())
 
-    def refused(self) -> str:
-        """What `catalog` says that stops at its start, nothing read or made."""
+    def stopped(self, *argv: str) -> str:
+        """What `catalog` says with ARGV that stops it, as one line."""
         said = io.StringIO()
-        with self.assertRaises(Stopped), contextlib.redirect_stderr(said):
-            self.catalog()
-        self.assertEqual((os.listdir(self.folder), calls(self.s)), ([], []))
+        with self.assertRaises(Stopped), contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()):
+            self.catalog(*argv)
+        self.assertEqual(self.table.getvalue(), "")
         return " ".join(said.getvalue().split())
+
+    def refused(self, *argv: str) -> str:
+        """What `catalog` says that stops at its start, nothing read or made."""
+        before = os.listdir(self.folder)
+        said = self.stopped(*argv)
+        self.assertEqual((os.listdir(self.folder), calls(self.s)), (before, []))
+        return said
 
     def cells(self, name: str) -> dict[str, dict[str, str]]:
         """The rows of the list NAME, by recording and column."""
@@ -26820,6 +27052,298 @@ class TestCatalog(_CatalogTest):
             answers = read_answers(typed, "D-{{disc}}.{{title}}", {"quiz-night": Series("Quiz Night")})
             self.assertGreaterEqual(len(answers.by_recording), 4)
             self.assertEqual([a for a in answers.by_recording.values() if a.unreadable], [])
+
+
+class TestCatalogEncode(_CatalogTest):
+    """`catalog --ready` and `--encode`: which recordings an encoder gets, and how."""
+
+    HEAD: Final = "disc\ttitle\tlength\tdir\toutput\n"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.encoded = Path(self.s) / "encoded"
+        self.encoded.mkdir()
+        self.set("encoded", str(self.encoded))
+        self.encoder("exit 3\n")
+
+    def encoder(self, body: str) -> None:
+        """BODY is what the encoder does, once it has kept its rows in S/rows."""
+        tool = write_fake_tool(self.s, "encoder", f"echo \"encoder $*\" >> '{{S}}/calls'\ncat > '{{S}}/rows'\n{body}")
+        self.set("encode", f"{tool} tsv - encode 'a preset'")
+
+    def row(self, disc: int, folder: Path | None = None) -> str:
+        """The line of the table on DISC, whose copy is in FOLDER, else where `copy` made it."""
+        folder = folder or Path(os.path.realpath(self.folder)) / f"{disc} - DVD" / "DVD_VIDEO_RECORDER"
+        copy = {**self.cells("quiz-night.tsv"), **self.lists_of_others()}[f"D-{disc}.1"]["copy"]
+        return f"{disc}\t1\t0:45:00\t{folder}\t{self.encoded}/[D-{disc}.1] {copy}\n"
+
+    def lists_of_others(self) -> dict[str, dict[str, str]]:
+        return self.cells("unknown.tsv") if (self.folder / "unknown.tsv").exists() else {}
+
+    def encodings(self) -> list[str]:
+        return [call for call in calls(self.s) if call.startswith("encoder ")]
+
+    def test_ready_gives_the_rows_and_says_what_is_held(self) -> None:
+        self.reply("Quiz Night", self.GUIDE.replace("# end\t2", "2017-01-16\tS07E02\t-\t/library/quiz/S07E02 - Quiz.mkv\n"
+                                                    "# end\t3"))
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        self.copy("244 - DVD", text="Quiz Night 16.1.17")
+        self.copy("245 - DVD", text="Quiz Night")
+        self.copy("246 - DVD", text="Home video")
+        self.answer("D-245.1 omit\n")
+        rc, out, _ = self.run_it("--ready", "quiz-night")
+        self.assertEqual((rc, out), (0, ["1 to encode, 2 held:",
+                                         "  D-244.1  the library has S07E02: S07E02 - Quiz.mkv",
+                                         "  D-245.1  you said omit"]))
+        self.assertEqual(self.table.getvalue(), self.HEAD + self.row(243))
+        self.assertEqual(self.encodings(), [])
+        self.assertEqual(self.run_it("--ready", "Quiz Night", "-F")[1], ["2 to encode, 1 held:", "  D-245.1  you said omit"])
+        self.assertEqual(self.table.getvalue(), self.HEAD + self.row(243) + self.row(244))
+
+    def test_several_held_for_one_reason_are_counted_and_named_with_verbose(self) -> None:
+        from unittest import mock
+        for disc in (243, 244, 245):
+            self.copy(f"{disc} - DVD")
+        self.answer("D-243.1 omit\nD-244.1 omit\n")
+        undated = "1 to encode is without a day: only a file with its name would tell that the library has it"
+        self.assertEqual(self.run_it("--ready", "quiz-night")[1],
+                         ["1 to encode, 2 held:", "  2 recordings  you said omit", undated])
+        self.assertEqual(self.run_it("--ready", "quiz-night", "-F")[1],
+                         ["1 to encode, 2 held:", "  2 recordings  you said omit"], "with -F the library does not matter")
+        with mock.patch(f"{__name__}.verbose", True):
+            out = self.run_it("--ready", "quiz-night")[1]
+        self.assertEqual([line for line in out if not line.startswith("Config loaded")],
+                         ["1 to encode, 2 held:", "  2 recordings  you said omit", "      D-243.1, D-244.1",
+                          "  D-245.1  0:45:00  no day  Quiz Night  2017-01-23 or a day the guide lacks", undated])
+
+    def test_a_recording_is_encoded_once(self) -> None:
+        for disc in (243, 244):
+            self.copy(f"{disc} - DVD", text="Quiz Night 23.1.17")
+        self.assertEqual(self.run_it("--ready", "quiz-night")[1], ["2 to encode"])
+        film = Path(f"{self.row(243).split(chr(9))[-1].strip()}.mkv")
+        film.with_name(film.name + ".UNFINISHED").touch()
+        self.assertEqual(self.run_it("--ready", "quiz-night")[1], ["2 to encode"])
+        film.touch()
+        self.assertEqual(self.run_it("--ready", "quiz-night")[1], ["1 to encode, 1 encoded already"])
+        self.assertEqual(self.table.getvalue(), self.HEAD + self.row(244))
+        self.assertEqual(self.run_it("--ready", "quiz-night", "D-243.1")[1], ["Nothing to encode, 1 encoded already"])
+        self.assertEqual(self.table.getvalue(), self.HEAD)
+
+    def test_recordings_are_named_as_a_person_types_them(self) -> None:
+        for disc in (43, 44, 45):
+            self.copy(f"0{disc} - DVD", text="Quiz Night 23.1.17")
+        self.copy("046 - DVD", text="Home video")
+        self.assertEqual(self.run_it("--ready", "MO-QUIZ", "d-44.1", "D-043.1", "D-044.1")[0], 0)
+        self.assertEqual([line.split("\t")[0] for line in self.table.getvalue().splitlines()], ["disc", "43", "44"])
+        self.shows("quiz-night = Quiz Night", "cooking = Cooking Duel")
+        for argv, why in ((("quiz",), "ERROR 265 [2]: the config's [series] has no show `quiz`: it has quiz-night and cooking"),
+                          (("unknown",), "ERROR 265 [2]: the config's [series] has no show `unknown`: it has "),
+                          (("cooking", "D-043.1"), "ERROR 271 [2]: D-043.1 is of Quiz Night, not of Cooking Duel"),
+                          (("quiz-night", "D-046.1"), "ERROR 271 [2]: D-046.1 is of no known show, not of Quiz Night"),
+                          (("quiz-night", "D-047.1"), "ERROR 270 [2]: no list has a recording D-047.1"),
+                          (("quiz-night", "omit"), "ERROR 266 [2]: `omit` names no recording, such as D-042.2 does")):
+            with self.subTest(argv=argv):
+                self.assertIn(why, self.stopped("--ready", *argv))
+        self.shows()
+        self.assertIn("ERROR 265 [2]: the config's [series] has no show `quiz-night`: name it there, on a line such as "
+                      "`quiz-night = Quiz Night | quiz night, qn`", self.stopped("--ready", "quiz-night"))
+
+    def test_nothing_of_a_show_is_encoded_while_the_library_cannot_be_asked(self) -> None:
+        self.shows("quiz-night = Quiz Night", "cooking = Cooking Duel")
+        self.copy("243 - DVD", text="Cooking Duel 23.1.17")
+        for form in ("--ready", "--encode"):
+            rc, out, said = self.run_it(form, "cooking")
+            self.assertEqual((rc, out), (1, ["Nothing to encode, 1 held:", "  D-243.1  library not asked"]))
+            self.assertIn(f"Cooking Duel: nothing of it can be encoded now why: {self.s}/bin/guide ended with 1: no show is "
+                          "called 'Cooking Duel' way on: put that right and run the same command again; -F encodes without "
+                          "asking the library", said)
+        self.assertEqual(self.encodings(), [])
+        rc, out, said = self.run_it("--ready", "cooking", "-F")
+        self.assertEqual((rc, out[0]), (0, "1 to encode"))
+        self.assertIn("Cooking Duel: no guide and no library files, so no numbers", said)
+        # one that another show lacks is no matter of this one's
+        self.assertEqual(self.run_it("--ready", "quiz-night")[0], 0)
+        self.set("get_episode_infos", "")
+        self.assertEqual(self.run_it("--ready", "cooking")[:2],
+                         (1, ["Nothing to encode, 1 held:", "  D-243.1  library not asked"]))
+
+    def test_a_line_that_names_no_recording_holds_everything(self) -> None:
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        self.answer("D-243,1 omit\n")
+        for argv in (("--ready", "quiz-night"), ("--encode", "quiz-night", "-F")):
+            rc, out, said = self.run_it(*argv)
+            self.assertEqual((rc, out), (1, []))
+            self.assertIn("answers.tsv line 1 does not count", said)
+            self.assertTrue(said.endswith("Nothing is encoded while a line of answers.tsv names no recording: it may say "
+                                          "omit of one of these"), said)
+        self.assertEqual((self.table.getvalue(), self.encodings()), ("", []))
+
+    def test_what_it_needs_is_checked_before_anything_is_read(self) -> None:
+        self.copy("243 - DVD")
+        for form, key, value, why in (
+                ("--ready", "encoded", "", "ERROR 263 [1]: [target_dirs] encoded = `` is no folder: it names the one the "
+                                           "encoder writes to"),
+                ("--encode", "encoded", f"{self.s}/none", f"[target_dirs] encoded = `{self.s}/none` is no folder"),
+                ("--encode", "encode", "", "ERROR 267 [1]: [commands] encode is not set: it is the command that encodes, "
+                                           "such as `my-handbrake tsv - encode tvDVD`"),
+                ("--encode", "encode", "no-such-tool x", "ERROR 267 [1]: [commands] encode = `no-such-tool x`: there is no "
+                                                         "program `no-such-tool`"),
+                ("--encode", "encode", "encoder {{show}}", "ERROR 245 [1]:")):
+            with self.subTest(form=form, value=value):
+                before = self.conf.read_text()
+                self.set(key, value)
+                self.assertIn(why, self.refused(form, "quiz-night"))
+                self.conf.write_text(before)
+        self.assertIn("ERROR 264 [2]: -F goes with --ready or --encode", self.refused("-F"))
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.catalog("--ready", "quiz-night", "--encode", "quiz-night")
+
+    def test_the_rows_name_the_folder_behind_every_link(self) -> None:
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        away = Path(os.path.realpath(self.s)) / "another disk"
+        (self.folder / "243 - DVD").rename(away)
+        (self.folder / "243 - DVD").symlink_to(away)
+        self.run_it("--ready", "quiz-night")
+        self.assertEqual(self.table.getvalue(), self.HEAD + self.row(243, away / "DVD_VIDEO_RECORDER"))
+        (away / "DVD_VIDEO_RECORDER").rename(away / "a\ttab")
+        self.assertIn("ERROR 268 [1]:", self.stopped("--ready", "quiz-night"))
+
+    def test_stdout_holds_the_rows_alone(self) -> None:
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        log = Path(self.s) / "log"
+        for flags in ((), ("-V",), ("-D", "-L", str(log)), ("--dry",)):
+            with self.subTest(flags=flags):
+                r = self.start(*flags, "catalog", "--ready", "quiz-night")
+                out, said = r.communicate(timeout=60)
+                self.assertEqual((r.returncode, out), (0, self.HEAD + self.row(243)), said)
+                self.assertIn("1 to encode", said)
+                self.assertEqual("Config loaded" in said, flags[:1] in (("-V",), ("-D",)))
+        self.assertIn("1 to encode", log.read_text())
+        self.assertNotIn(self.HEAD, log.read_text())
+        read, write = os.pipe()
+        os.close(read)
+        r = subprocess.run([sys.executable, "-I", "-B", os.path.realpath(__file__), "-c", str(self.conf), "catalog",
+                            "--ready", "quiz-night"], stdout=write, stderr=subprocess.PIPE, text=True, timeout=60,
+                           env=test_env(self.s))
+        os.close(write)
+        self.assertEqual((r.returncode, "ERROR 269 [1]: the rows could not be written: Broken pipe" in r.stderr,
+                          "Traceback" in r.stderr, "ignored" in r.stderr), (1, True, False, False), r.stderr)
+
+    def test_encode_gives_the_encoder_the_rows_and_ends_as_it_does(self) -> None:
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        self.copy("244 - DVD")
+        self.answer("D-244.1 omit\n")
+        rc, out, _ = self.run_it("--encode", "quiz-night")
+        self.assertEqual((rc, out), (3, ["1 held:", "  D-244.1  you said omit",
+                                         f"1 to encode: {self.s}/bin/encoder tsv - encode 'a preset'"]))
+        self.assertEqual(self.encodings(), ["encoder tsv - encode a preset"])
+        self.assertEqual((Path(self.s) / "rows").read_text(), self.HEAD + self.row(243))
+        self.assertEqual(self.table.getvalue(), "", "stdout is the encoder's")
+        self.encoder("")
+        self.assertEqual(self.run_it("--encode", "quiz-night")[:2],
+                         (0, [*out[:2], f"1 to encode: {self.s}/bin/encoder tsv - encode 'a preset'"]))
+
+    def test_without_a_row_no_encoder_is_started(self) -> None:
+        self.copy("243 - DVD")
+        self.answer("D-243.1 omit\n")
+        self.assertEqual(self.run_it("--encode", "quiz-night")[:2], (0, ["Nothing to encode, 1 held:",
+                                                                         "  D-243.1  you said omit"]))
+        self.shows("quiz-night = Quiz Night", "cooking = Cooking Duel")
+        self.reply("Cooking Duel", self.GUIDE.replace("Quiz Night", "Cooking Duel"))
+        self.assertEqual(self.run_it("--encode", "cooking")[:2], (0, ["Nothing to encode"]))
+        self.assertEqual(self.encodings(), [])
+
+    def test_an_answer_typed_a_moment_ago_counts(self) -> None:
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        self.copy("244 - DVD", text="Home video")
+        self.run_it()
+        self.answer("D-243.1 omit\nD-244.1 Quiz Night 16.1.17\n")
+        self.run_it("--encode", "quiz-night")
+        self.assertEqual((Path(self.s) / "rows").read_text(), self.HEAD + self.row(244))
+
+    def test_dry_starts_no_encoder_and_writes_nothing(self) -> None:
+        from unittest import mock
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        with mock.patch(f"{__name__}.dry_run", True):
+            rc, out, _ = self.run_it("--encode", "quiz-night")
+        self.assertEqual((rc, out), (0, [f"1 to encode: {self.s}/bin/encoder tsv - encode 'a preset'",
+                                         "  [DRY-RUN] Nothing was written, no encoder started"]))
+        self.assertEqual((self.encodings(), self.files()), ([], {}))
+
+    def test_ctrl_c_ends_the_encoder_and_then_the_run(self) -> None:
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        self.encoder("echo encoding\necho $$ > '{S}/child'\nexec sleep 30\n")
+        run = self.start("catalog", "--encode", "quiz-night")
+        self.wait_for_child(run)
+        os.killpg(run.pid, signal.SIGINT)
+        out, said = run.communicate(timeout=30)
+        self.assertEqual((run.returncode, "Traceback" in said), (130, False), out + said)
+        self.assertEqual(out, f"1 to encode: {self.s}/bin/encoder tsv - encode 'a preset'\nencoding\n")
+        self.assertIn("catalog: Ctrl-C went to the command; this ends when it has ended", said)
+        self.assertFalse(outlives(self.s), "the encoder")
+
+    def test_one_encoder_at_a_time_also_when_its_run_was_killed(self) -> None:
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        self.encoder("echo $$ > '{S}/child'\nexec > /dev/null 2>&1\nexec sleep 30\n")
+        run = self.start("catalog", "--encode", "quiz-night")
+        try:
+            self.wait_for_child(run)
+            run.kill()
+            run.communicate(timeout=30)
+            said = self.stopped("--encode", "quiz-night")
+            self.assertIn("ERROR 262 [1]: an encoder that `my-nimbie catalog --encode` started is at work in "
+                          f"{self.folder}: wait until it has ended", said)
+            self.assertEqual(self.run_it()[0], 0, "the lists can be made meanwhile")
+        finally:
+            os.kill(int((Path(self.s) / "child").read_text()), signal.SIGKILL)
+        self.encoder("")
+        end = time.monotonic() + 10
+        while time.monotonic() < end:   # until the killed one is gone
+            with contextlib.suppress(Stopped), contextlib.redirect_stderr(io.StringIO()):
+                if self.run_it("--encode", "quiz-night")[0] == 0:
+                    break
+            time.sleep(0.1)
+        else:
+            self.fail("the lock outlived its encoder")
+
+    def wait_for_child(self, run: subprocess.Popen[str]) -> None:
+        """Until the stand-in of RUN has left its number in S/child."""
+        child = Path(self.s) / "child"
+        end = time.monotonic() + 30
+        while not (child.exists() and child.read_text().endswith("\n")) and time.monotonic() < end:
+            self.assertIsNone(run.poll())
+            time.sleep(0.05)
+
+    def test_tab_offers_the_shows_and_their_recordings(self) -> None:
+        self.shows("quiz-night = Quiz Night | mo-quiz", "cooking = Cooking Duel: the final")
+        self.assertEqual(self.run_it("--candidates"), (0, ["quiz-night:Quiz Night", "cooking:Cooking Duel: the final"], ""))
+        self.assertEqual(self.run_it("--candidates", "mo-quiz"), (0, [], ""), "there is no list yet")
+        self.assertEqual(self.run_it("--candidates", "no show"), (0, [], ""))
+        self.assertEqual((os.listdir(self.folder), calls(self.s)), ([], []))
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        self.copy("244 - DVD")
+        self.run_it()
+        before = self.files()
+        self.assertEqual(self.run_it("--candidates", "mo-quiz"),
+                         (0, ["D-243.1:0:45:00  2017-01-23  Quiz Night 23.1.17", "D-244.1:0:45:00  no day  Quiz Night"], ""))
+        self.assertEqual(self.files(), before)
+
+    def test_completion_offers_its_forms(self) -> None:
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as home:
+            with mock.patch.dict(os.environ, {"HOME": home}):
+                _install_zsh_completions()
+            text = _read_text(os.path.join(home, ".zsh", "completions", "_my-nimbie"))
+        case = text[text.index("\n                catalog)\n"):]
+        case = case[:case.index(";;")]
+        for form in ("--ready", "--encode"):
+            self.assertIn(f"'{form}[", case)
+            self.assertIn(f"`{form} ", readme_or_skip(self))
+        self.assertIn("'(-F --force)'{-F,--force}'[", case)
+        self.assertIn(" catalog --candidates", case)
+
+    def test_the_readme_tells_an_encoder_what_it_gets(self) -> None:
+        self.assertIn(f"`{self.HEAD.strip().replace(chr(9), ' ')}`", " ".join(readme_or_skip(self).split()))
 
 
 class TestErrCodes(unittest.TestCase):
@@ -27630,7 +28154,7 @@ Create a template:
 Config sections:
   [nimbie]      device settings (mount_point, usb_vendor_id, ...)
   [commands]    per-flavor commands (on_load_RIP_DVD, on_load_READ_DVD, ...)
-  [target_dirs] output directories   (rip_dvd, rip_audiocd, read_dvd)
+  [target_dirs] output directories   (rip_dvd, rip_audiocd, read_dvd; encoded, for `catalog --encode`)
   [naming]      per-disc name pattern (name_prefix, name, name_postfix)
   [batch]       batch settings        (max_discs, mount_timeout, result_file, ...)
   [camera]      what `camera` films with (video_device, audio_device, video_size, framerate)
@@ -28082,7 +28606,9 @@ A Ctrl-C during `-- <command>` goes to the command; the film ends after it.""")
     _p = sub.add_parser("catalog",
                         formatter_class=_NimbieFormatter,
                         help=argparse.SUPPRESS,
-                        usage="my-nimbie catalog",
+                        usage="my-nimbie catalog\n"
+                              "       my-nimbie catalog --ready SERIES [RECORDING ...] [-F]\n"
+                              "       my-nimbie catalog --encode SERIES [RECORDING ...] [-F]",
                         description=f"""\
 Read the finished DVD copies in [target_dirs] read_dvd and list their recordings,
 one read-only list for each show of [series] beside the copies, such as
@@ -28093,15 +28619,33 @@ recording add up:
   D-042.2  23.1.17                 its day; also 2017-01-23
   D-042.3  Quiz Night 23.1.17      its show, its day, or both
   D-042.4  S03E07-E08              its episode
-  D-042.5  omit                    not wanted: no day is proposed for it
+  D-042.5  omit                    never encode it
 To accept proposals, copy the columns recording and proposed into it.
 
---dry reads and says the same and writes nothing; -V also names each recording,
-with its day, its episode, its menu's text and its note.
+--ready and --encode do the same first, so an answer typed a moment ago counts,
+and then select what is not encoded yet and not in the library. SERIES is a show
+of [series], by its list or its name; RECORDING ... takes only these, such as
+D-042.2.
+
+--dry reads and says the same, writes nothing and starts no encoder; -V also names
+each recording, with its day, its episode, its menu's text and its note.
 
 Exit 0 done, also when nothing was to do; 1 a menu or an answer could not be
 read, a show could not be looked up or something could not be written; 2 usage;
-130 interrupted.""")
+130 interrupted. --encode ends with its encoder's status.
+
+Examples:
+  my-nimbie catalog
+  my-nimbie catalog --ready quiz-night
+  my-nimbie catalog --encode quiz-night D-042.2 -F""")
+    catalog_form = _p.add_mutually_exclusive_group()
+    catalog_form.add_argument("--ready", nargs="+", metavar=("SERIES", "RECORDING"),
+                              help="then print the rows to encode as TSV, all else on stderr")
+    catalog_form.add_argument("--encode", nargs="+", metavar=("SERIES", "RECORDING"),
+                              help="then start [commands] encode with these rows")
+    catalog_form.add_argument("--candidates", nargs="?", const="", help=argparse.SUPPRESS)   # what Tab offers
+    _p.add_argument("-F", "--force", action="store_true",
+                    help="also recordings that the library has, or may have while it cannot be asked")
     _p.epilog = _GLOBAL_EPILOG
 
     reset_parser = sub.add_parser("reset",
@@ -28534,6 +29078,14 @@ def _main() -> None:
         cmd_create_config(getattr(args, "path", None))
         return
 
+    table: IO[str] = sys.stdout
+    if args.command == "catalog" and args.ready:
+        # stdout is for the rows alone: all else goes to stderr, a child's words and the log's copy too
+        sys.stdout.flush()
+        table = open(os.dup(1), "w", encoding="utf-8", errors="surrogateescape", newline="\n")
+        os.dup2(2, 1)
+        sys.stdout = sys.stderr
+
     tests = test_mode()
     site = test_site(tests) if tests else read_site(SITE_CONF)
     set_state_paths(test_state_paths(tests) if tests else state_paths(site, pwd.getpwuid(os.getuid()).pw_name))
@@ -28608,7 +29160,7 @@ def _main() -> None:
 
     # catalog -- no USB, no run lock: it reads the copies and has a lock of its own beside them
     if args.command == "catalog":
-        rc = cmd_catalog(config, args)
+        rc = cmd_catalog(config, args, table)
         if rc:
             sys.exit(rc)
         return
