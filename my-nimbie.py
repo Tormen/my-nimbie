@@ -10386,14 +10386,17 @@ def _the_one(answers: Sequence[Answer]) -> Answer:
 def read_answers(text: str, form: str, series: Mapping[str, Series]) -> Answers:
     """The answers in TEXT, the user's file: a line is a recording, named by
     FORM, and behind blanks or tabs what is right of it (`Answer`). A show of
-    SERIES is its key, its name or one of its words, whole. Empty lines, those
+    SERIES is its key, else its name, else one of its words, whole; of equal
+    words the first show's counts, as in a menu. Empty lines, those
     that start with `#`, a list's header (`recording ...`) copied along and a
     recording with nothing behind it say nothing. A recording with two lines or
     more has no readable answer."""
+    calls = [(key, key) for key in series]
+    calls += [(show.name, key) for key, show in series.items()]
+    calls += [(word, key) for key, show in series.items() for word in show.aliases]
     shows: dict[str, str] = {}
-    for key, show in series.items():
-        for word in (key, show.name, *show.aliases):
-            shows.setdefault(_folded(word), key)   # of equal words the first, as in a menu
+    for word, key in calls:
+        shows.setdefault(_folded(word), key)
     shows.pop("", None)   # no word at all, or signs alone: it would be in every answer without a show
     found: dict[str, list[Answer]] = {}
     lost: list[int] = []
@@ -24102,6 +24105,14 @@ class TestReadAnswers(unittest.TestCase):
         for text in ("Quiz", "Quiz Night Kids", "the Quiz Night 23.1.17", "Mo 23.1.17", "?", "23.1.17 ?"):
             with self.subTest(text=text):
                 self.assertIn("is no show, no day such as 23.1.17", self.one(text).unreadable)
+
+    def test_a_shows_key_or_name_goes_before_another_shows_words(self) -> None:
+        series = {"quiz-night": Series("Quiz Night", ("quiz", "Cooking Duel", "duel")), "quiz": Series("Quiz"),
+                  "food": Series("Cooking Duel", ("duel",))}
+        for text, key in (("quiz", "quiz"), ("Quiz 23.1.17", "quiz"), ("Cooking Duel", "food"), ("duel", "quiz-night")):
+            with self.subTest(text=text):
+                got = read_answers(f"D-042.2 {text}\n", self.FORM, series)
+                self.assertEqual(got.by_recording["D-042.2"].series, key)
 
     def test_the_weekday_in_a_shows_name_is_not_the_days(self) -> None:
         # 2017-01-24 was a Tuesday
