@@ -3089,7 +3089,7 @@ class BatchStatus:
             with open(self.result_file, "a") as f:
                 f.write(line + "\n")
         except OSError as e:
-            dbg(f"Failed to write result file header: {e}")
+            result_not_written(self.result_file, "the line that opens this run", e)
 
     def write_result_trailer(self, state: str) -> None:
         """Write a run-end comment to the result file.
@@ -3104,7 +3104,7 @@ class BatchStatus:
             with open(self.result_file, "a") as f:
                 f.write(line + "\n")
         except OSError as e:
-            dbg(f"Failed to write result file trailer: {e}")
+            result_not_written(self.result_file, "the line that ends this run", e)
 
     def _append_result_file(self, entry: DiscResult) -> None:
         """Append a disc result line to the result file. Skipped in dry-run mode."""
@@ -3113,7 +3113,7 @@ class BatchStatus:
         try:
             append_result_line(self.result_file, entry)
         except OSError as e:
-            dbg(f"Failed to write result file: {e}")
+            result_not_written(self.result_file, f"#{entry['index']} {entry['result']}", e)
 
     def _write_summary(self) -> None:
         """Print detailed summary at end of batch/next."""
@@ -3260,7 +3260,7 @@ class BatchStatus:
 
 def append_result_line(result_file: str, entry: DiscResult) -> None:
     """Append `entry` as one line to `result_file`: the one owner of the result
-    line's format. An OSError reaches the caller, which logs it."""
+    line's format. An OSError reaches the caller, which says it."""
     size_str = _format_size(entry["size"]) if entry["size"] else "n/a"
     cmd_str = BatchStatus.fmt_elapsed(entry["elapsed"])
     total_str = BatchStatus.fmt_elapsed(entry["total_elapsed"])
@@ -3277,6 +3277,13 @@ def append_result_line(result_file: str, entry: DiscResult) -> None:
             f"{fail_str}")
     with open(result_file, "a") as f:
         f.write(line + "\n")
+
+
+def result_not_written(result_file: str, what: str, e: OSError) -> None:
+    """Say that WHAT is missing in RESULT_FILE, the record of what was read: a
+    disc's line lost in silence reads later as a disc never read."""
+    warn(f"{what}: not in the result file, add it by hand:\n"
+         f"           {result_file}: {e.strerror}")
 
 
 # ---------------------------------------------------------------------------
@@ -6846,7 +6853,7 @@ def cmd_load(nimbie: NimbieDevice, config: configparser.ConfigParser, _args: arg
                 try:
                     append_result_line(result_file, entry)
                 except OSError as e:
-                    dbg(f"cmd_load: the result line not written to {result_file}: {e.strerror}")
+                    result_not_written(result_file, "the skipped disc", e)
             msg("  Disc skipped (not read; taken off the tray).")
             return
     check_point("176", Place("D"), "after the load")
@@ -10981,6 +10988,27 @@ class TestTimestampFormat(unittest.TestCase):
         dt = _dt.datetime(2026, 3, 29, 3, 29, 45, 123000)
         ts = dt.strftime("%Y-%m-%d_%H%M.%S.") + f"{dt.microsecond // 1000:03d}"
         self.assertTrue(ts.endswith(".123"), f"Expected .123, got {ts!r}")
+
+
+class TestResultLineNotWritten(unittest.TestCase):
+    """The result file is the record of what was read: a line that cannot be
+    written there was told with -D only."""
+
+    def test_a_each_line_lost_is_a_warning_with_its_reason(self) -> None:
+        import contextlib, io
+        folder = os.path.join(scratch(), "result-is-a-folder")
+        os.makedirs(folder)
+        b = BatchStatus("readdvd", "/Volumes/DVD", "/out", mode="batch", result_file=folder)
+        for write, what in ((b.write_result_header, "the line that opens this run"),
+                            (lambda: b.record_accept(index=501, dir_name="/out/501"), "#501 successful"),
+                            (lambda: b.record_reject(index=502, dir_name="/out/502"), "#502 FAILED"),
+                            (lambda: b.write_result_trailer("finished"), "the line that ends this run")):
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()):
+                write()
+            self.assertEqual(said.getvalue(),
+                             f"  WARNING: {what}: not in the result file, add it by hand:\n"
+                             f"           {folder}: Is a directory\n")
 
 
 class TestStatusJsonCollector(unittest.TestCase):
