@@ -10772,6 +10772,30 @@ def _series_reply(text: str, series: str, ask_next: bool, said: str) -> SeriesRe
 _LOOKUP_SECONDS: Final = 120.0   # it reads what is on this Mac: one that takes longer hangs
 
 
+def _ask(argv: Sequence[str], text: str) -> tuple[int, str, str]:
+    """The exit status, stdout and stderr of the lookup ARGV, whose stdin is
+    TEXT. They go into files: a child it leaves behind would keep a pipe open.
+    When the wait for it ends before it does, by _LOOKUP_SECONDS or a Ctrl-C, it
+    is killed with all it started."""
+    with contextlib.ExitStack() as files:
+        asked, out, said = (files.enter_context(tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace"))
+                            for _ in range(3))
+        asked.write(text)
+        asked.seek(0)
+        # its own session, as run_tool's: a Ctrl-C ends my-nimbie, which says so
+        lookup = subprocess.Popen(argv, stdin=asked, stdout=out, stderr=said, start_new_session=True)
+        try:
+            rc = lookup.wait(_LOOKUP_SECONDS)
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError, PermissionError):   # the second: only a zombie is left
+                os.killpg(lookup.pid, signal.SIGKILL)
+            lookup.wait()
+            raise
+        out.seek(0)
+        said.seek(0)
+        return rc, out.read(), said.read()
+
+
 def known_episodes(command: str, series: str, ask_next: bool = False) -> SeriesReply:
     """What COMMAND, the config's lookup, says of the show SERIES, whose name
     takes the place of `{{series}}`: one argument whatever it holds, as no shell
@@ -10789,17 +10813,15 @@ def known_episodes(command: str, series: str, ask_next: bool = False) -> SeriesR
                         "  It stands in the config's [commands] get_episode_infos.") for word in words]
     dbg(f"known_episodes: {argv}")
     try:
-        # its own session, as run_tool's: a Ctrl-C ends my-nimbie, which says so
-        r = subprocess.run(argv, input="next\t-\t-\t-\t-\n" if ask_next else "", capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=_LOOKUP_SECONDS, start_new_session=True)
+        rc, text, said = _ask(argv, "next\t-\t-\t-\t-\n" if ask_next else "")
     except (OSError, subprocess.TimeoutExpired) as e:
         return SeriesReply(f"{name}: {e}")
-    said = " ".join(r.stderr.split())
-    dbg(f"known_episodes: rc={r.returncode} stdout {len(r.stdout)} characters, stderr={said!r}")
-    if r.returncode != 0:
-        return SeriesReply(f"{name} ended with {r.returncode}" + (f": {said}" if said else ""))
+    said = " ".join(said.split())
+    dbg(f"known_episodes: rc={rc} stdout {len(text)} characters, stderr={said!r}")
+    if rc != 0:
+        return SeriesReply(f"{name} ended with {rc}" + (f": {said}" if said else ""))
     try:
-        return _series_reply(r.stdout, series, ask_next, said)
+        return _series_reply(text, series, ask_next, said)
     except ValueError as e:
         return SeriesReply(f"{name} gave no whole reply: {e}" + (f"; it said: {said}" if said else ""))
 
@@ -12771,6 +12793,19 @@ exec /bin/ps "$@"
     "tee": """exec /usr/bin/tee "$@"
 """,
 }
+
+
+def outlives(s: str) -> bool:
+    """Whether the process whose number a stand-in left in S/child still runs 5 s from now; then it is ended."""
+    pid = int(Path(s, "child").read_text())
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        time.sleep(0.1)
+    os.kill(pid, signal.SIGKILL)
+    return True
 
 
 def write_fake_tool(s: str, name: str, body: str) -> str:
@@ -25281,6 +25316,22 @@ class TestKnownEpisodes(unittest.TestCase):
             self.assertRegex(known_episodes(f"{hangs} {{{{series}}}}", "Quiz Night").failed,
                              r"/hangs: Command .* timed out after 0.2 seconds")
 
+    def test_what_a_command_leaves_running_costs_no_whole_reply(self) -> None:
+        from unittest import mock
+        Path(self.s, "reply").write_text(self.reply("2017-01-23|S18E41|Folge 788|-"))
+        leaves = write_fake_tool(self.s, "leaves", "sleep 30 &\necho $! > '{S}/child'\ncat '{S}/reply'\n")
+        with mock.patch.object(sys.modules[__name__], "_LOOKUP_SECONDS", 3):
+            got = known_episodes(f"{leaves} {{{{series}}}}", "Quiz Night")
+        os.kill(int(Path(self.s, "child").read_text()), signal.SIGKILL)
+        self.assertEqual((got.failed, len(got.guide)), ("", 1))
+
+    def test_a_command_that_hangs_is_ended_with_all_it_started(self) -> None:
+        from unittest import mock
+        hangs = write_fake_tool(self.s, "hangs", "sleep 30 &\necho $! > '{S}/child'\nwait\n")
+        with mock.patch.object(sys.modules[__name__], "_LOOKUP_SECONDS", 1):
+            self.assertIn("timed out after 1 seconds", known_episodes(f"{hangs} {{{{series}}}}", "Quiz Night").failed)
+        self.assertFalse(outlives(self.s))
+
     def test_a_command_that_cannot_be_one_stops_naming_its_key(self) -> None:
         for command, why in (("lookup '{{series}}", "ERROR 253 [1]: [commands] get_episode_infos = `lookup '{{series}}` "
                                                     "is no command: No closing quotation"),
@@ -25995,7 +26046,7 @@ class TestCatalog(_CopiesTest):
 
     def test_a_second_run_is_refused_and_an_interrupted_one_is_made_good(self) -> None:
         self.copy("243 - DVD")
-        write_fake_tool(self.s, "guide", "echo guide >> '{S}/calls'\nexec sleep 30\n")
+        write_fake_tool(self.s, "guide", "echo $$ > '{S}/child'\necho guide >> '{S}/calls'\nexec sleep 30\n")
         first = self.start("catalog")
         try:
             end = time.monotonic() + 30
@@ -26009,6 +26060,7 @@ class TestCatalog(_CopiesTest):
             first.send_signal(signal.SIGINT)
             out, said = first.communicate(timeout=30)
         self.assertEqual((first.returncode, out, "Traceback" in said), (130, "", False), said)
+        self.assertFalse(outlives(self.s), "the lookup")
         self.assertEqual(sorted(self.files()), [".catalog/lock"])
         write_fake_tool(self.s, "guide", "echo guide >> '{S}/calls'\nexit 1\n")
         for argv, rc in ((("catalog",), 1), (("--dry", "catalog"), 1), (("catalog", "quiz-night"), 2)):

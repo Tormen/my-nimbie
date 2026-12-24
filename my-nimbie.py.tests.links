@@ -226,6 +226,8 @@ known_episodes	TestKnownEpisodes.test_the_show_is_one_argument_and_no_shell_read
 known_episodes	TestKnownEpisodes.test_a_command_that_cannot_be_one_stops_naming_its_key	a quote not closed, `{{show}}`
 _LOOKUP_SECONDS	TestKnownEpisodes.test_no_command_and_one_that_does_not_run_or_end_are_failed	a lookup that hangs
 expand_vars	TestKnownEpisodes.test_a_command_that_cannot_be_one_stops_naming_its_key	`{{show}}` in a command, not in a folder's name
+_ask	TestKnownEpisodes.test_what_a_command_leaves_running_costs_no_whole_reply	a whole reply, exit 0 and a child that sleeps on
+_ask	TestKnownEpisodes.test_a_command_that_hangs_is_ended_with_all_it_started	a child of a command that hangs
 settle	TestSettle.test_a_dated_recording_has_its_day_and_its_number	a menu with its day; a title that is no running number
 settle	TestSettle.test_a_day_without_its_year_is_the_one_nearest_to_the_discs	`22.1.` on discs of three years, and on one without a date
 settle	TestSettle.test_a_menu_that_contradicts_itself_gives_no_day_and_says_so	the wrong weekday, with and without the year; a year far from the disc's
@@ -275,3 +277,4 @@ _min_minutes	TestCatalog.test_a_config_it_cannot_work_with_stops_it_at_the_start
 config_series	TestCatalog.test_the_shows_of_the_config	a % and an umlaut in a name, blanks and commas too many
 _catalog_lock	TestCatalog.test_a_second_run_is_refused_and_an_interrupted_one_is_made_good	two runs at once, a Ctrl-C
 _needs_usb	TestCatalog.test_it_needs_no_usb_and_so_no_environment_of_its_own	behind global options, and a file called catalog
+_ask	TestCatalog.test_a_second_run_is_refused_and_an_interrupted_one_is_made_good	a Ctrl-C while it runs
