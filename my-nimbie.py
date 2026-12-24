@@ -10819,30 +10819,24 @@ def _first_named(files: Sequence[HeldFile]) -> str:
 @dataclasses.dataclass(frozen=True)
 class SeriesReply:
     """What the lookup says of one show. FAILED is why it says nothing, else "".
-    STATE is how much of the GUIDE it has; HELD are the library's files. NEXT is
-    the show's next free number when that was asked for, and NO_NEXT why there
-    is none."""
+    STATE is how much of the GUIDE it has; HELD are the library's files."""
     failed: str = ""
     state: Literal["", "complete", "partial", "missing"] = ""
     guide: tuple[Entry, ...] = ()
     held: tuple[HeldFile, ...] = ()
-    next: str = ""
-    no_next: str = ""
 
     def __post_init__(self) -> None:
-        if bool(self.failed) == bool(self.state) or (self.next and self.no_next):
+        if bool(self.failed) == bool(self.state):
             raise ValueError(f"SeriesReply: {self}")
 
 
-def _series_reply(text: str, series: str, ask_next: bool, said: str) -> SeriesReply:
-    """TEXT, what the lookup printed about SERIES, SAID being its stderr.
-    ValueError says why it is no whole reply. Its columns stand between tabs,
-    `-` for unknown: `# guide STATE PATH TITLE`, the rows `date episode title
-    file`, `# end ROWS SERIES`. A row without a file is an entry of the guide,
-    one with a file a part of what the library holds: a file has a row for each
-    span of episodes in it. `# result next STATE EPISODE FOLGE` answers
-    ASK_NEXT."""
-    marks: dict[str, list[list[str]]] = {"# guide": [], "# result": [], "# end": []}
+def _series_reply(text: str, series: str) -> SeriesReply:
+    """TEXT, what the lookup printed about SERIES. ValueError says why it is no
+    whole reply. Its columns stand between tabs, `-` for unknown: `# guide STATE
+    PATH TITLE`, the rows `date episode title file`, `# end ROWS SERIES`. A row
+    without a file is an entry of the guide, one with a file a part of what the
+    library holds: a file has a row for each span of episodes in it."""
+    marks: dict[str, list[list[str]]] = {"# guide": [], "# end": []}
     guide: list[Entry] = []
     held: dict[str, tuple[set[datetime.date], dict[str, None]]] = {}
     rows = 0
@@ -10874,36 +10868,23 @@ def _series_reply(text: str, series: str, ask_next: bool, said: str) -> SeriesRe
     state = "".join(marks["# guide"][0][:1])
     if state not in ("complete", "partial", "missing"):
         raise ValueError(f"`{state}` is no state of a guide")
-    free = no_next = ""
-    if ask_next:
-        found = [result for key, *result in marks["# result"] if key == "next"]
-        if len(found) != 1 or len(found[0]) != 3:
-            raise ValueError("it does not answer `next`")
-        answered, free, _ = found[0]
-        if answered != "next":
-            free, no_next = "", said.removeprefix(f"next: {answered}: ") or answered
-        elif not _EPISODE_SPAN.fullmatch(free):
-            raise ValueError(f"`{free}` is no next episode")
     return SeriesReply("", state, tuple(guide),
-                       tuple(HeldFile(path, tuple(sorted(days)), tuple(there)) for path, (days, there) in held.items()),
-                       free, no_next)
+                       tuple(HeldFile(path, tuple(sorted(days)), tuple(there)) for path, (days, there) in held.items()))
 
 
 _LOOKUP_SECONDS: Final = 120.0   # it reads what is on this Mac: one that takes longer hangs
 
 
-def _ask(argv: Sequence[str], text: str) -> tuple[int, str, str]:
+def _ask(argv: Sequence[str]) -> tuple[int, str, str]:
     """The exit status, stdout and stderr of the lookup ARGV, whose stdin is
-    TEXT. They go into files: a child it leaves behind would keep a pipe open.
+    empty. They go into files: a child it leaves behind would keep a pipe open.
     When the wait for it ends before it does, by _LOOKUP_SECONDS or a Ctrl-C, it
     is killed with all it started."""
     with contextlib.ExitStack() as files:
-        asked, out, said = (files.enter_context(tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace"))
-                            for _ in range(3))
-        asked.write(text)
-        asked.seek(0)
+        out, said = (files.enter_context(tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace"))
+                     for _ in range(2))
         # its own session, as run_tool's: a Ctrl-C ends my-nimbie, which says so
-        lookup = subprocess.Popen(argv, stdin=asked, stdout=out, stderr=said, start_new_session=True)
+        lookup = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=said, start_new_session=True)
         try:
             rc = lookup.wait(_LOOKUP_SECONDS)
         except BaseException:
@@ -10955,19 +10936,19 @@ def run_on_terminal(argv: Sequence[str], who: str, meanwhile: str, stdin: IO[str
         signal.signal(signal.SIGINT, old)
 
 
-def known_episodes(command: str, series: str, ask_next: bool = False) -> SeriesReply:
+def known_episodes(command: str, series: str) -> SeriesReply:
     """What COMMAND, the config's lookup, says of the show SERIES, whose name
     takes the place of `{{series}}`: one argument whatever it holds, as no shell
-    reads it. ASK_NEXT asks for the show's next free number too. No command, one
-    that fails or hangs, and a reply that is not whole make the reply FAILED;
-    a command that cannot be one stops the run (ERROR 253, 245)."""
+    reads it. No command, one that fails or hangs, and a reply that is not whole
+    make the reply FAILED; a command that cannot be one stops the run (ERROR
+    253, 245)."""
     argv = _command_words("get_episode_infos", command, {"SERIES": series})
     if not argv:
         return SeriesReply("[commands] get_episode_infos is not set")
     name = " ".join(word for word in shlex.split(command) if "{{" not in word)
     dbg(f"known_episodes: {shlex.join(argv)}")
     try:
-        rc, text, said = _ask(argv, "next\t-\t-\t-\t-\n" if ask_next else "")
+        rc, text, said = _ask(argv)
     except subprocess.TimeoutExpired:
         return SeriesReply(f"`{shlex.join(argv)}` timed out after {_LOOKUP_SECONDS:g} s")
     except OSError as e:
@@ -10977,7 +10958,7 @@ def known_episodes(command: str, series: str, ask_next: bool = False) -> SeriesR
     if rc != 0:
         return SeriesReply(f"{name} ended with {rc}" + (f": {said}" if said else ""))
     try:
-        return _series_reply(text, series, ask_next, said)
+        return _series_reply(text, series)
     except ValueError as e:
         return SeriesReply(f"{name} gave no whole reply: {e}" + (f"; it said: {said}" if said else ""))
 
@@ -25926,16 +25907,15 @@ class TestKnownEpisodes(unittest.TestCase):
                                     "cat > '{S}/stdin'\ncat '{S}/reply'\ncat '{S}/said' >&2\nread rc < '{S}/rc'\n"
                                     "exit \"$rc\"\n")
 
-    def ask(self, reply: str, said: str = "", rc: int = 0, series: str = "Quiz Night",
-            ask_next: bool = False) -> SeriesReply:
+    def ask(self, reply: str, said: str = "", rc: int = 0, series: str = "Quiz Night") -> SeriesReply:
         for name, text in (("reply", reply), ("said", said), ("rc", f"{rc}\n")):
             Path(self.s, name).write_text(text, encoding="utf-8")
-        return known_episodes(f"{self.tool} --infos {{{{series}}}}", series, ask_next)
+        return known_episodes(f"{self.tool} --infos {{{{series}}}}", series)
 
     @staticmethod
-    def reply(*rows: str, state: str = "complete", results: Sequence[str] = (), series: str = "Quiz Night") -> str:
+    def reply(*rows: str, state: str = "complete", series: str = "Quiz Night") -> str:
         """A whole reply, its columns between bars here."""
-        lines = [f"# guide |{state}|/library/quiz.night/episodes.tsv|-", *rows, *(f"# result |{r}" for r in results),
+        lines = [f"# guide |{state}|/library/quiz.night/episodes.tsv|-", *rows,
                  f"# end |{len(rows)}|{series}"]
         return "".join(line.replace("|", "\t") + "\n" for line in lines)
 
@@ -26017,23 +25997,6 @@ class TestKnownEpisodes(unittest.TestCase):
     def test_a_title_with_another_line_separator_is_one_row(self) -> None:
         got = self.ask(self.reply("1999-09-03|S01E01|The\u2028Extra|-"))
         self.assertEqual([entry.title for entry in got.guide], ["The\u2028Extra"], got.failed)
-
-    def test_the_next_free_number_only_when_asked_for(self) -> None:
-        row, wanted = "2017-01-23|S18E41|Folge 788|-", "next|next|S26E552|-"
-        self.assertEqual(self.ask(self.reply(row, results=[wanted])).next, "")
-        got = self.ask(self.reply(row, results=[wanted]), ask_next=True)
-        self.assertEqual((got.failed, got.next, got.no_next), ("", "S26E552", ""))
-        self.assertEqual(Path(self.s, "stdin").read_text(), "next\t-\t-\t-\t-\n")
-        refused = self.reply(row, results=["next|unavailable|-|-"])
-        for said, why in (("next: unavailable: the list ends in 2016\n", "the list ends in 2016"),
-                          ("", "unavailable")):
-            got = self.ask(refused, said, ask_next=True)
-            self.assertEqual((got.failed, got.next, got.no_next, len(got.guide)), ("", "", why, 1))
-        for results, why in (([], "it does not answer `next`"), ([wanted, wanted], "it does not answer `next`"),
-                             (["next|next|-|-"], "`` is no next episode")):
-            with self.subTest(results=results):
-                self.assertEqual(self.ask(self.reply(row, results=results), ask_next=True),
-                                 SeriesReply(f"{self.tool} --infos gave no whole reply: {why}"))
 
     def test_no_command_and_one_that_does_not_run_or_end_are_failed(self) -> None:
         from unittest import mock
