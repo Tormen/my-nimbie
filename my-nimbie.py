@@ -11219,8 +11219,9 @@ def settle(discs: Mapping[int, Disc], answers: Answers, replies: Mapping[str, Se
                 library = ()
                 notes.append("library not asked")
             if said.series is not None:
-                of_show.setdefault(said.series, []).append(
-                    Recording(recording, disc.number, title, seconds, name, disc.written, said.day))
+                if said.day is not None or not said.omit:   # an omitted one can be another's second copy: it takes no day
+                    of_show.setdefault(said.series, []).append(
+                        Recording(recording, disc.number, title, seconds, name, disc.written, said.day))
                 if said.day is not None:
                     of_day.setdefault((said.series, said.day), []).append(recording)
             rows.append(Row(recording, disc.number, title, seconds, disc.reference, disc.path, said.series, said.day,
@@ -26119,6 +26120,23 @@ class TestSettle(unittest.TestCase):
                 self.assertIsNotNone(row.day)
                 self.assertEqual((row.episodes, row.folge, row.note), ((), (), note))
         self.assertEqual(self.one("Quiz Night 1.6.15", 5400).episodes, ("S06E99", "S06E100"), "in the show's order")
+
+    def test_an_omitted_recording_takes_no_day_from_the_others(self) -> None:
+        # one broadcast recorded once and copied onto a second disc, whose owner omits that copy
+        def proposed(first: str, answers: str) -> list[tuple[datetime.date | None, str]]:
+            names = {240: f"Quiz Night {first}", 241: "Quiz Night", 242: "Quiz Night", 243: "Quiz Night", 244: "Quiz Night 5.2.18"}
+            rows = self.rows({n: Disc(n, Path(f"/copies/{n}/VIDEO_TS"), "3f9a21", None, ((1, 2700),),
+                                      Menu("", (MenuCell(1, name),))) for n, name in names.items()},
+                             answers, {"Quiz Night": self.reply()})
+            return [(rows[f"D-{n}.1"].proposed, rows[f"D-{n}.1"].note) for n in (241, 242, 243)]
+        self.assertEqual([day for day, _ in proposed("15.1.18", "D-242.1 omit\n")],
+                         [self.day("2018-01-22"), None, self.day("2018-01-29")])
+        # what the omitted one holds is not known: a day too many stays open for both, wherever it lies
+        self.assertEqual(proposed("8.1.18", "D-242.1 omit\n"),
+                         [(None, "2018-01-15 or 2018-01-22"), (None, ""), (None, "2018-01-22 or 2018-01-29")])
+        # one whose day is known still orders the others
+        self.assertEqual([day for day, _ in proposed("8.1.18", "D-242.1 22.1.18\n")],
+                         [self.day("2018-01-15"), None, self.day("2018-01-29")])
 
     def test_the_library_has_a_double_already_with_one_half(self) -> None:
         # on most days of two episodes the one file, under the first number, holds both
