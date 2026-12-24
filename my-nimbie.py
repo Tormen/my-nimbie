@@ -10490,7 +10490,8 @@ def _disc_entry(entry: dict[str, Any]) -> Disc:
 def read_discs_file(folder: Path) -> DiscsFile | None:
     """What the last run kept in FOLDER, the copies' own; None before the first
     one. A file that is not whole, or not as `write_discs_file` writes it, is
-    ERROR 250: taken for none, it would cost what only it still knows."""
+    ERROR 250: taken for none, it would cost what only it still knows. One that
+    is out of reach is 254."""
     path = folder / DISCS_FILE
     try:
         raw: Any = json.loads(path.read_text(encoding="utf-8"))
@@ -10500,10 +10501,13 @@ def read_discs_file(folder: Path) -> DiscsFile | None:
             raise ValueError("it holds what my-nimbie does not write")
     except FileNotFoundError:
         return None
-    except (OSError, ValueError, KeyError, TypeError) as e:
+    except OSError as e:
+        err("254", f"{path} cannot be read: {e.strerror}")
+    except (ValueError, KeyError, TypeError, OverflowError) as e:   # the last: `Infinity` for a number
         err("250", f"{path} cannot be read: {type(e).__name__}: {e}\n\n"
                    f"  Put a whole one back, or delete it. Without it every disc is read again from the copies\n"
-                   f"  that are there; the recordings of a copy that is gone lose their rows.")
+                   f"  that are there. Two things go with it: the rows of copies that are gone, and the form of\n"
+                   f"  the recordings' names, which the next run takes anew from the config's recording_tag.")
     return kept
 
 
@@ -24268,14 +24272,23 @@ class TestDiscsFile(unittest.TestCase):
                 self.path.write_bytes(torn)
                 said = self.refused(lambda: read_discs_file(self.folder))
                 self.assertIn(f"ERROR 250 [1]: {self.path} cannot be read: ", said)
-                self.assertIn("or delete it. Without it every disc is read again from the copies that are there; "
-                              "the recordings of a copy that is gone lose their rows.", said)
+                self.assertIn("or delete it. Without it every disc is read again from the copies that are there. Two "
+                              "things go with it: the rows of copies that are gone, and the form of the recordings' "
+                              "names, which the next run takes anew from the config's recording_tag.", said)
                 self.assertEqual(self.path.read_bytes(), torn)
+
+    def test_a_whole_file_out_of_reach_is_not_to_be_deleted(self) -> None:
+        write_discs_file(self.folder, self.KEPT)
+        self.path.chmod(0)
+        said = self.refused(lambda: read_discs_file(self.folder))
+        self.assertIn(f"ERROR 254 [1]: {self.path} cannot be read: Permission denied", said)
+        self.assertNotIn("delete", said)
 
     def test_what_my_nimbie_does_not_write_is_not_taken_for_it(self) -> None:
         write_discs_file(self.folder, self.KEPT)
         whole = self.path.read_text()
         for old, new in (('"number": 243', '"number": "243"'), ('"number": 243', '"number": 9'),
+                         ('"number": 243', '"number": Infinity'),
                          ('"reference": "3f9a21"', '"reference": null'), ('"had_answers": true', '"had_answers": "no"'),
                          ('"written": "2017-02-01"', '"written": "1.2.17"'), ('"titles"', '"title"'),
                          ('"disc_name"', '"more": 1, "disc_name"'), (whole, "[]"), (whole, "null")):
