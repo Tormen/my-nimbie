@@ -10617,7 +10617,7 @@ def read_discs(folder: Path, known: Mapping[int, Disc]) -> dict[int, Disc]:
         _say(line)
     unread = {number: disc.path for number, disc in discs.items() if disc.path is not None and disc.menu is None}
     dbg(f"read_discs: {folder}: {len(copies)} copies, {len(known)} discs known, {len(unread)} menus to read")
-    menus = read_menus(dict.fromkeys(unread.values()))   # two links may lead to one copy
+    menus = read_menus(unread.values())
     failed: list[int] = []
     for number, path in unread.items():
         if menus[path] == Menu("", ()):
