@@ -10548,7 +10548,7 @@ def _read_copy(number: int, folders: Sequence[Path], before: Disc | None) -> Dis
 
 
 def _say(text: str) -> None:
-    """A line about a copy, on stderr, wrapped as a stop is."""
+    """A line about the copies, on stderr, wrapped as a stop is."""
     print("\n".join(wrap_kept(text, STOP_WIDTH, "", "  ")), file=sys.stderr)
 
 
@@ -10557,7 +10557,8 @@ def read_discs(folder: Path, known: Mapping[int, Disc]) -> dict[int, Disc]:
     with the copies in FOLDER, the folders `<number> - DVD` or links to them. A
     copy that cannot be used is named with its reason, and what is known of its
     disc stays, without a path, as it does when the copy is gone. A menu is
-    read once per content, and again as long as nothing could be read in it."""
+    read once per content, and again as long as nothing could be read in it;
+    how many copies can be used is said before that, which takes its time."""
     copies: dict[int, list[Path]] = {}
     try:
         for entry in sorted(folder.iterdir()):
@@ -10566,15 +10567,19 @@ def read_discs(folder: Path, known: Mapping[int, Disc]) -> dict[int, Disc]:
     except OSError as e:
         err("252", f"the copies in {folder} cannot be listed: {e.strerror}")
     discs = {number: dataclasses.replace(disc, path=None) for number, disc in known.items()}
+    about: list[str] = []
     for number, folders in sorted(copies.items()):
         before = known.get(number)
         try:
             disc = discs[number] = _read_copy(number, folders, before)
         except UnusableCopy as e:
-            _say(f"Skipped {number}  {e}")
+            about.append(f"Skipped {number}  {e}")
             continue
         if before is not None and before.reference != disc.reference:
-            _say(f"{number} is another copy than before")
+            about.append(f"{number} is another copy than before")
+    finished = sum(disc.path is not None for disc in discs.values())
+    for line in (f"Reading {finished} finished {'copy' if finished == 1 else 'copies'} in {folder}", *about):
+        _say(line)
     unread = {number: disc.path for number, disc in discs.items() if disc.path is not None and disc.menu is None}
     dbg(f"read_discs: {folder}: {len(copies)} copies, {len(known)} discs known, {len(unread)} menus to read")
     menus = read_menus(dict.fromkeys(unread.values()))   # two links may lead to one copy
@@ -24159,11 +24164,15 @@ class TestReadDiscs(_ReaderTest):
         return Path(os.path.realpath(self.video_ts))
 
     def read(self, known: Mapping[int, Disc] | None = None) -> tuple[dict[int, Disc], list[str]]:
-        """What read_discs gives, and the lines it says."""
+        """What read_discs gives, and the lines it says behind the first, which counts the copies it can use."""
         got: list[dict[int, Disc]] = []
         said = self.quietly(lambda: got.append(read_discs(self.folder, known or {})))
         self.assertEqual(len(got), 1, said)
-        return got[0], [line for line in said.splitlines() if "Building the menu reader" not in line]
+        count = sum(disc.path is not None for disc in got[0].values())
+        first = f"Reading {count} finished {'copy' if count == 1 else 'copies'} in {self.folder}"
+        first = "\n".join(wrap_kept(first, STOP_WIDTH, "", "  ")) + "\n"
+        self.assertEqual(said[:len(first)], first)
+        return got[0], [line for line in said[len(first):].splitlines() if "Building the menu reader" not in line]
 
     def menus_read(self) -> int:
         return sum(c.startswith("ffmpeg ") for c in calls(self.s))
@@ -24177,6 +24186,14 @@ class TestReadDiscs(_ReaderTest):
                                                     Menu("", (MenuCell(1, "Quiz Night"),)))}, []))
         self.assertEqual(self.read(discs), (discs, []))
         self.assertEqual(self.menus_read(), 1)
+
+    def test_the_copies_are_counted_before_their_menus_are_read(self) -> None:
+        self.copy("243 - DVD")
+        self.copy("244 - DVD")
+        self.copy("351 - DVD", zeros=range(50, 100))
+        said = " ".join(self.quietly(lambda: read_discs(self.folder, {})).split())
+        self.assertTrue(said.startswith(f"Reading 2 finished copies in {self.folder} Skipped 351 title 1 ends in "
+                                        f"zeros Building the menu reader "), said)
 
     def test_another_copy_is_named_and_read_anew(self) -> None:
         # disc 469 was read a second time, and the new copy ran 18 seconds less
