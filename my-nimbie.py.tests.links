@@ -254,6 +254,7 @@ _files_named	TestSettle.test_a_file_with_the_recordings_name_is_its_own_in_any_s
 _Lookup	TestSettle.test_what_a_guide_with_gaps_lacks_is_taken_as_typed	a partial and a missing guide; a range with one episode in it, and one over two of its days
 settle	TestSettle.test_a_guide_with_gaps_proposes_nothing_and_notes_the_day	the same days in a complete and a partial guide
 settle	TestSettle.test_a_broadcast_yet_to_come_is_proposed_to_none	the last broadcast is next week, and was yesterday
+_Lookup	TestSettle.test_a_number_the_library_has_under_another_day_is_noted_and_no_more	another day, none, one number on many days, half and whole of a double
 write_lists	TestWriteLists.test_a_list_for_each_show_and_one_for_the_rest	the columns, their order, the modes, the lists' order
 _COLUMNS	TestWriteLists.test_what_a_cell_shows	each column's text; tabs and line ends of a menu
 _spans	TestWriteLists.test_what_a_cell_shows	two in a row, a gap, another season

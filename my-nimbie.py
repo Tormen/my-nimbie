@@ -10874,11 +10874,12 @@ def _season_episode(number: str) -> tuple[int, int]:
 class _Lookup:
     """A whole reply about one show, by day and by number: the guide's STATE,
     its NUMBERS on each day, in order, the TITLE and the DAYS of each number,
-    and the library's files of each day, HELD."""
+    the library's FILES, and those of each day, HELD."""
     state: str
     numbers: dict[datetime.date, tuple[str, ...]]
     title: dict[str, str]
     days: dict[str, tuple[datetime.date, ...]]
+    files: tuple[HeldFile, ...]
     held: dict[datetime.date, tuple[HeldFile, ...]]
 
     @staticmethod
@@ -10898,6 +10899,7 @@ class _Lookup:
                        {day: tuple(sorted(there, key=_season_episode)) for day, there in numbers.items()},
                        {entry.episode: entry.title for entry in reply.guide},
                        {number: tuple(sorted(on)) for number, on in days.items()},
+                       reply.held,
                        {day: tuple(files) for day, files in held.items()})
 
     def lacks(self, typed: Sequence[str]) -> list[str]:
@@ -10948,6 +10950,18 @@ class _Lookup:
         if whole:
             return tuple(file for file in that_day if file in part or file in whole), "the library has that day"
         return tuple(part), f"the library has {in_words(there, 'and')} only" if there else ""
+
+    def elsewhere(self, episodes: Sequence[str]) -> str:
+        """A note on the first file that has one of the numbers EPISODES, of which
+        there is none under the recording's day; "" when no file has one."""
+        found = sorted((file for file in self.files if set(episodes).intersection(file.episodes)),
+                       key=lambda file: file.days or (datetime.date.max,))
+        if not found:
+            return ""
+        first, more = found[0], len(found) - 1
+        numbers = in_words([number for number in episodes if number in first.episodes], "and")
+        return (f"the library has {numbers} {f'under {first.days[0]}' if first.days else 'without a day'}: "
+                f"{Path(first.path).name}" + (f", and {more} {'file' if more == 1 else 'files'} more" if more else ""))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -11059,6 +11073,8 @@ def settle(discs: Mapping[int, Disc], answers: Answers, replies: Mapping[str, Se
                 if said.day is not None and not library:
                     library, note = lookup.library(said.day, episodes)
                     notes.append(note)
+                if not library:
+                    notes.append(lookup.elsewhere(episodes))
             elif said.series is not None:
                 library = ()
                 notes.append("library not asked")
@@ -25472,6 +25488,27 @@ class TestSettle(unittest.TestCase):
         for held in ([first, second, other], [("/library/both.mp4", "2018-02-12", "S07E06 S07E07"), other]):
             self.assertEqual([file.path for file in self.one("Quiz Night 12.2.18", 5093, held=held).library],
                              [path for path, day, _ in held if day == "2018-02-12"])
+
+    def test_a_number_the_library_has_under_another_day_is_noted_and_no_more(self) -> None:
+        other, bare = ("/library/s07/S07E03 - Quiz.mp4", "2018-01-23", "S07E03"), ("/library/x.mkv", "", "S07E02 S07E03")
+        daily = [(f"/library/{40 - day}.mkv", f"2018-03-{day}", "S07E03") for day in (20, 19, 21)]
+        for menu, answer, held, note in (
+                ("Quiz Night 22.1.18", "", [other], "the library has S07E03 under 2018-01-23: S07E03 - Quiz.mp4"),
+                ("Quiz Night 22.1.18", "", [bare], "the library has S07E03 without a day: x.mkv"),
+                ("Quiz Night 22.1.18", "", [bare, *daily],
+                 "the library has S07E03 under 2018-03-19: 21.mkv, and 3 files more"),
+                ("Quiz Night 22.1.18", "", daily[:2], "the library has S07E03 under 2018-03-19: 21.mkv, and 1 file more"),
+                ("Quiz Night", "S00E01", [("/library/p.mkv", "2018-01-01", "S00E01")],
+                 "the library has S00E01 under 2018-01-01: p.mkv"),
+                ("Quiz Night 12.2.18", "S07E06-E07", [("/library/q.mkv", "2018-02-13", "S07E07")],
+                 "the library has S07E07 under 2018-02-13: q.mkv"),
+                ("Quiz Night 12.2.18", "S07E06-E07", [("/library/q.mkv", "2018-02-13", "S07E06 S07E07")],
+                 "the library has S07E06 and S07E07 under 2018-02-13: q.mkv"),
+                ("Quiz Night 22.1.18", "", [other, ("/library/a.mkv", "2018-01-22", "S07E03")], ""),
+                ("Quiz Night 23.1.18", "", [bare], "the guide has no such day")):
+            with self.subTest(menu=menu, answer=answer, held=held):
+                row = self.one(menu, answer=answer, held=held)
+                self.assertEqual((row.note, len(row.library)), (note, int(not note)))
 
     def test_a_file_the_guide_does_not_number_so_stands_for_its_whole_day(self) -> None:
         for numbers in ("S26E466", "S00E41", ""):
