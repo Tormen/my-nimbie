@@ -9677,7 +9677,7 @@ def _check_film(title: Title, film: _Film) -> None:
     if need > have:
         raise UnusableCopy(f"title {title.number} is cut off: it needs {need} sectors, the copy has {have}")
     if all(film.all_zero(part) for part in _tail(title.cells)):
-        raise UnusableCopy(f"title {title.number} ends in zeros")
+        raise UnusableCopy(f"title {title.number} ends in zeros: read the disc again")
 
 
 def read_titles(video_ts: Path) -> tuple[Title, ...]:
@@ -11297,7 +11297,7 @@ def _look_up(command: str, shows: Iterable[Series]) -> dict[str, SeriesReply]:
             _tell(f"{show.name}: no guide and no library files, so no numbers", reply.failed)
         elif reply.state == "partial":
             _say(f"{show.name}: the guide is partial, with {entries} {'entry' if entries == 1 else 'entries'}: no day "
-                 f"is proposed, one it lacks gets no number, and an episode you type is not checked")
+                 f"is proposed, only a day it has gets a number, and an episode you type is not checked")
         elif reply.state == "missing":
             _say(f"{show.name}: the guide is missing: no day gets a number, and an episode you type is not checked")
     return replies
@@ -24166,7 +24166,7 @@ class TestReadTitles(_CopyTest):
     def test_a_title_ending_in_zeros_is_a_read_that_failed(self) -> None:
         # disc 351: the file has its full length, and nothing from some sector on
         self.one_set([(2700, [(0, 99)]), (2700, [(100, 299)])], 300, zeros=range(250, 300))
-        self.assertEqual(self.unusable(), "title 2 ends in zeros")
+        self.assertEqual(self.unusable(), "title 2 ends in zeros: read the disc again")
 
     def test_the_recorders_own_padding_is_no_hole(self) -> None:
         self.one_set([(2700, [(0, 299)])], 300, zeros=range(300 - 29, 300))
@@ -24186,7 +24186,7 @@ class TestReadTitles(_CopyTest):
         _write_disc(self.video_ts, [(1, 1)])
         _write_film(self.video_ts / "VTS_01_1.VOB", 100, zeros=range(88, 100))
         _write_film(self.video_ts / "VTS_01_2.VOB", 20, zeros=range(20))
-        self.assertEqual(self.unusable(), "title 1 ends in zeros")
+        self.assertEqual(self.unusable(), "title 1 ends in zeros: read the disc again")
         _write_film(self.video_ts / "VTS_01_1.VOB", 100, zeros=range(89, 100))
         self.assertEqual(len(read_titles(self.video_ts)), 1)
 
@@ -25087,7 +25087,7 @@ class TestReadDiscs(_CopiesTest):
         self.copy("351 - DVD", zeros=range(50, 100))
         said = " ".join(self.quietly(lambda: read_discs(self.folder, {})).split())
         self.assertTrue(said.startswith(f"Reading 2 finished copies in {self.folder} Skipped 351 title 1 ends in "
-                                        f"zeros Building the menu reader "), said)
+                                        f"zeros: read the disc again Building the menu reader "), said)
 
     def test_another_copy_is_named_and_read_anew(self) -> None:
         # disc 469 was read a second time, and the new copy ran 18 seconds less
@@ -25107,7 +25107,7 @@ class TestReadDiscs(_CopiesTest):
         shutil.rmtree(self.folder / "469 - DVD")
         self.copy("469 - DVD", seconds=2682, zeros=range(50, 100))
         discs, said = self.read(before)
-        self.assertEqual(said, ["Skipped 469  title 1 ends in zeros"])
+        self.assertEqual(said, ["Skipped 469  title 1 ends in zeros: read the disc again"])
         self.assertEqual(discs, {469: dataclasses.replace(before[469], path=None)})
         self.assertEqual(self.read()[0], {}, "a disc never known has no entry")
 
@@ -25987,7 +25987,8 @@ class TestCatalog(_CopiesTest):
         self.assertEqual((rc, out), (0, ["quiz-night.tsv  1 recording, 1 with a day",
                                          "unknown.tsv     1 recording of no known show",
                                          f"Your answers go into {self.answers}"]))
-        self.assertEqual(said, f"Reading 2 finished copies in {self.folder} Skipped 351 title 1 ends in zeros")
+        self.assertEqual(said, f"Reading 2 finished copies in {self.folder} Skipped 351 title 1 ends in zeros: read the "
+                               "disc again")
         row = self.cells("quiz-night.tsv")["D-243.1"]
         self.assertEqual((row["date"], row["episode"], row["folge"]), ("2017-01-23", "S07E03", "Folge 703"))
         self.assertEqual(list(self.cells("unknown.tsv")), ["D-244.1"])
@@ -26062,8 +26063,8 @@ class TestCatalog(_CopiesTest):
         self.assertEqual((rc, out[0]), (1, "quiz-night.tsv  2 recordings, 2 proposed"))
         self.assertEqual(said, " ".join((
             f"Reading 2 finished copies in {self.folder}",
-            "Cooking Duel: the guide is partial, with 1 entry: no day is proposed, one it lacks gets no number, and an "
-            "episode you type is not checked",
+            "Cooking Duel: the guide is partial, with 1 entry: no day is proposed, only a day it has gets a number, and "
+            "an episode you type is not checked",
             "Garden Hour: the guide is missing: no day gets a number, and an episode you type is not checked",
             f"Chess TV: no guide and no library files, so no numbers why: {self.s}/bin/guide ended with 1: no show is "
             "called 'Chess TV'")))
