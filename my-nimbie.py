@@ -5500,7 +5500,7 @@ class NimbieDevice:
             time.sleep(RECHECK_POLL_S)
 
     def _eject(self, nr: int | None, accept: bool, read: bool, settle_s: float = 0.0,
-               placed: bool = False, mount_point: str = "") -> None:
+               placed: bool = False, unmount: Callable[[], None] | None = None) -> None:
         """`eject` (ACCEPT) and `reject` (REJECT) of #NR (None: `#?`), READ
         when #NR was read: the decision table's a-rows a0 and a3-a7 for
         `eject go` (a1 and a2, the marker's, refused before USB), then b1-b6
@@ -5510,7 +5510,9 @@ class NimbieDevice:
         True (a batch/next placed this disc and nothing lifted it since), a
         drive that answers No Media on reject first rechecks via open -> bit 3
         -> wait -> close -> drutil (recheck_no_media), then opens so bit 3
-        decides; on accept it opens directly for bit 3."""
+        decides; on accept it opens directly for bit 3. A disc the drive then
+        sees again may be mounted again: UNMOUNT frees it before that open, or
+        raises, and nothing opens."""
         verb = "eject" if accept else "reject"
         assert read_marker() is None, "a verb that moves meets no marker here (main's refusal, a1 and a2)"
         state = self.read_or_stop(nr)
@@ -5534,10 +5536,8 @@ class NimbieDevice:
                 media = self.recheck_no_media(nr, verb, state)
                 if media:
                     dbg(f"{verb}: drive sees {media} again after tray close; dropping unreadable disc")
-                    if mount_point and mounted(mount_point):
-                        uerr = unmount_disc(mount_point)
-                        if uerr is not None:
-                            warn(f"  Could not unmount {mount_point} before reject: {uerr}")
+                    if unmount is not None:
+                        unmount()
                 else:
                     dbg(f"{verb}: drive still reports No Media after tray close; opening tray to drop below")
             elif not seen:
@@ -5632,13 +5632,14 @@ class NimbieDevice:
         self._eject(nr, True, read, settle_s, placed=placed)
 
     def eject_reject(self, nr: int | None, read: bool, settle_s: float = 0.0,
-                     placed: bool = False, mount_point: str = "") -> None:
+                     placed: bool = False, unmount: Callable[[], None] | None = None) -> None:
         """#NR (None: `#?`) from the drive or the open tray to the lower
         (reject) bin (_eject); READ when #NR was read, PLACED when this run
         placed the disc (so a drive reporting No Media opens, rechecks via
-        close+drutil, and lets bit 3 decide)."""
+        close+drutil, and lets bit 3 decide), UNMOUNT frees it once that
+        recheck shows it again."""
         dbg(f"eject_reject: #{'?' if nr is None else nr}")
-        self._eject(nr, False, read, settle_s, placed=placed, mount_point=mount_point)
+        self._eject(nr, False, read, settle_s, placed=placed, unmount=unmount)
 
 # ---------------------------------------------------------------------------
 # Dry-run stub
@@ -5733,7 +5734,7 @@ class NimbieDeviceDryRun(NimbieDevice):
         self._dry_eject(True)
 
     def eject_reject(self, nr: int | None, read: bool, settle_s: float = 0.0,
-                     placed: bool = False, mount_point: str = "") -> None:
+                     placed: bool = False, unmount: Callable[[], None] | None = None) -> None:
         self._dry_eject(False)
 
 
@@ -6319,15 +6320,19 @@ def drop_unreadable(nimbie: NimbieDevice, status: BatchStatus, nr: int, why: str
                     size: int = 0, elapsed: float = 0.0) -> None:
     """Disc #NR cannot be read (WHY): its folder set aside, the disc dropped below
     the Nimbie and recorded FAILED. While macOS keeps it mounted the run waits
-    before the REJECT (unmount_or_wait); a stop request then stops 227 D, the disc
-    in the closed drive. So the front bin holds only discs that were read, and the
-    batch goes on."""
+    before the REJECT (unmount_or_wait), and again when the drive had lost the disc
+    and sees it once more; a stop request then stops 227 D, the disc in the closed
+    drive. So the front bin holds only discs that were read, and the batch goes on."""
     warn(f"Disc #{nr} cannot be read: {why}")
     folder = set_aside(dir_name)
     total = status.get_disc_total_elapsed()
     p = Place("D", nr, flavor=status.flavor, verb=status.mode, run=status.run, read=False)
-    try:
+
+
+    def free() -> None:
         unmount_or_wait(status, status.mount_point, nr, lambda when: check_point("227", p, when))
+    try:
+        free()
     except Stopped:
         status.record_disc(nr, folder, size, elapsed, rc, "FAILED", total_elapsed=total,
                            fail_reason=f"{why}; not unmounted")
@@ -6335,7 +6340,7 @@ def drop_unreadable(nimbie: NimbieDevice, status: BatchStatus, nr: int, why: str
         raise
     msg(f"  Disc #{nr}: REJECTING (it drops below the Nimbie, the batch goes on)")
     try:
-        nimbie.eject_reject(nr, False, placed=True, mount_point=status.mount_point)
+        nimbie.eject_reject(nr, False, placed=True, unmount=free)
     except BaseException as e:
         st = as_stopped(e)
         status.record_disc(nr, folder, size, elapsed, rc, "FAILED", total_elapsed=total,
@@ -15605,6 +15610,8 @@ class TestHangingDisc(_LoadRun):
         #      dropped as unreadable (until rescue K is built), continues to #458
         #   3. bit 3 = 0 on the open tray -> stops 138 (no reclose, no LIFT)
         #   4. hand-typed `reject go` / `eject go` -> keeps ERROR 136 (no tray move)
+        #   5. as 2, and macOS holds the disc it mounted again -> the drop waits, then goes on
+        #   6. as 5, held on, Ctrl-C -> 227, one FAILED line, the disc in the closed drive
         from unittest import mock
 
         def mount_after_close(media_after_reclose: str = "") -> str:
@@ -15747,6 +15754,45 @@ echo ok > '{S}/out/458 - CD/ok'
             self.assertEqual(rc3, 1, f"{verb}: {out3}")
             self.assertIn(f"ERROR 136 [1]: stopped at {verb}:", self._flat(out3))
             self.assertEqual(self._tray_moves(), [], f"{verb}: {out3}")
+
+        # 5. and 6. v2.17 asked for the unmount once, warned, and opened the tray under the mounted disc
+        opens = """  *" tray eject "*) """
+        drutil = mount_after_close("DVD-ROM").replace(
+            opens, opens + """if [ -e '{S}/mounted' ] && [ "$(cat '{S}/close_n')" = 2 ]; then
+      echo "opened while mounted" >> '{S}/calls'; fi; """)
+        self.assertIn("opened while mounted", drutil)
+        for refused, ended in ((5, 0), (999, 130)):
+            new_scratch()
+            s = scratch()
+            self._drutil(drutil)
+            write_fake_tool(s, "reader", reader_script)
+            write_fake_tool(s, "diskutil", f"""printf '%s\\n' "diskutil $*" >> '{s}/calls'
+if [ "$(cat '{s}/close_n')" = 2 ]; then
+  echo x >> '{s}/refused'
+  if [ "$(wc -l < '{s}/refused')" -le {refused} ]; then echo "Unmount of disk4 failed" >&2; exit 1; fi
+fi
+rm -f '{s}/mounted'
+""")
+
+            def holder(_mount_point: str, stops: bool = ended == 130) -> str:
+                if stops:
+                    os.kill(os.getpid(), signal.SIGINT)
+                return "Finder (pid 88)"
+            with mock.patch.multiple(sys.modules[__name__], open_on=holder, _get_mount_size=mock.Mock(return_value=2),
+                                     _start_status_json_collector=mock.Mock(return_value=None)):
+                rc5, out5 = self._main(["batch", "--offset", "456", "--max", "2"], make_batch_dev(), real=True)
+            self.assertNotIn("opened while mounted", calls(s), out5)
+            self.assertEqual(rc5, ended, out5)
+            self.assertIn("WARNING: macOS keeps #457 mounted", self._flat(out5))
+            lines = [x for x in _read_lines(DEFAULT_RESULT_FILE) if "#457" in x]
+            self.assertEqual(len(lines), 1, lines)
+            self.assertRegex(lines[0], r"#457  FAILED .*the reader exited 255")
+            if ended:
+                self.assertIn("WARNING 227 [130]", out5)
+                self.assertEqual(self._tray_moves(), open_close * 2, out5)
+                self.assertNotIn("W " + bytes([0, 0, *CMD_LIFT_DISC, 0, 0, 0, 0]).hex(), fakedev_log(s), out5)
+            else:
+                self.assertEqual(self._tray_moves(), open_close * 5, out5)
 
 
 def _hanging_case(argv: list[str]) -> None:
