@@ -146,6 +146,7 @@ read_menus	TestReadMenu.test_each_copys_enlarged_picture_is_read_at_the_menus_ow
 _menu_picture	TestReadMenu.test_a_copy_without_a_menu_picture_is_said_and_empty	VIDEO_TS.VOB without a picture
 _joined	TestReadMenu.test_a_name_wrapped_inside_a_word_is_one_again	names broken inside a word
 _joined	TestReadMenu.test_two_pieces_on_one_line_keep_a_blank	one line read as two pieces
+read_menus	TestReadMenu.test_a_menu_that_cannot_be_read_is_said_and_empty_and_the_others_are_read	one copy's menu picture the reader cannot open
 _folded	TestParseName.test_letters_the_reader_mixes_up_still_name_the_show	1 for i, a Cyrillic letter
 _LOOK_ALIKES	TestParseName.test_letters_the_reader_mixes_up_still_name_the_show	1 for i, a Cyrillic letter
 _nearest	TestParseName.test_what_contradicts_itself_is_a_question_and_no_date	a typed year that is not the disc's

@@ -9795,11 +9795,12 @@ def text_reader() -> str:
     return program
 
 
-def read_text(pictures: Sequence[Path]) -> dict[Path, tuple[TextLine, ...]]:
-    """The text in each of PICTURES, line by line, read on this Mac alone. A
-    picture without text has no lines; one that cannot be read is ERROR 244."""
+def read_text(pictures: Sequence[Path]) -> tuple[dict[Path, tuple[TextLine, ...]], dict[Path, str]]:
+    """The text in each of PICTURES, line by line, read on this Mac alone, and
+    for each that cannot be read the reason. A picture without text has no
+    lines. ERROR 244 when nothing can be read: the reader does not run."""
     if not pictures:
-        return {}
+        return {}, {}
     program = text_reader()
     dbg(f"read_text: {len(pictures)} picture(s) by {program}")
     try:
@@ -9811,13 +9812,16 @@ def read_text(pictures: Sequence[Path]) -> dict[Path, tuple[TextLine, ...]]:
     if r.returncode != 0:
         _no_ocr(f"{program} [{r.returncode}]: {r.stderr.strip()[-200:]}")
     lines: dict[Path, list[TextLine]] = {p: [] for p in pictures}
+    unreadable: dict[Path, str] = {}
     for row in r.stdout.splitlines():
         nr, x, y, *rest = row.split("\t")
+        picture = pictures[int(nr)]
         if x == "!":
-            _no_ocr(f"{pictures[int(nr)]}: {y}")
+            unreadable[picture] = y
+            continue
         width, height, text = rest
-        lines[pictures[int(nr)]].append(TextLine(text, float(x), float(y), float(width), float(height)))
-    return {p: tuple(found) for p, found in lines.items()}
+        lines[picture].append(TextLine(text, float(x), float(y), float(width), float(height)))
+    return {p: tuple(found) for p, found in lines.items() if p not in unreadable}, unreadable
 
 
 # Where the DVD recorders' menu, a 720x576 picture, holds its text: the bar with the disc's name and the page
@@ -9918,7 +9922,7 @@ def _menu_picture(video_ts: Path, picture: Path) -> bool:
 
 def read_menus(copies: Iterable[Path]) -> dict[Path, Menu]:
     """The menu of each of COPIES, VIDEO_TS folders. A copy without a menu
-    picture gets an empty menu."""
+    picture, or with one that cannot be read, is named and gets an empty menu."""
     zoom, (left, top, _, _) = _MENU_ZOOM, _MENU_CROP
     with tempfile.TemporaryDirectory(prefix="my-nimbie-menus.") as tmp, \
             concurrent.futures.ThreadPoolExecutor(8) as pool:
@@ -9927,7 +9931,10 @@ def read_menus(copies: Iterable[Path]) -> dict[Path, Menu]:
             made = list(pool.map(_menu_picture, pictures, pictures.values()))
         except OSError as e:
             _no_ocr(f"ffmpeg: {e}")   # here, not in the pool: one error, not one per thread
-        lines = read_text([picture for picture, there in zip(pictures.values(), made) if there])
+        lines, unreadable = read_text([picture for picture, there in zip(pictures.values(), made) if there])
+    for copy, picture in pictures.items():
+        if picture in unreadable:
+            warn(f"the menu of {copy} cannot be read: {unreadable[picture]}")
     return {copy: read_menu(TextLine(t.text, t.x / zoom + left, t.y / zoom + top, t.width / zoom, t.height / zoom)
                             for t in lines.get(picture, ()))
             for copy, picture in pictures.items()}
@@ -23518,12 +23525,12 @@ class TestReadText(_ReaderTest):
         two = self.picture("b", "10.5\t20\t100\t14\tQuiz Night", "10\t40\t90\t14\t23.1.17")
         none = self.picture("a")
         got: list[dict[Path, tuple[TextLine, ...]]] = []
-        self.quietly(lambda: got.append(read_text([two, none])))
+        self.quietly(lambda: got.append(read_text([two, none])[0]))
         self.assertEqual(got, [{two: (TextLine("Quiz Night", 10.5, 20, 100, 14), TextLine("23.1.17", 10, 40, 90, 14)),
                                 none: ()}])
 
     def test_no_picture_asks_for_no_compiler(self) -> None:
-        self.assertEqual(read_text([]), {})
+        self.assertEqual(read_text([]), ({}, {}))
         self.assertEqual(calls(self.s), [])
 
     def test_built_once_a_version_and_only_whole(self) -> None:
@@ -23550,9 +23557,16 @@ class TestReadText(_ReaderTest):
         self.assertIn("swiftc [1]: main.swift:1:1: error: no such module", self.quietly(text_reader))
         self.assertEqual(self.readers(), [])
 
-    def test_a_picture_that_cannot_be_read_stops(self) -> None:
-        bad = self.picture("bad", "!\tno picture")
-        self.assertRegex(self.quietly(lambda: read_text([bad])), r"(?s)ERROR 244 .*/bad: no picture")
+    def test_a_picture_that_cannot_be_read_says_why_and_the_others_are_read(self) -> None:
+        bad, good = self.picture("bad", "!\tno picture"), self.picture("good", "10\t40\t90\t14\t23.1.17")
+        got: list[object] = []
+        self.quietly(lambda: got.append(read_text([bad, good])))
+        self.assertEqual(got, [({good: (TextLine("23.1.17", 10, 40, 90, 14),)}, {bad: "no picture"})])
+
+    def test_a_reader_that_fails_as_a_whole_stops(self) -> None:
+        good = self.picture("good", "10\t40\t90\t14\t23.1.17")
+        self.quietly(lambda: Path(text_reader()).write_text("#!/bin/dash\necho 'no Vision here' >&2\nexit 3\n"))
+        self.assertRegex(self.quietly(lambda: read_text([good])), r"(?s)ERROR 244 \[1\]: .* \[3\]:\s+no Vision here")
 
     def test_apple_vision_reads_a_drawn_name(self) -> None:
         """The real compiler and the real reader, on a picture drawn here: letters
@@ -23564,7 +23578,7 @@ class TestReadText(_ReaderTest):
         picture = Path(self.s) / "drawn.png"
         picture.write_bytes(_drawn("TITEL243"))
         got: list[dict[Path, tuple[TextLine, ...]]] = []
-        said = self.quietly(lambda: got.append(read_text([picture])))
+        said = self.quietly(lambda: got.append(read_text([picture])[0]))
         self.assertEqual(len(got), 1, said)
         line, = got[0][picture]
         self.assertEqual(line.text, "TITEL243")
@@ -23676,6 +23690,17 @@ class TestReadMenu(_ReaderTest):
         said = self.quietly(lambda: got.append(read_menus([bare])))
         self.assertEqual(got, [{bare: Menu("", ())}])
         self.assertIn(f"no menu picture in {bare}: no video in it", said)
+
+    def test_a_menu_that_cannot_be_read_is_said_and_empty_and_the_others_are_read(self) -> None:
+        copies = [Path(self.s) / name for name in ("one", "two")]
+        for copy in copies:
+            copy.mkdir()
+            self.menu_film(copy, self.cell(1, "Quiz Night"))
+        (copies[0] / "menu").write_text("!\tno picture\n")
+        got: list[dict[Path, Menu]] = []
+        said = self.quietly(lambda: got.append(read_menus(copies)))
+        self.assertEqual(got, [{copies[0]: Menu("", ()), copies[1]: Menu("", (MenuCell(1, "Quiz Night"),))}])
+        self.assertIn(f"the menu of {copies[0]} cannot be read: no picture", said)
 
     def test_ffmpeg_missing_is_one_error(self) -> None:
         said = self.quietly(lambda: read_menus([Path(self.s) / "a", Path(self.s) / "b"]))
