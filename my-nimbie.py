@@ -499,12 +499,15 @@ if os.path.realpath(sys.prefix) != os.path.realpath(VENV_DIR):
 
 import argparse
 import collections
+import concurrent.futures
 import configparser
 import contextlib
 import datetime
+import difflib
 import errno
 import fcntl
 import grp
+import hashlib
 import io
 import math
 import pwd
@@ -516,8 +519,10 @@ import tempfile
 import termios
 import time
 import tty
+import unicodedata
 from array import array
-from collections.abc import Callable, Generator, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from pathlib import Path
 from types import FrameType
 from typing import Any, Final, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeVar, cast
 
@@ -3987,6 +3992,8 @@ TOOLS: Final[dict[str, str]] = {
     "open": "/usr/bin/open",
     "codesign": "/usr/bin/codesign",
     "ffmpeg": "/opt/homebrew/bin/ffmpeg",
+    "swiftc": "/usr/bin/swiftc",
+    "xcode-select": "/usr/bin/xcode-select",
 }
 
 
@@ -9426,6 +9433,763 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         stop_collector(_collector_thread)
         batch_status = None
         _IN_RUN = False  # pyright: ignore[reportConstantRedefinition]
+
+
+# ---------------------------------------------------------------------------
+# Catalog, the reading half: what the copied DVDs hold, from their files alone
+# (no USB, no drive): titles, menu, names, and proposed broadcast days
+# ---------------------------------------------------------------------------
+SECTOR: Final = 2048
+# A failed read leaves a hole of 512 sectors and more; the older recorder's own tables are padded
+# with runs of up to 29 zero sectors (README, 2026-12-23 06:37).
+HOLE_SECTORS: Final = 32
+
+
+class UnusableCopy(Exception):
+    """Why a copy cannot be catalogued, as its line prints it (`title 5 ends in zeros`)."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Extent:
+    """The sectors FIRST to LAST, both included, of a title set's film: its
+    files VTS_<set>_1.VOB and on, counted through."""
+    first: int
+    last: int
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.first <= self.last:
+            raise ValueError(f"Extent: sectors {self.first} to {self.last}")
+
+
+@dataclasses.dataclass(frozen=True)
+class Title:
+    """One title of a DVD: the number a player shows, its playing time, and
+    where its film lies, cell by cell in playing order."""
+    number: int
+    seconds: int
+    title_set: int
+    cells: tuple[Extent, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class _Index:
+    """One index file (.IFO) of a DVD. Its numbers are big-endian; one that
+    lies past the file's end makes the copy unusable."""
+    name: str
+    data: bytes
+
+    def number(self, at: int, size: int) -> int:
+        part = self.data[at:at + size]
+        if len(part) < size:
+            raise UnusableCopy(f"{self.name} is cut off")
+        return int.from_bytes(part, "big")
+
+    def seconds(self, at: int) -> int:
+        """The playing time at AT: hours, minutes and seconds, two decimal digits a byte."""
+        digits = f"{self.number(at, 3):06x}"
+        if not digits.isdecimal():
+            raise UnusableCopy(f"{self.name} holds no playing time at byte {at}")
+        return int(digits[:2]) * 3600 + int(digits[2:4]) * 60 + int(digits[4:])
+
+
+def _read_index(video_ts: Path, name: str, magic: bytes) -> _Index:
+    data = (video_ts / name).read_bytes()
+    if not data.startswith(magic):
+        raise UnusableCopy(f"{name} is no DVD index")
+    return _Index(name, data)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Film:
+    """The film files of one title set, in order: (path, sectors) each."""
+    files: tuple[tuple[Path, int], ...]
+
+    @staticmethod
+    def of(video_ts: Path, title_set: int) -> _Film:
+        files: list[tuple[Path, int]] = []
+        there = sorted(video_ts.glob(f"VTS_{title_set:02d}_[1-9].VOB"))
+        for nr, path in enumerate(there, 1):
+            if path.name != f"VTS_{title_set:02d}_{nr}.VOB":
+                raise UnusableCopy(f"VTS_{title_set:02d}_{nr}.VOB is missing")
+            sectors, rest = divmod(path.stat().st_size, SECTOR)
+            if rest:
+                raise UnusableCopy(f"{path.name} ends inside a sector")
+            files.append((path, sectors))
+        return _Film(tuple(files))
+
+    def sectors(self) -> int:
+        return sum(n for _, n in self.files)
+
+    def all_zero(self, part: Extent) -> bool:
+        """Whether every byte of the sectors PART is zero; they may span two files."""
+        start = 0
+        for path, n in self.files:
+            first, last = max(part.first, start), min(part.last, start + n - 1)
+            if first <= last:
+                with open(path, "rb") as f:
+                    f.seek((first - start) * SECTOR)
+                    if any(f.read((last - first + 1) * SECTOR)):
+                        return False
+            start += n
+        return True
+
+
+def _title(index: _Index, title_set: int, inner: int, number: int) -> Title:
+    """Title NUMBER of the disc, the INNERth of TITLE_SET, whose index is
+    INDEX: the program chains its chapters name, in order, their times summed."""
+    chapters = index.number(0xC8, 4) * SECTOR
+    starts = [index.number(chapters + 8 + 4 * i, 4) for i in range(index.number(chapters, 2))]
+    if not 1 <= inner <= len(starts):
+        raise UnusableCopy(f"title {number} is not in {index.name}")
+    start = starts[inner - 1]
+    end = min([s for s in starts if s > start], default=index.number(chapters + 4, 4) + 1)
+    chains = dict.fromkeys(index.number(chapters + at, 2) for at in range(start, end, 4))   # each once, in order
+    table = index.number(0xCC, 4) * SECTOR
+    seconds, cells = 0, list[Extent]()
+    for chain in chains:
+        if not 1 <= chain <= index.number(table, 2):
+            raise UnusableCopy(f"title {number}: {index.name} has no program chain {chain}")
+        at = table + index.number(table + 8 * chain + 4, 4)
+        seconds += index.seconds(at + 4)
+        first_cell = at + index.number(at + 0xE8, 2)
+        for i in range(index.number(at + 3, 1)):
+            cell = first_cell + 24 * i
+            first, last = index.number(cell + 8, 4), index.number(cell + 20, 4)
+            if first > last:
+                raise UnusableCopy(f"title {number}: {index.name} has a cell from sector {first} to {last}")
+            cells.append(Extent(first, last))
+    if not cells:
+        raise UnusableCopy(f"title {number} has no film")
+    return Title(number, seconds, title_set, tuple(cells))
+
+
+def _tail(cells: tuple[Extent, ...]) -> list[Extent]:
+    """The last HOLE_SECTORS sectors CELLS play; all of them when they are fewer."""
+    tail: list[Extent] = []
+    left = HOLE_SECTORS
+    for cell in reversed(cells):
+        if left > 0:
+            tail.append(Extent(max(cell.first, cell.last - left + 1), cell.last))
+            left -= tail[-1].last - tail[-1].first + 1
+    return tail
+
+
+def _check_film(title: Title, film: _Film) -> None:
+    """Raise UnusableCopy when FILM, the files of TITLE's set, lacks part of the title."""
+    need, have = max(c.last for c in title.cells) + 1, film.sectors()
+    if need > have:
+        raise UnusableCopy(f"title {title.number} is cut off: it needs {need} sectors, the copy has {have}")
+    if all(film.all_zero(part) for part in _tail(title.cells)):
+        raise UnusableCopy(f"title {title.number} ends in zeros")
+
+
+def read_titles(video_ts: Path) -> tuple[Title, ...]:
+    """The titles of the copy whose folder VIDEO_TS is this one, in the
+    player's order. A copy that lacks film raises UnusableCopy: a file missing
+    or unreadable, a cell past the end of the files, or a title whose last
+    sectors are all zeros. A hole INSIDE a title passes: finding one takes
+    reading the whole film."""
+    sets: dict[int, tuple[_Index, _Film]] = {}
+    titles: list[Title] = []
+    try:
+        disc = _read_index(video_ts, "VIDEO_TS.IFO", b"DVDVIDEO-VMG")
+        table = disc.number(0xC4, 4) * SECTOR
+        for number in range(1, disc.number(table, 2) + 1):
+            entry = table + 8 + 12 * (number - 1)
+            title_set, inner = disc.number(entry + 6, 1), disc.number(entry + 7, 1)
+            if title_set not in sets:
+                sets[title_set] = (_read_index(video_ts, f"VTS_{title_set:02d}_0.IFO", b"DVDVIDEO-VTS"),
+                                   _Film.of(video_ts, title_set))
+            titles.append(_title(sets[title_set][0], title_set, inner, number))
+        for title in recordings(titles, 0):   # each film once: the older recorder lists every title twice
+            _check_film(title, sets[title.title_set][1])
+    except OSError as e:
+        raise UnusableCopy(f"{os.path.basename(str(e.filename or video_ts))}: {e.strerror}") from e
+    if not titles:
+        raise UnusableCopy("VIDEO_TS.IFO lists no title")
+    return tuple(titles)
+
+
+def recordings(titles: Iterable[Title], min_minutes: float) -> tuple[Title, ...]:
+    """The TITLES that are recordings: MIN_MINUTES or longer, each film once --
+    the older recorder lists the same sectors a second time under higher
+    numbers. Two titles of one length on different sectors are two recordings."""
+    kept: dict[tuple[int, tuple[Extent, ...]], Title] = {}
+    for title in titles:
+        if title.seconds >= min_minutes * 60:
+            kept.setdefault((title.title_set, title.cells), title)
+    return tuple(kept.values())
+
+
+# The older recorder starts its film with a copy of the disc's own file-system records: a UDF file set
+# descriptor (tag 256, version 2, little-endian), its recording time in local time from byte 16 on.
+_UDF_FILE_SET: Final = bytes((0x00, 0x01, 0x02, 0x00))
+
+
+def disc_date(video_ts: Path) -> datetime.date | None:
+    """The day the disc in the copy VIDEO_TS was written, as far as the copy
+    tells: the older recorder's stamp inside its film, else the one time all
+    files of the folder share (a copy that kept the disc's file times; files
+    stamped while they were copied differ). A hint: a broadcast is mostly up to
+    two months older, and at times some weeks younger, than its disc's stamp."""
+    try:
+        with open(video_ts / "VTS_01_1.VOB", "rb") as f:
+            head = f.read(24)
+        if head.startswith(_UDF_FILE_SET) and len(head) == 24:
+            with contextlib.suppress(ValueError):
+                year = int.from_bytes(head[18:20], "little")
+                return datetime.datetime(year, head[20], head[21], head[22], head[23]).date()
+        times = {int(p.stat().st_mtime) for p in video_ts.iterdir()}
+    except OSError as e:
+        dbg(f"disc_date: {video_ts}: {e}")
+        return None
+    return datetime.date.fromtimestamp(times.pop()) if len(times) == 1 else None
+
+
+@dataclasses.dataclass(frozen=True)
+class TextLine:
+    """One line of text as it stands in a picture: its box in pixels, X and Y the top left corner."""
+    text: str
+    x: float
+    y: float
+    width: float
+    height: float
+
+
+# The reader of text in pictures: Apple Vision, on this Mac, offline. One line per text found, tab-separated:
+# the picture's place among the arguments (from 0), x, y, width, height, text; `!` and the reason as x and y
+# for a picture it cannot read. Language correction sets the blanks right (`Quiz Night`, not `QuizNight`).
+OCR_SOURCE: Final = r"""import Foundation
+import ImageIO
+import Vision
+
+func readText(_ path: String, _ nr: Int) -> [String] {
+  guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+    let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+  else { return ["\(nr)\t!\tno picture"] }
+  let request = VNRecognizeTextRequest()
+  request.recognitionLevel = .accurate
+  request.recognitionLanguages = ["de-DE"]
+  request.usesLanguageCorrection = true
+  do { try VNImageRequestHandler(cgImage: image, options: [:]).perform([request]) } catch {
+    return ["\(nr)\t!\t\(error.localizedDescription)"]
+  }
+  let w = Double(image.width), h = Double(image.height)
+  return (request.results ?? []).compactMap { found in
+    guard let best = found.topCandidates(1).first else { return nil }
+    let box = found.boundingBox
+    let text = best.string.components(separatedBy: .whitespacesAndNewlines).joined(separator: " ")
+    return "\(nr)\t\(box.minX * w)\t\((1 - box.maxY) * h)\t\(box.width * w)\t\(box.height * h)\t\(text)"
+  }
+}
+
+let pictures = Array(CommandLine.arguments.dropFirst())
+var found = [[String]](repeating: [], count: pictures.count)
+let lock = NSLock()
+DispatchQueue.concurrentPerform(iterations: pictures.count) { nr in
+  let lines = readText(pictures[nr], nr)
+  lock.lock()
+  found[nr] = lines
+  lock.unlock()
+}
+for line in found.joined() { print(line) }
+"""
+
+
+def _no_ocr(why: str) -> NoReturn:
+    err("244", f"the DVD menus cannot be read: {why}")
+
+
+def _ocr_tool(name: str, *args: str, timeout: float) -> str:
+    """The output of the TOOLS program NAME; ERROR 244 when it is missing, hangs or fails."""
+    try:
+        r = run_tool(name, *args, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        _no_ocr(f"{name}: {e}")
+    if r.returncode != 0:
+        _no_ocr(f"{name} [{r.returncode}]: {(r.stderr.strip().splitlines() or ['no reason given'])[0]}")
+    return r.stdout
+
+
+def text_reader() -> str:
+    """The program that reads text in pictures, <state dir>/read-text-<key>:
+    OCR_SOURCE compiled once per source and compiler version, and put in place
+    by a rename, so a run that is stopped leaves none or a whole one. Without
+    Apple's command line tools /usr/bin/swiftc opens an install dialog:
+    xcode-select, asked first, never does."""
+    if not os.path.isdir(_ocr_tool("xcode-select", "-p", timeout=30).strip()):
+        _no_ocr("Apple's command line tools are not there; `xcode-select --install` installs them")
+    version = _ocr_tool("swiftc", "--version", timeout=60)
+    key = hashlib.sha256(f"{OCR_SOURCE}\0{version}".encode()).hexdigest()[:12]
+    state_dir = os.path.dirname(STATUS_FILE)
+    program = os.path.join(state_dir, f"read-text-{key}")
+    if os.path.isfile(program):
+        return program
+    print("  Building the menu reader (once per version, some seconds) ...", file=sys.stderr)
+    with tempfile.TemporaryDirectory(dir=state_dir, prefix=".read-text.") as folder:
+        source, built = os.path.join(folder, "main.swift"), os.path.join(folder, "read-text")
+        with open(source, "w", encoding="utf-8") as f:
+            f.write(OCR_SOURCE)
+        _ocr_tool("swiftc", "-O", "-o", built, source, timeout=300)
+        os.replace(built, program)
+    dbg(f"text_reader: built {program}")
+    return program
+
+
+def read_text(pictures: Sequence[Path]) -> dict[Path, tuple[TextLine, ...]]:
+    """The text in each of PICTURES, line by line, read on this Mac alone. A
+    picture without text has no lines; one that cannot be read is ERROR 244."""
+    if not pictures:
+        return {}
+    program = text_reader()
+    dbg(f"read_text: {len(pictures)} picture(s) by {program}")
+    try:
+        # its own session, as run_tool's: a Ctrl-C ends my-nimbie, which says so, not a tool's trace
+        r = subprocess.run([program, *map(str, pictures)], capture_output=True, text=True, encoding="utf-8",
+                           timeout=60 + 5 * len(pictures), start_new_session=True)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        _no_ocr(str(e))
+    if r.returncode != 0:
+        _no_ocr(f"{program} [{r.returncode}]: {r.stderr.strip()[-200:]}")
+    lines: dict[Path, list[TextLine]] = {p: [] for p in pictures}
+    for row in r.stdout.splitlines():
+        nr, x, y, *rest = row.split("\t")
+        if x == "!":
+            _no_ocr(f"{pictures[int(nr)]}: {y}")
+        width, height, text = rest
+        lines[pictures[int(nr)]].append(TextLine(text, float(x), float(y), float(width), float(height)))
+    return {p: tuple(found) for p, found in lines.items()}
+
+
+# Where the DVD recorders' menu, a 720x576 picture, holds its text: the bar with the disc's name and the page
+# above eight cells, two in a row; a cell's number stands in its first line, its name in up to three below,
+# right of its small picture.
+_MENU_PAGE_X: Final = 500       # the bar: the disc's name left of it, the page number right
+_MENU_CELLS_Y: Final = 118      # the first row's top; the bar is above
+_MENU_ROW: Final = 86
+_MENU_ROWS: Final = 4
+_MENU_NUMBER: Final = 22        # the height of a cell's number line
+_MENU_COLUMNS_X: Final = (205, 481)   # where the names' columns start
+_MENU_NAME_WIDTH: Final = 152
+# The part of the picture that holds all of that, enlarged: small text reads better so. Of 2, 3 and 4 times,
+# tried on 294 menus, 2 lost the fewest short last lines, a date's year among them (`14.11.1` + `6`).
+_MENU_CROP: Final = (70, 80, 580, 420)   # x, y, width, height
+_MENU_ZOOM: Final = 2
+
+
+@dataclasses.dataclass(frozen=True)
+class MenuCell:
+    """One entry of a DVD menu: title NUMBER's name as read, "" when only the
+    number was."""
+    number: int
+    text: str
+
+
+@dataclasses.dataclass(frozen=True)
+class Menu:
+    """A DVD recorder's menu as read: the disc's name in the bar, and the
+    entries seen, in the order of their numbers; a missing number is a gap."""
+    disc_name: str
+    cells: tuple[MenuCell, ...]
+
+    def disc(self) -> int | None:
+        """The disc's number, the digits its name ends with; None without any."""
+        m = re.search(r"(\d+)\s*$", self.disc_name)
+        return int(m.group(1)) if m else None
+
+    def name(self, number: int) -> str:
+        """Entry NUMBER's name, "" when the menu shows none."""
+        return next((c.text for c in self.cells if c.number == number), "")
+
+
+def _joined(lines: Sequence[TextLine]) -> str:
+    """The text of one cell, top to bottom. The recorder breaks a name at a
+    fixed width, inside words too, so its lines are joined with nothing
+    between; two pieces side by side on one line get a blank."""
+    rows: list[list[TextLine]] = []
+    for line in sorted(lines, key=lambda t: t.y):
+        if rows and line.y - rows[-1][0].y < line.height / 2:
+            rows[-1].append(line)
+        else:
+            rows.append([line])
+    return "".join(" ".join(t.text for t in sorted(row, key=lambda t: t.x)) for row in rows)
+
+
+def read_menu(lines: Iterable[TextLine]) -> Menu:
+    """The menu whose picture (720x576) holds LINES. A cell's number is its
+    place, left to right and down; the small pictures' own text and the
+    buttons below the cells are left out."""
+    bar: list[TextLine] = []
+    names: dict[int, list[TextLine]] = {}
+    for line in lines:
+        middle = line.y + line.height / 2
+        row, down = divmod(middle - _MENU_CELLS_Y, _MENU_ROW)
+        # its column holds more than half of it: a line can start with a scrap of the small picture beside it
+        column = next((i for i, x in enumerate(_MENU_COLUMNS_X)
+                       if min(line.x + line.width, x + _MENU_NAME_WIDTH) - max(line.x, x) > line.width / 2), None)
+        if row < 0:
+            if line.x < _MENU_PAGE_X:
+                bar.append(line)
+        elif row < _MENU_ROWS and column is not None:
+            name = names.setdefault(int(row) * len(_MENU_COLUMNS_X) + column + 1, [])
+            if down >= _MENU_NUMBER:
+                name.append(line)
+    return Menu(_joined(bar), tuple(MenuCell(n, _joined(names[n])) for n in sorted(names)))
+
+
+def _menu_picture(video_ts: Path, picture: Path) -> bool:
+    """Whether the menu of the copy VIDEO_TS stands in the file PICTURE now: the
+    part with the text, enlarged. A warning when its film gives no picture."""
+    x, y, w, h = _MENU_CROP
+    enlarge = f"crop={w}:{h}:{x}:{y},scale=iw*{_MENU_ZOOM}:ih*{_MENU_ZOOM}:flags=lanczos"
+    try:
+        r = run_tool("ffmpeg", "-nostdin", "-v", "error", "-i", str(video_ts / "VIDEO_TS.VOB"),
+                     "-frames:v", "1", "-vf", enlarge, str(picture), timeout=60)
+        why = "" if picture.is_file() else (r.stderr.strip().splitlines() or [f"rc {r.returncode}"])[0]
+    except subprocess.TimeoutExpired:
+        why = "ffmpeg did not end in 60 s"
+    if why:
+        warn(f"no menu picture in {video_ts}: {why}")
+    return not why
+
+
+def read_menus(copies: Iterable[Path]) -> dict[Path, Menu]:
+    """The menu of each of COPIES, VIDEO_TS folders. A copy without a menu
+    picture gets an empty menu."""
+    zoom, (left, top, _, _) = _MENU_ZOOM, _MENU_CROP
+    with tempfile.TemporaryDirectory(prefix="my-nimbie-menus.") as tmp, \
+            concurrent.futures.ThreadPoolExecutor(8) as pool:
+        pictures = {copy: Path(tmp) / f"{i}.png" for i, copy in enumerate(copies)}
+        try:
+            made = list(pool.map(_menu_picture, pictures, pictures.values()))
+        except OSError as e:
+            _no_ocr(f"ffmpeg: {e}")   # here, not in the pool: one error, not one per thread
+        lines = read_text([picture for picture, there in zip(pictures.values(), made) if there])
+    return {copy: read_menu(TextLine(t.text, t.x / zoom + left, t.y / zoom + top, t.width / zoom, t.height / zoom)
+                            for t in lines.get(picture, ()))
+            for copy, picture in pictures.items()}
+
+
+@dataclasses.dataclass(frozen=True)
+class Series:
+    """A show as the config names it: NAME, and the ALIASES a menu, a sleeve or the user calls it by."""
+    name: str
+    aliases: tuple[str, ...] = ()
+
+
+# Characters the menu reader has mixed up, for comparing only: 0 for O, 1 for I and l, and the Cyrillic letter
+# that looks like the Latin one (`Teaт`)
+_LOOK_ALIKES: Final = str.maketrans("oilагепорстху", "011arenopcmxy")
+
+
+def _folded(text: str) -> str:
+    """TEXT for comparing only: no case, accents, blanks or punctuation, look-alikes made one."""
+    plain = unicodedata.normalize("NFKD", text).casefold()
+    return "".join(c for c in plain if c.isalnum()).translate(_LOOK_ALIKES)
+
+
+# `23.1.17`, `6.5.2019`, `21.3.`, `22.1•18`; a year cut short (`14.11.1`) or a time (`5.1. 20.15`) is none
+_TYPED_DAY: Final = re.compile(r"(?<!\d)(\d{1,2})[.•]\s?(\d{1,2})[.•](?:\s?((?:19|20)\d\d|\d\d)(?!\d|[.:]\d))?")
+# `Mo-Quiz`, `Do. 5.1.23`; a small letter after it makes it a word (`So ein Quiz`)
+_TYPED_WEEKDAY: Final = re.compile(
+    r"(?<![^\W_])(?:(?i:(mo(?:ntag)?)|(di(?:enstag)?)|(mi(?:ttwoch)?)|(do(?:nnerstag)?)|(fr(?:eitag)?)|(sa(?:mstag)?)"
+    r"|(so(?:nntag)?)))(?![^\W_])\.?[\s-]*(?=[A-ZÄÖÜ\d])")
+_TYPED_PART: Final = re.compile(r"(?<![\d/.])([1-9])/[1-9](?![\d/])|(?<![^\W_])(?i:teil|t)\s?([1-9])(?!\d)")
+_WEEKDAYS: Final = ("Mo", "Di", "Mi", "Do", "Fr", "Sa", "So")
+
+
+@dataclasses.dataclass(frozen=True)
+class Name:
+    """What a recording's name says, and no more: TEXT as it was read, and of
+    it the show, the day and month, the year, the weekday (0 = Monday) and the
+    number of a part (`2/4`, `Teil 2`), each None when it is not there.
+    CONFLICT says what cannot be true together; it is a question for the user."""
+    text: str
+    series: str | None = None
+    day_month: tuple[int, int] | None = None
+    year: int | None = None
+    weekday: int | None = None
+    part: int | None = None
+    conflict: str = ""
+
+    def date(self) -> datetime.date | None:
+        """The day, when it is written in full and nothing speaks against it."""
+        if self.day_month is None or self.year is None or self.conflict:
+            return None
+        return datetime.date(self.year, self.day_month[1], self.day_month[0])
+
+    def allows(self, day: datetime.date) -> bool:
+        """Whether DAY agrees with what is written of a day, in part or in full."""
+        return (self.day_month in (None, (day.day, day.month)) and self.year in (None, day.year)
+                and self.weekday in (None, day.weekday()))
+
+
+def _nearest(day: int, month: int, to: datetime.date) -> datetime.date | None:
+    """The DAY.MONTH nearest to the date TO; None for a day the calendar lacks."""
+    dates: list[datetime.date] = []
+    for year in range(to.year - 4, to.year + 5):   # a 29 February comes every four years
+        with contextlib.suppress(ValueError):
+            dates.append(datetime.date(year, month, day))
+    return min(dates, key=lambda d: abs(d - to), default=None)
+
+
+def parse_name(text: str, series: Iterable[Series], disc_date: datetime.date | None) -> Name:
+    """TEXT, a name from a menu, a sleeve or an answer, read against the shows
+    SERIES. The longest alias found names the show, of equal ones the first.
+    DISC_DATE, the day the disc was written, only checks a typed year."""
+    found = [(len(_folded(alias)), s.name) for s in series for alias in (s.name, *s.aliases)
+             if _folded(alias) and _folded(alias) in _folded(text)]
+    show = max(found, key=lambda hit: hit[0], default=(0, None))[1]
+    word = _TYPED_WEEKDAY.search(text)
+    weekday = next(i for i, w in enumerate(word.groups()) if w) if word else None
+    part = _TYPED_PART.search(text)
+    name = Name(text, show, weekday=weekday, part=int(part.group(1) or part.group(2)) if part else None)
+    typed = {(int(d), int(m), int(y) + (2000 if len(y) == 2 else 0) if y else None): f"{d}.{m}.{y or ''}"
+             for d, m, y in _TYPED_DAY.findall(text)}
+    if not typed:
+        return name
+    if len(typed) > 1:
+        return dataclasses.replace(name, conflict=f"several dates: {', '.join(typed.values())}")
+    ((day, month, year), written), = typed.items()
+    try:
+        date = datetime.date(year or 2000, month, day)   # 2000 had a 29 February
+    except ValueError:
+        return dataclasses.replace(name, conflict=f"{written} is no date")
+    conflict = ""
+    if year is not None and weekday not in (None, date.weekday()):
+        conflict = f"{_WEEKDAYS[weekday or 0]} is written, {date} was a {_WEEKDAYS[date.weekday()]}"
+    elif year is not None and disc_date is not None and _nearest(day, month, disc_date) != date:
+        conflict = f"{date} is written, the disc is of {disc_date}"
+    return dataclasses.replace(name, day_month=(day, month), year=year, conflict=conflict)
+
+
+@dataclasses.dataclass(frozen=True)
+class Recording:
+    """One recording of a show, for `align`. DAY is its broadcast day where
+    that is settled: written in full in its name, or confirmed by the user."""
+    disc: int
+    title: int
+    seconds: int
+    name: Name
+    disc_date: datetime.date | None = None
+    day: datetime.date | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class Proposal:
+    """The broadcast days DISC/TITLE can be, by date: one is a proposal, several
+    are alternatives, none says that nothing supports one. OR_NONE: it can as
+    well be a broadcast the guide lacks. EVIDENCE is why."""
+    disc: int
+    title: int
+    days: tuple[datetime.date, ...]
+    or_none: bool
+    evidence: str
+
+    def day(self) -> datetime.date | None:
+        """The one day proposed; None with several, or with none as good."""
+        return self.days[0] if len(self.days) == 1 and not self.or_none else None
+
+
+# What speaks against a way to lay the recordings over the guide's days, all in days: a recording costs the days
+# between its broadcast and its disc's date, and beside them weigh:
+_NOT_RECORDED: Final = 31     # a day of the guide passed over
+_ODD_ONE: Final = 93          # a recording without a day, or a second one of a day that its name does not explain
+_WRONG_LENGTH: Final = 62     # a long recording of a day with one episode, a short one of a day with several
+_OTHER_TITLE: Final = 62      # for each word of the name that another day's title has and this day's lacks
+_A_TIE: Final = 31            # ways this close to the best one are as good
+_LONG_SECONDS: Final = 80 * 60   # two episodes in a row run 80 minutes and more, one runs about 45
+_NEVER: Final = 10 ** 9
+
+
+def _words(text: str) -> set[str]:
+    """The words of TEXT that can name a broadcast, folded: those of four
+    letters or digits and more, and capitals (`WM`)."""
+    return {_folded(w) for w in re.findall(r"[^\W_]+", text) if len(w) >= 4 or (len(w) > 1 and w.isupper())}
+
+
+def _common(texts: Sequence[set[str]]) -> set[str]:
+    """The words in more than a fifth of TEXTS, twice at least: the show's own
+    name, `Folge`; they tell no broadcast."""
+    counts = collections.Counter(w for words in texts for w in words)
+    return {w for w, n in counts.items() if n > 1 and 5 * n > len(texts)}
+
+
+def _same_word(a: str, b: str) -> bool:
+    """Whether A and B are one word: cut short, or a letter or two apart (`Zwillinge`, `Zwillings`)."""
+    if min(len(a), len(b)) < 4:
+        return a == b
+    return a.startswith(b) or b.startswith(a) or difflib.SequenceMatcher(None, a, b).ratio() >= 0.85
+
+
+@dataclasses.dataclass(frozen=True)
+class _Laid:
+    """The best ways to lay the recordings before one (or after it) over the
+    guide's days, by the day used nearest to it: LAST[j] for day j, SHARE[j]
+    the same with the price of using that day once more, NONE for no day used."""
+    last: list[int]
+    share: list[int]
+    none: int
+
+
+@dataclasses.dataclass(frozen=True)
+class _Run:
+    """Recordings in their order on the discs, and the guide's days in theirs:
+    AGAINST[i][j] is what speaks against recording i on day j, SHARES[i] what
+    it costs that recording i has the day of the one before it, SKIPS[i] what
+    it costs that it has none."""
+    against: list[list[int]]
+    shares: list[int]
+    skips: list[int]
+
+    def costs(self) -> tuple[list[list[int]], list[int]]:
+        """For each recording: the cost of the best way to lay all of them over
+        the days, in order, with this one on each of the days; and without a day."""
+        n = len(self.against)
+        before = self._one_way(range(n), backwards=False)
+        after = self._one_way(range(n - 1, -1, -1), backwards=True)
+        on: list[list[int]] = []
+        off: list[int] = []
+        for i in range(n):
+            b, a = before[i], after[i]
+            m = len(b.last)
+            arrive = self._reached(b, range(m), [x + self.shares[i] for x in b.last])
+            leave = self._reached(a, range(m - 1, -1, -1), a.share)
+            on.append([arrive[j] + self.against[i][j] + leave[j] for j in range(m)])
+            # without this one: nothing before it has a day, or day j is the last that has
+            off.append(self.skips[i] + min(b.none + min(a.none, *a.last), *(b.last[j] + leave[j] for j in range(m))))
+        return on, off
+
+    def _reached(self, laid: _Laid, days: Sequence[int], shared: list[int]) -> list[int]:
+        """The cost to come from LAID to each day, DAYS in the direction of
+        travel: from no day at all, from an earlier one with the days between
+        passed over, or SHARED, the day itself once more."""
+        out = [_NEVER] * len(laid.last)
+        reach = _NEVER
+        for j in days:
+            out[j] = min(laid.none, reach, shared[j])
+            reach = min(reach + _NOT_RECORDED, laid.last[j])
+        return out
+
+    def _one_way(self, order: Sequence[int], backwards: bool) -> list[_Laid]:
+        """What lies before each recording, or after it when ORDER runs BACKWARDS."""
+        m = len(self.against[0])
+        days = range(m - 1, -1, -1) if backwards else range(m)
+        laid = _Laid([_NEVER] * m, [_NEVER] * m, 0)
+        out = [laid] * len(order)
+        for i in order:
+            out[i] = laid
+            reached = self._reached(laid, days, laid.share if backwards else [x + self.shares[i] for x in laid.last])
+            here = [reached[j] + self.against[i][j] for j in range(m)]
+            skip = self.skips[i]
+            laid = _Laid([min(laid.last[j] + skip, here[j]) for j in range(m)],
+                         [min(laid.share[j] + skip, here[j] + self.shares[i]) for j in range(m)], laid.none + skip)
+        return out
+
+
+def _runs(rows: Sequence[Recording]) -> Iterator[tuple[Sequence[Recording], bool]]:
+    """ROWS cut where two settled days run backwards: (a run whose settled
+    days ascend, True), and (what lies between two such days, False)."""
+    start, settled = 0, -1
+    for i, row in enumerate(rows):
+        if row.day is None:
+            continue
+        before = rows[settled].day if settled >= 0 else None
+        if before is not None and row.day < before:
+            yield rows[start:settled + 1], True
+            yield rows[settled + 1:i], False
+            start = i
+        settled = i
+    yield rows[start:], True
+
+
+def _shares_day(row: Recording, before: Recording | None) -> bool:
+    """Whether ROW's name explains that it has the day of the recording BEFORE
+    it: the same date is written on both, or it is the rest of a broadcast cut
+    in two (`T2`, 52 minutes; a `2/2` of full length was another evening)."""
+    if row.day is not None:
+        return before is not None and row.day == before.day
+    if before is not None and row.name.day_month is not None and row.name.day_month == before.name.day_month:
+        return True
+    return (row.name.part or 1) > 1 and row.seconds < _LONG_SECONDS
+
+
+def _place(rows: Sequence[Recording], guide: Mapping[datetime.date, Sequence[str]],
+           common: set[str]) -> Iterator[Proposal]:
+    """The proposals for one run of ROWS, whose settled days ascend. COMMON are
+    the words of the show's names that tell no broadcast."""
+    days = sorted(guide)
+    heard = [{w for title in guide[d] for w in _words(title)} for d in days]
+    usual = _common(heard)
+    heard = [words - usual for words in heard]
+    against: list[list[int]] = []
+    fits: list[list[int]] = []   # how many words of the name the day's titles have
+    bounds: list[tuple[Recording | None, Recording | None]] = []
+    for i, r in enumerate(rows):
+        lower = next((x for x in reversed(rows[:i]) if x.day is not None), None)
+        upper = next((x for x in rows[i + 1:] if x.day is not None), None)
+        bounds.append((lower, upper))
+        if r.day is not None:
+            fits.append([0] * len(days))
+            against.append([0 if d == r.day else _NEVER for d in days])
+            continue
+        first = (lower.day if lower else None) or datetime.date.min
+        last = (upper.day if upper else None) or datetime.date.max
+        # a settled day the guide lacks has no title: it is that recording's alone
+        open_days = [bool(guide[d]) and first <= d <= last and r.name.allows(d) for d in days]
+        words = _words(r.name.text) - common
+        fits.append([sum(any(_same_word(w, t) for t in heard[j]) for w in words) if open_days[j] else 0
+                     for j in range(len(days))])
+        most = max(fits[i], default=0)
+        long = r.seconds >= _LONG_SECONDS
+        against.append([(abs(r.disc_date - d).days if r.disc_date is not None else 0)
+                        + (_WRONG_LENGTH if long != (len(guide[d]) > 1) else 0)
+                        + _OTHER_TITLE * (most - fits[i][j]) if open_days[j] else _NEVER for j, d in enumerate(days)])
+    shares = [0 if _shares_day(r, rows[i - 1] if i else None) else _ODD_ONE for i, r in enumerate(rows)]
+    on, off = _Run(against, shares, [_ODD_ONE if r.day is None else _NEVER for r in rows]).costs()
+    for i, r in enumerate(rows):
+        if r.day is not None:
+            continue
+        lower, upper = bounds[i]
+        good = min(off[i], *on[i]) + _A_TIE
+        found = [j for j in range(len(days)) if on[i][j] <= good]
+        order = [f"{side} {x.day} ({x.disc}/{x.title:02d})" for side, x in (("after", lower), ("before", upper)) if x]
+        own = [_WEEKDAYS[r.name.weekday]] if r.name.weekday is not None else []
+        own += ["{}.{}.".format(*r.name.day_month)] if r.name.day_month is not None else []
+        own += [f"disc of {r.disc_date}"] if r.disc_date is not None else []
+        own += sorted({f"\"{title}\"" for j in found if fits[i][j] for title in guide[days[j]]})
+        dates = tuple(days[j] for j in found)
+        if not found:
+            yield Proposal(r.disc, r.title, (), True, "no day of the guide fits")
+        elif not own and len(order) < 2:
+            yield Proposal(r.disc, r.title, (), True, f"only the order speaks for {', '.join(map(str, dates))}")
+        else:
+            yield Proposal(r.disc, r.title, dates, off[i] <= good, ", ".join([*order, *own, f"{r.seconds // 60} min"]))
+
+
+def align(rows: Iterable[Recording], days: Iterable[tuple[datetime.date, str]]) -> tuple[Proposal, ...]:
+    """The broadcast days the recordings ROWS of one show can be, for those
+    without a settled one: the discs were filled in the order of the
+    broadcasts, so a recording lies between the settled ones around it. DAYS
+    are the guide's entries, (day, title) each. All days of the best ways to
+    lay the recordings over the guide's days are given: ties stay alternatives."""
+    ordered = sorted(rows, key=lambda r: (r.disc, r.title))
+    guide: dict[datetime.date, list[str]] = {}
+    for day, title in days:
+        guide.setdefault(day, []).append(title)
+    if not guide:
+        return tuple(Proposal(r.disc, r.title, (), True, "the guide is empty") for r in ordered if r.day is None)
+    for r in ordered:
+        if r.day is not None:
+            guide.setdefault(r.day, [])   # a settled day orders the others, whether the guide has it or not
+    common = _common([_words(r.name.text) for r in ordered])
+    out: list[Proposal] = []
+    for run, ascending in _runs(ordered):
+        if ascending:
+            out += _place(run, guide, common)
+        else:
+            out += [Proposal(r.disc, r.title, (), True, "the settled days around it run backwards") for r in run]
+    return tuple(out)
 
 
 # ---------------------------------------------------------------------------
@@ -21868,6 +22632,579 @@ exit 251
         self.assertEqual(
             ff_error_reason("[in#0 @ 0x2] Error opening input: Operation not permitted\n"),
             "Error opening input: Operation not permitted")
+
+
+def _write_index(video_ts: Path, title_set: int, titles: Sequence[tuple[int, Sequence[tuple[int, int]]]]) -> None:
+    """VTS_<set>_0.IFO of TITLES, (seconds, its cells as (first, last) sector)
+    each: one chapter and one program chain a title, tables in sectors 1 and 2."""
+    be = int.to_bytes
+    chapters = be(len(titles), 2, "big") + bytes(2) + be(8 + 8 * len(titles) - 1, 4, "big")
+    chapters += b"".join(be(8 + 4 * len(titles) + 4 * i, 4, "big") for i in range(len(titles)))
+    chapters += b"".join(be(i, 2, "big") + be(1, 2, "big") for i in range(1, len(titles) + 1))
+    chains, table = b"", be(len(titles), 2, "big") + bytes(6)
+    for seconds, cells in titles:
+        table += bytes(4) + be(8 + 8 * len(titles) + len(chains), 4, "big")
+        playing = bytes.fromhex(f"{seconds // 3600:02d}{seconds // 60 % 60:02d}{seconds % 60:02d}")
+        chain = bytearray(0xEC)
+        chain[2:4] = bytes((1, len(cells)))
+        chain[4:7] = playing
+        chain[0xE8:0xEA] = be(0xEC, 2, "big")
+        for first, last in cells:
+            chain += bytes(8) + be(first, 4, "big") + bytes(8) + be(last, 4, "big")
+        chains += bytes(chain)
+    head = bytearray(SECTOR)
+    head[:12] = b"DVDVIDEO-VTS"
+    head[0xC8:0xD0] = be(1, 4, "big") + be(2, 4, "big")
+    (video_ts / f"VTS_{title_set:02d}_0.IFO").write_bytes(bytes(head) + chapters.ljust(SECTOR, b"\0") + table + chains)
+
+
+def _write_disc(video_ts: Path, order: Sequence[tuple[int, int]]) -> None:
+    """VIDEO_TS.IFO listing ORDER, (title set, title in it) each."""
+    head = bytearray(SECTOR)
+    head[:12] = b"DVDVIDEO-VMG"
+    head[0xC4:0xC8] = (1).to_bytes(4, "big")
+    entries = b"".join(bytes(6) + bytes((title_set, inner)) + bytes(4) for title_set, inner in order)
+    (video_ts / "VIDEO_TS.IFO").write_bytes(bytes(head) + len(order).to_bytes(2, "big") + bytes(6) + entries)
+
+
+def _write_film(path: Path, sectors: int, zeros: Iterable[int] = ()) -> None:
+    """A film file of SECTORS sectors, those numbered in ZEROS all zero."""
+    empty = set(zeros)
+    path.write_bytes(b"".join(bytes(SECTOR) if i in empty else b"\x55" * SECTOR for i in range(sectors)))
+
+
+class _CopyTest(unittest.TestCase):
+    """A test with an empty VIDEO_TS folder of its own."""
+
+    def setUp(self) -> None:
+        self.s = new_scratch()
+        self.video_ts = Path(self.s) / "VIDEO_TS"
+        self.video_ts.mkdir()
+
+    def one_set(self, titles: Sequence[tuple[int, Sequence[tuple[int, int]]]], sectors: int,
+                zeros: Iterable[int] = ()) -> None:
+        """A copy of one title set holding TITLES, its film one file of SECTORS sectors."""
+        _write_index(self.video_ts, 1, titles)
+        _write_disc(self.video_ts, [(1, i) for i in range(1, len(titles) + 1)])
+        _write_film(self.video_ts / "VTS_01_1.VOB", sectors, zeros)
+
+    def unusable(self) -> str:
+        with self.assertRaises(UnusableCopy) as cm:
+            read_titles(self.video_ts)
+        return str(cm.exception)
+
+
+class TestReadTitles(_CopyTest):
+    """read_titles: the titles from the index files, and the copies that lack
+    film, as they were found among 299: cut off, ending in zeros, no index."""
+
+    def test_number_time_and_cells_in_the_players_order(self) -> None:
+        _write_index(self.video_ts, 1, [(5285, [(0, 40), (50, 99)]), (15, [(41, 49)])])
+        _write_index(self.video_ts, 2, [(2712, [(0, 59)])])
+        _write_disc(self.video_ts, [(2, 1), (1, 1), (1, 2)])
+        _write_film(self.video_ts / "VTS_01_1.VOB", 100)
+        _write_film(self.video_ts / "VTS_02_1.VOB", 60)
+        self.assertEqual(read_titles(self.video_ts), (
+            Title(1, 2712, 2, (Extent(0, 59),)),
+            Title(2, 5285, 1, (Extent(0, 40), Extent(50, 99))),
+            Title(3, 15, 1, (Extent(41, 49),))))
+
+    def test_a_copy_cut_off_says_what_it_needs_and_has(self) -> None:
+        self.one_set([(2700, [(0, 59)]), (2700, [(60, 299)])], 200)
+        self.assertEqual(self.unusable(), "title 2 is cut off: it needs 300 sectors, the copy has 200")
+
+    def test_a_title_ending_in_zeros_is_a_read_that_failed(self) -> None:
+        # disc 351: the file has its full length, and nothing from some sector on
+        self.one_set([(2700, [(0, 99)]), (2700, [(100, 299)])], 300, zeros=range(250, 300))
+        self.assertEqual(self.unusable(), "title 2 ends in zeros")
+
+    def test_the_recorders_own_padding_is_no_hole(self) -> None:
+        self.one_set([(2700, [(0, 299)])], 300, zeros=range(300 - 29, 300))
+        self.assertEqual(len(read_titles(self.video_ts)), 1)
+
+    def test_a_short_last_cell_of_zeros_is_judged_with_the_one_before(self) -> None:
+        self.one_set([(2700, [(0, 199), (200, 202)])], 203, zeros=range(200, 203))
+        self.assertEqual(len(read_titles(self.video_ts)), 1)
+
+    def test_a_title_of_three_sectors_is_whole(self) -> None:
+        # the recorder's one-second titles; the film after them is another title's
+        self.one_set([(1, [(0, 2)]), (2700, [(3, 99)])], 100)
+        self.assertEqual([t.seconds for t in read_titles(self.video_ts)], [1, 2700])
+
+    def test_the_tail_may_span_two_files(self) -> None:
+        _write_index(self.video_ts, 1, [(2700, [(0, 119)])])
+        _write_disc(self.video_ts, [(1, 1)])
+        _write_film(self.video_ts / "VTS_01_1.VOB", 100, zeros=range(88, 100))
+        _write_film(self.video_ts / "VTS_01_2.VOB", 20, zeros=range(20))
+        self.assertEqual(self.unusable(), "title 1 ends in zeros")
+        _write_film(self.video_ts / "VTS_01_1.VOB", 100, zeros=range(89, 100))
+        self.assertEqual(len(read_titles(self.video_ts)), 1)
+
+    def test_a_missing_file_is_named(self) -> None:
+        self.one_set([(2700, [(0, 99)])], 50)
+        _write_film(self.video_ts / "VTS_01_3.VOB", 50)
+        self.assertEqual(self.unusable(), "VTS_01_2.VOB is missing")
+        os.remove(self.video_ts / "VTS_01_0.IFO")
+        self.assertEqual(self.unusable(), "VTS_01_0.IFO: No such file or directory")
+
+    def test_an_index_that_is_none_or_cut_off(self) -> None:
+        self.one_set([(2700, [(0, 99)])], 100)
+        index = self.video_ts / "VTS_01_0.IFO"
+        whole = index.read_bytes()
+        index.write_bytes(whole[:-10])
+        self.assertEqual(self.unusable(), "VTS_01_0.IFO is cut off")
+        index.write_bytes(bytes(len(whole)))   # disc 435
+        self.assertEqual(self.unusable(), "VTS_01_0.IFO is no DVD index")
+
+
+class TestRecordings(unittest.TestCase):
+    """recordings: each film once, without the recorder's own short titles."""
+
+    def test_a_title_listed_twice_counts_once_under_its_first_number(self) -> None:
+        a, b = (Extent(0, 99),), (Extent(100, 199),)
+        titles = [Title(1, 2700, 1, a), Title(2, 2700, 1, b), Title(3, 1, 1, (Extent(200, 202),)),
+                  Title(4, 2700, 1, a), Title(5, 2700, 1, b), Title(6, 1, 1, (Extent(200, 202),))]
+        self.assertEqual([t.number for t in recordings(titles, 2)], [1, 2], "equal lengths, two films")
+
+    def test_the_same_sectors_of_two_title_sets_are_two_films(self) -> None:
+        cells = (Extent(0, 99),)
+        self.assertEqual(len(recordings([Title(1, 2700, 1, cells), Title(2, 2700, 2, cells)], 2)), 2)
+
+    def test_the_shortest_length_is_kept_and_below_it_is_a_helper_clip(self) -> None:
+        titles = [Title(i, s, i, (Extent(0, 99),)) for i, s in enumerate((15, 73, 119, 120, 2700), 1)]
+        self.assertEqual([t.seconds for t in recordings(titles, 2)], [120, 2700])
+
+
+class TestDiscDate(_CopyTest):
+    """disc_date: the older recorder's stamp, else the file times a copy kept."""
+
+    def film(self, year: int, *rest: int, tag: bytes = bytes((0, 1, 2, 0))) -> None:
+        stamp = tag + bytes(12) + bytes((0x3C, 0x10)) + year.to_bytes(2, "little") + bytes(rest)
+        (self.video_ts / "VTS_01_1.VOB").write_bytes(stamp.ljust(SECTOR, b"\x55"))
+
+    def times(self, *days: datetime.datetime) -> None:
+        for path, day in zip(sorted(self.video_ts.iterdir()), days):
+            os.utime(path, (day.timestamp(), day.timestamp()))
+
+    def test_the_stamp_in_the_film_beats_the_file_times(self) -> None:
+        self.film(2015, 12, 13, 15, 12)
+        self.times(datetime.datetime(2020, 1, 1))
+        self.assertEqual(disc_date(self.video_ts), datetime.date(2015, 12, 13))
+
+    def test_without_a_stamp_the_one_time_all_files_share(self) -> None:
+        for film in ((2015, 13, 40, 0, 0), (2015, 12, 13, 15, 12)):   # an impossible day; other bytes than a stamp's
+            with self.subTest(film=film):
+                self.film(*film, tag=bytes((0, 1, 2, 0)) if film[1] == 13 else b"\0\0\1\xba")
+                (self.video_ts / "VTS_01_0.IFO").write_bytes(b"x")
+                self.times(datetime.datetime(2024, 11, 22, 9, 30), datetime.datetime(2024, 11, 22, 9, 30))
+                self.assertEqual(disc_date(self.video_ts), datetime.date(2024, 11, 22))
+                self.times(datetime.datetime(2026, 12, 1, 9, 30), datetime.datetime(2026, 12, 1, 9, 31))
+                self.assertIsNone(disc_date(self.video_ts), "stamped one by one while they were copied")
+
+    def test_no_film_no_date(self) -> None:
+        self.assertIsNone(disc_date(self.video_ts))
+
+
+# A fake swiftc: its version is <scratch>/swift-version; the program it "compiles" reads as pictures text files
+# holding `x TAB y TAB width TAB height TAB text`, and answers as the real one does.
+_FAKE_SWIFTC: Final = r"""printf '%s\n' "swiftc $*" >> '{S}/calls'
+if [ "$1" = --version ]; then cat '{S}/swift-version'; exit 0; fi
+if [ -f '{S}/swift-fails' ]; then echo 'main.swift:1:1: error: no such module' >&2; exit 1; fi
+cat > "$3" <<'EOF'
+#!/bin/dash
+printf '%s\n' "read-text $#" >> '{S}/calls'
+nr=0
+for p; do
+  while IFS= read -r line; do printf '%s\t%s\n' "$nr" "$line"; done < "$p"
+  nr=$((nr + 1))
+done
+EOF
+chmod 755 "$3"
+"""
+
+
+class _ReaderTest(_CopyTest):
+    """A test with the compiler and xcode-select faked."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        write_fake_tool(self.s, "xcode-select", "printf '%s\\n' \"xcode-select $*\" >> '{S}/calls'\necho '{S}'\n")
+        write_fake_tool(self.s, "swiftc", _FAKE_SWIFTC)
+        (Path(self.s) / "swift-version").write_text("Swift version 6.0\n")
+
+    def picture(self, name: str, *rows: str) -> Path:
+        path = Path(self.s) / name
+        path.write_text("".join(row + "\n" for row in rows), encoding="utf-8")
+        return path
+
+    def quietly(self, call: Callable[[], object]) -> str:
+        """CALL's stderr; it may stop."""
+        out = io.StringIO()
+        with contextlib.redirect_stderr(out), contextlib.suppress(Stopped):
+            call()
+        return out.getvalue()
+
+    def readers(self) -> list[str]:
+        """What the reader left in the state directory."""
+        return sorted(x for x in os.listdir(os.path.dirname(STATUS_FILE)) if "read-text" in x)
+
+
+class TestReadText(_ReaderTest):
+    """read_text and its compiled reader: built once, never through a dialog."""
+
+    def test_the_lines_of_each_picture_in_the_order_asked(self) -> None:
+        two = self.picture("b", "10.5\t20\t100\t14\tQuiz Night", "10\t40\t90\t14\t23.1.17")
+        none = self.picture("a")
+        got: list[dict[Path, tuple[TextLine, ...]]] = []
+        self.quietly(lambda: got.append(read_text([two, none])))
+        self.assertEqual(got, [{two: (TextLine("Quiz Night", 10.5, 20, 100, 14), TextLine("23.1.17", 10, 40, 90, 14)),
+                                none: ()}])
+
+    def test_no_picture_asks_for_no_compiler(self) -> None:
+        self.assertEqual(read_text([]), {})
+        self.assertEqual(calls(self.s), [])
+
+    def test_built_once_a_version_and_only_whole(self) -> None:
+        said = [self.quietly(text_reader) for _ in range(2)]
+        self.assertIn("Building the menu reader", said[0])
+        self.assertEqual(said[1], "")
+        self.assertEqual(sum(" -O " in c for c in calls(self.s)), 1)
+        self.assertEqual(len(self.readers()), 1, "no work folder is left")
+        (Path(self.s) / "swift-version").write_text("Swift version 6.1\n")
+        self.quietly(text_reader)
+        self.assertEqual(sum(" -O " in c for c in calls(self.s)), 2)
+
+    def test_without_the_command_line_tools_swiftc_is_never_started(self) -> None:
+        # /usr/bin/swiftc would open the install dialog
+        for body in ("echo 'xcode-select: error: unable to get active developer directory' >&2\nexit 2\n",
+                     "echo /no/such/folder\n"):
+            with self.subTest(body=body):
+                write_fake_tool(self.s, "xcode-select", body)
+                self.assertRegex(self.quietly(text_reader), r"ERROR 244 \[1\]: the DVD menus cannot be read: ")
+                self.assertEqual([c for c in calls(self.s) if c.startswith("swiftc")], [])
+
+    def test_a_failed_build_names_the_compilers_reason_and_leaves_nothing(self) -> None:
+        (Path(self.s) / "swift-fails").touch()
+        self.assertIn("swiftc [1]: main.swift:1:1: error: no such module", self.quietly(text_reader))
+        self.assertEqual(self.readers(), [])
+
+    def test_a_picture_that_cannot_be_read_stops(self) -> None:
+        bad = self.picture("bad", "!\tno picture")
+        self.assertRegex(self.quietly(lambda: read_text([bad])), r"(?s)ERROR 244 .*/bad: no picture")
+
+    def test_apple_vision_reads_a_drawn_name(self) -> None:
+        """The real compiler and the real reader, on a picture drawn here."""
+        write_fake_tool(self.s, "xcode-select", 'exec /usr/bin/xcode-select "$@"\n')
+        write_fake_tool(self.s, "swiftc", 'exec /usr/bin/swiftc "$@"\n')
+        if run_tool("xcode-select", "-p").returncode != 0:
+            self.skipTest("Apple's command line tools are not installed")
+        picture = Path(self.s) / "drawn.png"
+        picture.write_bytes(_drawn("QUIZ243"))
+        got: list[dict[Path, tuple[TextLine, ...]]] = []
+        said = self.quietly(lambda: got.append(read_text([picture])))
+        self.assertEqual(len(got), 1, said)
+        line, = got[0][picture]
+        self.assertEqual(line.text, "QUIZ243")
+        self.assertAlmostEqual(line.x, 80, delta=16)
+        self.assertAlmostEqual(line.y, 80, delta=16)
+        self.assertAlmostEqual(line.height, 56, delta=24)
+
+
+_GLYPHS: Final[dict[str, str]] = {   # 5 wide, 7 high, a row two hex digits
+    "Q": "0e11111115120d", "U": "1111111111110e", "I": "0e04040404040e", "Z": "1f01020408101f",
+    "2": "0e11010204081f", "4": "02060a121f0202", "3": "1f02040201110e"}
+
+
+def _drawn(text: str) -> bytes:
+    """A PNG with TEXT in black on white, 56 pixels high, its corner at (80, 80)."""
+    import struct
+    import zlib
+    zoom, width = 8, 160 + 48 * len(text)
+    rows = [bytearray(b"\xff" * width) for _ in range(216)]
+    for i, c in enumerate(text):
+        for y, bits in enumerate(bytes.fromhex(_GLYPHS[c])):
+            for x in range(5):
+                if bits >> (4 - x) & 1:
+                    left = 80 + (6 * i + x) * zoom
+                    for row in rows[80 + y * zoom:80 + (y + 1) * zoom]:
+                        row[left:left + zoom] = bytes(zoom)
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, len(rows), 8, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"".join(b"\0" + bytes(row) for row in rows))) + chunk(b"IEND", b""))
+
+
+class TestReadMenu(_ReaderTest):
+    """read_menu and read_menus: the names in the recorder's menu, by their place."""
+
+    @staticmethod
+    def cell(number: int, *texts: str) -> list[TextLine]:
+        """What is read in cell NUMBER: its number, and TEXTS below it."""
+        x, y = _MENU_COLUMNS_X[(number - 1) % 2] + 3, _MENU_CELLS_Y + _MENU_ROW * ((number - 1) // 2) + 4
+        return [TextLine(f"{number:02d}", x, y, 20, 14),
+                *(TextLine(t, x, y + 20 * i, 8 * len(t), 14) for i, t in enumerate(texts, 1))]
+
+    def test_eight_cells_two_in_a_row_under_the_bar(self) -> None:
+        lines = [TextLine("0001 Quiz-243", 70, 90, 120, 14), TextLine("01/01", 520, 90, 45, 14)]
+        for n in range(8, 0, -1):   # in no order: the reader gives none
+            lines += self.cell(n, f"Name {n}")
+        menu = read_menu(lines)
+        self.assertEqual(menu.disc_name, "0001 Quiz-243")
+        self.assertEqual(menu.disc(), 243, "the page number is no part of it")
+        self.assertEqual([(c.number, c.text) for c in menu.cells], [(n, f"Name {n}") for n in range(1, 9)])
+
+    def test_the_bars_number_is_told_whatever_the_folder_says(self) -> None:
+        # the copy 218 holds the disc named 219
+        self.assertEqual(Menu("0001 Quiz-219", ()).disc(), 219)
+        self.assertIsNone(Menu("", ()).disc())
+        self.assertIsNone(Menu("Quiz 219 B", ()).disc())
+
+    def test_a_number_read_alone_is_a_name_not_read(self) -> None:
+        menu = read_menu([*self.cell(1, "Quiz Night"), *self.cell(2)])
+        self.assertEqual(menu.cells, (MenuCell(1, "Quiz Night"), MenuCell(2, "")))
+        self.assertEqual((menu.name(2), menu.name(3)), ("", ""))
+
+    def test_a_name_wrapped_inside_a_word_is_one_again(self) -> None:
+        menu = read_menu(self.cell(3, "Quiz Night mit Zwil", "lingen 23.", "1.17"))
+        self.assertEqual(menu.name(3), "Quiz Night mit Zwillingen 23.1.17")
+
+    def test_two_pieces_on_one_line_keep_a_blank(self) -> None:
+        number, name = self.cell(1, "Quiz")
+        self.assertEqual(read_menu([TextLine("Night", name.x + 60, name.y + 2, 40, 14), name, number]).name(1),
+                         "Quiz Night")
+
+    def test_two_names_alike_are_two_entries(self) -> None:
+        menu = read_menu([*self.cell(1, "Quiz Night"), *self.cell(2, "Quiz Night")])
+        self.assertEqual([c.number for c in menu.cells], [1, 2])
+
+    def test_what_is_no_name_stays_out(self) -> None:
+        number, name = self.cell(2, "Quiz Night")
+        picture = TextLine("LIVE", 100, name.y, 60, 14)            # in cell 1's small picture
+        button = TextLine("Weiter", _MENU_COLUMNS_X[0], _MENU_CELLS_Y + 4 * _MENU_ROW + 3, 60, 14)
+        self.assertEqual(read_menu([number, name, picture, button]).cells, (MenuCell(2, "Quiz Night"),))
+
+    def test_a_name_read_with_a_scrap_of_the_small_picture_is_kept(self) -> None:
+        x = _MENU_COLUMNS_X[1]
+        self.assertEqual(read_menu([TextLine("NE Quiz Night", x - 25, 150, 110, 14)]).name(2), "NE Quiz Night")
+
+    # the picture is the copy's text file `menu`; $5 is -i's file, ${10} the picture to make
+    _FFMPEG: Final = r"""printf '%s\n' "ffmpeg $*" >> '{S}/calls'
+d=$(dirname "$5")
+if [ ! -f "$d/menu" ]; then echo 'no video in it' >&2; exit 1; fi
+cp "$d/menu" "${10}"
+"""
+
+    def test_each_copys_enlarged_picture_is_read_at_the_menus_own_places(self) -> None:
+        write_fake_tool(self.s, "ffmpeg", self._FFMPEG)
+        zoom, (left, top, _, _) = _MENU_ZOOM, _MENU_CROP
+        copies: list[Path] = []
+        for name, lines in (("one", self.cell(1, "Quiz Night mit Zwil", "lingen")), ("two", self.cell(8, "Extra"))):
+            copies.append(Path(self.s) / name)
+            copies[-1].mkdir()
+            (copies[-1] / "menu").write_text("".join(
+                f"{(t.x - left) * zoom}\t{(t.y - top) * zoom}\t{t.width * zoom}\t{t.height * zoom}\t{t.text}\n"
+                for t in lines))
+        got: list[dict[Path, Menu]] = []
+        self.quietly(lambda: got.append(read_menus(copies)))
+        self.assertEqual(got, [{copies[0]: Menu("", (MenuCell(1, "Quiz Night mit Zwillingen"),)),
+                                copies[1]: Menu("", (MenuCell(8, "Extra"),))}])
+        self.assertEqual([c for c in calls(self.s) if c.startswith("read-text")], ["read-text 2"])
+
+    def test_a_copy_without_a_menu_picture_is_said_and_empty(self) -> None:
+        write_fake_tool(self.s, "ffmpeg", self._FFMPEG)
+        bare = Path(self.s) / "bare"
+        bare.mkdir()
+        got: list[dict[Path, Menu]] = []
+        said = self.quietly(lambda: got.append(read_menus([bare])))
+        self.assertEqual(got, [{bare: Menu("", ())}])
+        self.assertIn(f"no menu picture in {bare}: no video in it", said)
+
+    def test_ffmpeg_missing_is_one_error(self) -> None:
+        said = self.quietly(lambda: read_menus([Path(self.s) / "a", Path(self.s) / "b"]))
+        self.assertEqual(said.count("ERROR 244 [1]: the DVD menus cannot be read: ffmpeg: "), 1, said)
+
+
+class TestParseName(unittest.TestCase):
+    """parse_name: what a name says of show, day, weekday and part -- and what it does not."""
+
+    SERIES: Final = (Series("Quiz Night", ("Quiz", "Mo-Quiz")), Series("Quiz Night Kids", ("Kids Quiz",)),
+                     Series("Cooking Duel", ("CD",)))
+
+    def name(self, text: str, disc: datetime.date | None = None) -> Name:
+        return parse_name(text, self.SERIES, disc)
+
+    def test_a_date_in_full(self) -> None:
+        for text in ("Quiz Night 23.1.17", "Quiz Night 23.1.2017", "Quiz Night 23. 1. 17", "Quiz 23.1•17"):
+            with self.subTest(text=text):
+                self.assertEqual(self.name(text).date(), datetime.date(2017, 1, 23))
+
+    def test_a_date_without_its_year_is_only_a_day_and_month(self) -> None:
+        for text in ("Quiz 20.4.", "Quiz 20.4.1", "Quiz ca.20.4.", "Quiz 20.4. 20.15"):   # cut off; a time after it
+            with self.subTest(text=text):
+                name = self.name(text, datetime.date(2020, 4, 22))
+                self.assertEqual((name.day_month, name.year, name.date(), name.conflict), ((20, 4), None, None, ""))
+
+    def test_what_looks_like_a_date_and_is_none(self) -> None:
+        for text in ("Quiz 4.Folge", "Quiz 1/2", "Quiz 2.te Folge", "Quiz 1.500 Euro", "Quiz 20.15"):
+            with self.subTest(text=text):
+                self.assertIsNone(self.name(text).day_month)
+
+    def test_the_part(self) -> None:
+        for text, part in (("Quiz 2/4", 2), ("Quiz Teil 2", 2), ("Quiz T2 14.5.18", 2), ("Quiz 14/15", None),
+                           ("Quiz 4.Folge", None), ("Quiz Night", None)):
+            with self.subTest(text=text):
+                self.assertEqual(self.name(text).part, part)
+
+    def test_a_weekday_and_a_word_that_starts_like_one(self) -> None:
+        for text, weekday in (("Mo-Quiz", 0), ("Do. 5.1.23", 3), ("Montag Quiz", 0), ("So ein Quiz", None),
+                              ("Quiz Modern", None), ("Mia Quiz", None)):
+            with self.subTest(text=text):
+                self.assertEqual(self.name(text).weekday, weekday)
+
+    def test_the_longest_word_names_the_show_and_of_equals_the_first(self) -> None:
+        self.assertEqual(self.name("Kids Quiz 3").series, "Quiz Night Kids")
+        self.assertEqual(self.name("Quiz Extra").series, "Quiz Night")
+        self.assertEqual(parse_name("Quiz", (Series("A", ("Quiz",)), Series("B", ("quiz",))), None).series, "A")
+        self.assertIsNone(self.name("Evening News").series)
+
+    def test_letters_the_reader_mixes_up_still_name_the_show(self) -> None:
+        for text in ("Qu1z N1ght", "QUIZNIGHT", "Сooking Duel", "C00king Due1"):   # the third with a Cyrillic letter
+            with self.subTest(text=text):
+                self.assertIsNotNone(self.name(text).series)
+
+    def test_what_contradicts_itself_is_a_question_and_no_date(self) -> None:
+        for text, disc, conflict in (
+                ("Quiz 1.2.17 8.2.17", None, "several dates: 1.2.17, 8.2.17"),
+                ("Quiz 31.2.17", None, "31.2.17 is no date"),
+                ("Di Quiz 23.1.17", None, "Di is written, 2017-01-23 was a Mo"),
+                ("Quiz 23.1.16", datetime.date(2017, 2, 1), "2016-01-23 is written, the disc is of 2017-02-01")):
+            with self.subTest(text=text):
+                name = self.name(text, disc)
+                self.assertEqual((name.conflict, name.date()), (conflict, None))
+        self.assertEqual(self.name("Quiz 1.2.17 / 1.2.17").conflict, "", "one date written twice")
+        self.assertEqual(self.name("Mo Quiz 28.12.15", datetime.date(2016, 1, 9)).date(), datetime.date(2015, 12, 28))
+
+
+class TestAlign(unittest.TestCase):
+    """align: the days of undated recordings, from the order on the discs."""
+
+    MONDAYS: Final = tuple(datetime.date(2018, 1, 8) + datetime.timedelta(weeks=i) for i in range(10))
+
+    @staticmethod
+    def row(title: int, text: str = "Quiz Night", minutes: int = 45, disc: datetime.date | None = None,
+            day: datetime.date | None = None) -> Recording:
+        name = parse_name(text, (Series("Quiz Night"),), None)
+        return Recording(243, title, minutes * 60, name, disc, day or name.date())
+
+    def settled(self, title: int, week: int) -> Recording:
+        return self.row(title, day=self.MONDAYS[week])
+
+    def guide(self, *double: int, titles: Mapping[int, str] | None = None) -> list[tuple[datetime.date, str]]:
+        """An episode every Monday, two on the weeks DOUBLE; TITLES by week."""
+        one = [(day, (titles or {}).get(i, f"Folge {i}")) for i, day in enumerate(self.MONDAYS)]
+        return one + [(self.MONDAYS[i], f"Folge {i} B") for i in double]
+
+    def weeks(self, rows: Sequence[Recording], guide: Iterable[tuple[datetime.date, str]]) -> dict[int, list[int]]:
+        """By title: the weeks proposed, -1 for `none` beside or instead of them."""
+        return {p.title: [self.MONDAYS.index(d) for d in p.days] + ([-1] if p.or_none else [])
+                for p in align(rows, guide)}
+
+    def test_each_hidden_date_of_a_full_row_is_found_again(self) -> None:
+        rows = [self.settled(i + 1, i) for i in range(10)]
+        for i in range(1, 9):
+            with self.subTest(week=i):
+                hidden = [*rows[:i], self.row(i + 1), *rows[i + 1:]]
+                self.assertEqual(self.weeks(hidden, self.guide()), {i + 1: [i]})
+
+    def test_a_broadcast_not_recorded_leaves_alternatives(self) -> None:
+        rows = [self.settled(1, 0), self.row(2), self.row(3), self.settled(4, 4)]
+        self.assertEqual(self.weeks(rows, self.guide()), {2: [1, 2], 3: [2, 3]})
+
+    def test_one_recording_too_many_can_be_either(self) -> None:
+        rows = [self.settled(1, 0), self.row(2), self.row(3), self.settled(4, 2)]
+        # the week between, no broadcast of the guide, or a second recording of the neighbour's
+        self.assertEqual(self.weeks(rows, self.guide()), {2: [0, 1, -1], 3: [1, 2, -1]})
+        self.assertEqual([p.day() for p in align(rows, self.guide())], [None, None])
+
+    def test_a_long_recording_goes_to_the_day_with_two_episodes(self) -> None:
+        for minutes, week in ((88, 1), (45, 2)):
+            with self.subTest(minutes=minutes):
+                rows = [self.settled(1, 0), self.row(2, minutes=minutes), self.settled(3, 3)]
+                self.assertEqual(self.weeks(rows, self.guide(1)), {2: [week]})
+
+    def test_a_weekday_or_a_day_and_month_written_rules_the_others_out(self) -> None:
+        day = self.MONDAYS[3]
+        rows = [self.settled(1, 0), self.row(2, f"Quiz Night {day.day}.{day.month}."), self.settled(3, 9)]
+        self.assertEqual(self.weeks(rows, self.guide()), {2: [3]})
+        rows[1] = self.row(2, "Di-Quiz")
+        self.assertEqual(self.weeks(rows, self.guide()), {2: [-1]})
+
+    def test_one_date_on_two_recordings_is_one_day_for_both(self) -> None:
+        day = self.MONDAYS[3]
+        text = f"Quiz Night {day.day}.{day.month}."
+        rows = [self.settled(1, 0), self.row(2, text), self.row(3, text), self.settled(4, 9)]
+        self.assertEqual(self.weeks(rows, self.guide()), {2: [3], 3: [3]})
+
+    def test_the_rest_of_a_broadcast_cut_in_two_has_its_day(self) -> None:
+        rows = [self.settled(1, 0), self.row(2), self.row(3, "Quiz Night T2"), self.settled(4, 2)]
+        self.assertEqual(self.weeks(rows, self.guide()), {2: [1], 3: [1]})
+
+    def test_a_word_of_the_guides_title_tells_the_day(self) -> None:
+        rows = [self.settled(1, 0), self.row(2, "Quiz Night Zwillinge"), self.settled(3, 6)]
+        self.assertEqual(self.weeks(rows, self.guide(titles={4: "Der Zwillings-Abend"})), {2: [4]})
+        self.assertNotEqual(self.weeks(rows, self.guide()), {2: [4]})
+
+    def test_a_word_most_titles_have_tells_no_day(self) -> None:
+        rows = [self.settled(1, 0), self.row(2, "Quiz Night Folge"), self.settled(3, 3)]
+        self.assertEqual(self.weeks(rows, self.guide(titles={1: "Finale"})), {2: [1, 2]})
+
+    def test_a_title_out_of_reach_speaks_against_no_day(self) -> None:
+        # the day with that title lies after the next settled one: it cannot be meant
+        rows = [self.settled(1, 0), self.row(2, "Quiz Night Zwillinge", minutes=88), self.settled(3, 2)]
+        self.assertEqual(self.weeks(rows, self.guide(titles={7: "Der Zwillings-Abend"})), {2: [1]})
+
+    def test_settled_days_that_run_backwards_part_the_row(self) -> None:
+        rows = [self.settled(1, 0), self.row(2), self.settled(3, 2), self.row(4), self.settled(5, 1), self.row(6),
+                self.settled(7, 3)]
+        got = {p.title: p for p in align(rows, self.guide())}
+        self.assertEqual([got[i].day() for i in (2, 4, 6)], [self.MONDAYS[1], None, self.MONDAYS[2]])
+        self.assertEqual((got[4].days, got[4].evidence), ((), "the settled days around it run backwards"))
+
+    def test_the_discs_date_alone_leaves_the_days_around_it(self) -> None:
+        got, = align([self.row(1, disc=self.MONDAYS[5])], self.guide())
+        self.assertIn(self.MONDAYS[5], got.days)
+        self.assertIsNone(got.day())
+        self.assertLess(max(abs(d - self.MONDAYS[5]).days for d in got.days), 32)
+
+    def test_each_day_passed_over_speaks_against_a_later_one(self) -> None:
+        # nothing settled after it, and a disc written three weeks after the one before
+        rows = [self.settled(1, 0), self.row(2, disc=self.MONDAYS[3])]
+        self.assertEqual(self.weeks(rows, self.guide()), {2: [1, 2]})
+
+    def test_the_order_alone_on_one_side_proposes_nothing(self) -> None:
+        got, = align([self.settled(1, 0), self.row(2)], self.guide())
+        self.assertEqual((got.days, got.or_none), ((), True))
+        self.assertTrue(got.evidence.startswith("only the order speaks for 2018-01-15"), got.evidence)
+
+    def test_a_settled_day_the_guide_lacks_orders_the_others_and_is_its_own(self) -> None:
+        special = self.MONDAYS[1] + datetime.timedelta(days=3)
+        rows = [self.settled(1, 0), self.row(2), self.row(3, day=special), self.row(4), self.settled(5, 3)]
+        self.assertEqual(self.weeks(rows, self.guide()), {2: [1], 4: [2]})
+        # one more before it: the week's broadcast again, or none; never the day the guide does not know
+        rows = [self.settled(1, 1), self.row(2), self.row(3, day=special)]
+        self.assertEqual(self.weeks(rows, self.guide()), {2: [1, -1]})
+
+    def test_the_evidence_names_the_neighbours(self) -> None:
+        got, = align([self.settled(1, 0), self.row(2, "Mo-Quiz", disc=self.MONDAYS[3]), self.settled(3, 2)],
+                     self.guide())
+        self.assertEqual(got.evidence, "after 2018-01-08 (243/01), before 2018-01-22 (243/03), Mo, "
+                                       "disc of 2018-01-29, 45 min")
+
+    def test_an_empty_guide_proposes_nothing(self) -> None:
+        got, = align([self.row(1)], [])
+        self.assertEqual((got.days, got.or_none, got.evidence), ((), True, "the guide is empty"))
 
 
 class TestErrCodes(unittest.TestCase):

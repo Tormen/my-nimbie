@@ -127,3 +127,41 @@ bin_clear	TestFrontBin.test_l_empty_between_two_batches_and_the_next_one_starts_
 bin_count	TestFrontBin.test_m_a_batch_that_was_killed_or_ended_by_ctrl_c_keeps_its_count	a batch that crashed or got Ctrl-C took its count with it
 bin_emptied	TestFrontBin.test_n_a_batch_started_on_a_full_bin_waits_before_its_first_disc	a batch started on a full bin dropped discs onto it
 bin_in_batch	TestFrontBin.test_o_a_count_that_cannot_be_read_stops_before_the_load	a count that cannot be read, taken for 0, would overfill the bin
+read_titles	TestReadTitles.test_a_copy_cut_off_says_what_it_needs_and_has	discs 391, 394, 457: the index needs more sectors than were copied
+_check_film	TestReadTitles.test_a_copy_cut_off_says_what_it_needs_and_has	discs 391, 394, 457: the index needs more sectors than were copied
+_check_film	TestReadTitles.test_a_title_ending_in_zeros_is_a_read_that_failed	disc 351: full length, zeros to the end
+_tail	TestReadTitles.test_a_short_last_cell_of_zeros_is_judged_with_the_one_before	a last cell of padding is no hole
+_tail	TestReadTitles.test_a_title_of_three_sectors_is_whole	the recorder's one-second titles
+_Film	TestReadTitles.test_the_tail_may_span_two_files	a hole over the end of a VOB file
+_Film	TestReadTitles.test_a_missing_file_is_named	a copy without VTS_01_2.VOB
+_read_index	TestReadTitles.test_an_index_that_is_none_or_cut_off	disc 435: VTS_04_0.IFO holds no index
+_Index	TestReadTitles.test_an_index_that_is_none_or_cut_off	an index file that ends too early
+_title	TestReadTitles.test_number_time_and_cells_in_the_players_order	times and cells through the program chains
+HOLE_SECTORS	TestReadTitles.test_the_recorders_own_padding_is_no_hole	29 zero sectors of padding
+_no_ocr	TestReadText.test_without_the_command_line_tools_swiftc_is_never_started	no command line tools: ERROR 244, no dialog
+_ocr_tool	TestReadText.test_a_failed_build_names_the_compilers_reason_and_leaves_nothing	swiftc fails: ERROR 244 with its reason
+text_reader	TestReadText.test_apple_vision_reads_a_drawn_name	the real compiler and Apple Vision
+OCR_SOURCE	TestReadText.test_apple_vision_reads_a_drawn_name	the real compiler and Apple Vision
+read_menus	TestReadMenu.test_each_copys_enlarged_picture_is_read_at_the_menus_own_places	the enlarged picture's places are the menu's own
+_menu_picture	TestReadMenu.test_a_copy_without_a_menu_picture_is_said_and_empty	VIDEO_TS.VOB without a picture
+_joined	TestReadMenu.test_a_name_wrapped_inside_a_word_is_one_again	names broken inside a word
+_joined	TestReadMenu.test_two_pieces_on_one_line_keep_a_blank	one line read as two pieces
+_folded	TestParseName.test_letters_the_reader_mixes_up_still_name_the_show	1 for i, a Cyrillic letter
+_LOOK_ALIKES	TestParseName.test_letters_the_reader_mixes_up_still_name_the_show	1 for i, a Cyrillic letter
+_nearest	TestParseName.test_what_contradicts_itself_is_a_question_and_no_date	a typed year that is not the disc's
+parse_name	TestParseName.test_a_date_without_its_year_is_only_a_day_and_month	`20.4.`, `14.11.1`
+parse_name	TestParseName.test_what_looks_like_a_date_and_is_none	`4.Folge`, `1/2`
+_TYPED_DAY	TestParseName.test_a_date_without_its_year_is_only_a_day_and_month	`20.4.`, `14.11.1`
+_TYPED_WEEKDAY	TestParseName.test_a_weekday_and_a_word_that_starts_like_one	`Mo-Quiz`, `So ein Quiz`
+_TYPED_PART	TestParseName.test_the_part	`2/4`, `Teil 2`, `14/15`
+_runs	TestAlign.test_settled_days_that_run_backwards_part_the_row	243/05 and 244/02 run backwards
+_shares_day	TestAlign.test_one_date_on_two_recordings_is_one_day_for_both	disc 330: `20.4.` twice
+_shares_day	TestAlign.test_the_rest_of_a_broadcast_cut_in_two_has_its_day	a `T2` of 52 minutes
+_common	TestAlign.test_a_word_most_titles_have_tells_no_day	`Folge` in every title
+_words	TestAlign.test_a_word_of_the_guides_title_tells_the_day	a name that quotes the guide's title
+_same_word	TestAlign.test_a_word_of_the_guides_title_tells_the_day	`Zwillinge` and `Zwillings-Abend`
+_Run	TestAlign.test_each_hidden_date_of_a_full_row_is_found_again	one date hidden at a time
+_Run	TestAlign.test_one_recording_too_many_can_be_either	more recordings than broadcasts
+_place	TestAlign.test_a_broadcast_not_recorded_leaves_alternatives	fewer recordings than broadcasts
+_place	TestAlign.test_a_long_recording_goes_to_the_day_with_two_episodes	88 minutes are two episodes
+align	TestAlign.test_each_hidden_date_of_a_full_row_is_found_again	one date hidden at a time
