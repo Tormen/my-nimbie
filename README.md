@@ -17,6 +17,7 @@ disc backup).
 - [Batch Flavors](#batch-flavors)
 - [Configuration](#configuration)
 - [Per-Disc Directory Naming](#per-disc-directory-naming)
+- [Naming Recordings with `catalog`](#naming-recordings-with-catalog)
 - [Monitoring](#monitoring)
 - [Filming the Nimbie](#filming-the-nimbie)
 - [Error Recovery](#error-recovery)
@@ -211,6 +212,7 @@ See also the vendor's [Operation manual](#operation-manual-the-vendors).
 | `cancel` | Cancel a running batch/next (sends SIGINT to the process) |
 | `reset` | Show the device state; bootloader recovery; `--check-gripper`, the marker's last exit |
 | `camera [--seconds N] [-- <command>]` | Film the Nimbie: a still, N seconds, or a command while it runs (see [Filming the Nimbie](#filming-the-nimbie)) |
+| `catalog` | List the recordings on the finished DVD copies, one list for each show (see [Naming Recordings with `catalog`](#naming-recordings-with-catalog)) |
 
 ### Global Options
 
@@ -325,6 +327,7 @@ a path it is printed to stdout)
     on_load_READ_DVD = mkdir -p "$DIR_NAME" && dvdbackup -i "$MOUNT_POINT" -o "$DIR_NAME" -M -v
     # on_load_DEFAULT = ripdvd          # synonym for an existing flavor
     on_validate =                        # optional validation command
+    get_episode_infos =                  # `catalog`'s lookup, e.g. my-plex --get-episode-infos {{series}}
 ```
 
 Available variables in commands (`$VAR` or `${VAR}` syntax):
@@ -382,6 +385,19 @@ Available variables in commands (`$VAR` or `${VAR}` syntax):
     framerate = 5                              # e.g. 30 for OBSBOT Tiny 3; empty: avfoundation default
 ```
 
+**`[catalog]`** and **`[series]`** -- what `catalog` lists, and the shows it knows (see
+[Naming Recordings with `catalog`](#naming-recordings-with-catalog)):
+
+```ini
+[catalog]
+    min_minutes = 2                        # shorter titles are clips and not listed
+    recording_tag = D-{{disc}}.{{title}}   # a recording's name for good
+
+[series]
+    # <its list> = <its name in the library> | <other words the menus use for it>, ...
+    quiz-night = Quiz Night | quiz night, qn
+```
+
 ## State and log files
 
 Every state file of a user lives in `$DATA_BASE_DIR/<user>/my-nimbie/` (mode 700):
@@ -431,6 +447,79 @@ my-nimbie batch --offset 50 readdvd
 # Date-stamped: "2026-03-28_001 - LOTR_DISC_1"
 my-nimbie batch --prefix "{{DATE}}_{{INDEX}}" --name " - {{DVD_TITLE}}" readdvd
 ```
+
+---
+
+## Naming Recordings with `catalog`
+
+`my-nimbie catalog` lists the recordings on the finished DVD copies in `[target_dirs]
+read_dvd`. Beside the copies it writes one list for each show of `[series]`, such as
+`quiz-night.tsv`; recordings of no known show stand in `unknown.tsv`. A copy on another
+disk is linked in, one link for each disc, such as `200 - DVD` pointing at that disc's
+copy. It needs no drive and no Nimbie. The DVDs' menus are read with `ffmpeg` and the
+Mac's own text recognition, whose reader is built once per version (`swiftc`, from the
+Xcode Command Line Tools).
+
+**Read the lists.** Each row is a recording. Short clips are not listed; unfinished and
+damaged copies are named on the screen.
+
+| Column | Meaning |
+|---|---|
+| `recording` | Its name for good: `D-042.2` is disc 42, title 2 |
+| `proposed` | The one day that the order of the discs, the weekday and the length leave |
+| `length` | How long it runs |
+| `date` | Its day, from the menu or from your answer |
+| `episode`, `folge` | The guide's number for that day, and the running number where the guide's title is one, such as `Folge 788` |
+| `library` | What your library has of it: the numbers of the file, or its name |
+| `menu` | The text of the DVD's menu |
+| `note` | What speaks for the proposal, or the days to choose from when there are several; why something is missing, or why your answer does not count |
+| `dir`, `copy` | The DVD folder, empty when the copy is gone, and six characters naming its content |
+
+The lists are made anew by every run and are read-only. Write into `answers.tsv`
+instead.
+
+**Answer in `answers.tsv`**, beside the lists. The file is yours: the first run makes it,
+and no run writes into it again. One line for each recording, its name and what is right:
+
+    D-042.2  2017-01-23              a day: also 23.1.17, 23.1.2017
+    D-042.3  Quiz Night              the show
+    D-042.4  Quiz Night 23.1.17      both
+    D-042.5  S03E07-E08              the episode, when a day has several
+    D-042.6  omit                    not wanted
+
+To accept proposals, copy the columns `recording` and `proposed` into it, of as many rows
+as you like; the header may come along. What a line says takes the place of what the menu
+says. Deleting a line takes the answer back. A recording has one line: of two, neither
+counts. Lines starting with `#` are yours to use. A line that does not count is named by
+every run, with its reason.
+
+**Numbers.** `[commands] get_episode_infos` prints the episode guide and the library's
+files of one show, offline; the show's name takes the place of `{{series}}`, as one
+argument. A recording's number comes from the guide, by its day. A day with two entries
+that follow each other in one season gives a double, `S03E07-E08`, when the recording runs
+80 minutes or more. A shorter one, or a day with other entries, gets no number until you
+type its episode. A recording without a day, or with a day the guide does not have, has no
+number either. While a show's guide has gaps, an episode you type is taken as typed, and
+the note says that it is not checked. Without `get_episode_infos` the lists are made
+without numbers.
+
+**Shows.** A show is known when it has a line in `[series]`: the name of its list, in small
+letters, then its name as the library has it, then the other words menus use for it; the
+longest match wins. A show whose key changes gets a new list, and the old one goes to the
+trash. A file of that name that `catalog` did not make is left as it is, and named.
+
+**What is kept.** `.catalog/discs.json`, beside the copies, holds what was read from each
+disc, so a menu is read once, and a recording keeps its row when you remove its copy.
+Without that file everything is read again, from the copies that are left. The first run
+fixes `recording_tag` for this folder, as your answers name the recordings by it: a form
+that begins with a letter and holds `{{disc}}` and `{{title}}`.
+
+`--dry` reads and says the same and writes nothing. `-V` also names each recording on the
+screen. Two runs at once are refused.
+
+**Exit status.** 0: done, also when there was nothing to do; copies that are not usable are
+only named. 1: an answer or a menu could not be read, a show could not be looked up, or
+something could not be written; the rest was done. 2: usage. 130: interrupted.
 
 ---
 

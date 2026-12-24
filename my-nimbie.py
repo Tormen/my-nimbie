@@ -481,10 +481,13 @@ def _needs_usb(argv: list[str]) -> bool:
     """Whether this command line can reach the hardware -- the venv exists
     only for pyusb.  Help, version and --create-config only print or write a
     file, so they answer even where no venv can be created (a daemon asking
-    --help whether the tool has tests)."""
+    --help whether the tool has tests); catalog reads copies, on any Mac."""
     if any(a in ("-h", "--help", "--create-config") for a in argv[1:]):
         return False
-    return not (len(argv) > 1 and argv[1] in ("help", "version", "--version"))
+    # the verb is the first word that is no global option, nor the file of one
+    verb = next((a for before, a in zip(argv, argv[1:]) if before not in ("-c", "--config") and "/" not in a
+                 and (not a.startswith("-") or a in ("--version", "--catalog"))), "")
+    return verb.lstrip("-") not in ("help", "version", "catalog")
 
 
 # Run inside our venv whenever it is there -- every command then runs on the
@@ -577,6 +580,7 @@ _my-nimbie() {
         'reset:Show the device state; bootloader recovery'
         'monitor:Start real-time status monitor (USB state + hardware polling)'
         'camera:Film the Nimbie: a still, --seconds N, or -- <command> while it runs'
+        'catalog:List the recordings on the finished DVD copies, one list for each show'
         'probe:Send one read-only packet (--raw <hex>)'
     )
 
@@ -890,6 +894,7 @@ DEFAULT_CONFIG = {
         "on_load_rip_audiocd": '',
         "on_load_read_dvd":    '',
         "on_validate": "",
+        "get_episode_infos": "",
     },
     "target_dirs": {
         "default":     "",
@@ -923,6 +928,11 @@ DEFAULT_CONFIG = {
         "video_size": "1600x1200",
         "framerate": "5",
     },
+    "catalog": {
+        "min_minutes": "2",
+        "recording_tag": "D-{{disc}}.{{title}}",
+    },
+    "series": dict[str, str](),   # the user's own keys
 }
 
 SITE_CONF = "/LINKS/default/site.conf"   # the ONE site path in this tool: read_site()
@@ -3855,6 +3865,11 @@ def generate_example_config():
     # run stops, the disc in the drive). If empty (default), the on_load exit code decides.
     on_validate =
 
+    # For "catalog": prints the episode guide and the library's files of one show, offline, e.g.
+    # my-plex --get-episode-infos {{series}}. The show's name takes the place of {{series}}, as one
+    # argument. Empty: the lists are made without episode numbers.
+    get_episode_infos =         # default: (empty)
+
 [target_dirs]
     # Base output directories for each batch flavor.
     # REQUIRED: either set here or pass --target-dir on the command line.
@@ -3968,6 +3983,21 @@ def generate_example_config():
     # video_size = 1920x1080, framerate = 30
     video_size = 1600x1200      # default: 1600x1200
     framerate = 5               # default: 5
+
+[catalog]
+    # `my-nimbie catalog` lists the recordings on the copies in [target_dirs] read_dvd.
+    # Titles shorter than this many minutes are clips and not listed
+    min_minutes = 2             # default: 2
+
+    # A recording's name for good; it begins with a letter. D-042.2 is disc 42, title 2.
+    # The first run fixes it for the folder of the copies.
+    recording_tag = D-{{disc}}.{{title}}   # default: D-{{disc}}.{{title}}
+
+[series]
+    # The shows `my-nimbie catalog` knows, one line each: the name of its list, in small
+    # letters, then its name as the library has it, then, behind a |, other words the DVDs'
+    # menus use for it. The longest match wins; a recording of no show stands in unknown.tsv.
+    # quiz-night = Quiz Night | quiz night, qn
 """
 
 
@@ -11104,7 +11134,7 @@ def write_lists(folder: Path, rows: Iterable[Row], series: Mapping[str, Series])
     `lists_of` names, and make the answers file when there is none. A list that
     is no longer one goes to the trash. Gives the names of the files that could
     not be brought up to date, each said with its reason: only what a run wrote
-    is ever replaced or removed."""
+    is ever replaced or removed. With --dry the same is said, nothing done."""
     lists = lists_of(rows, series)
     stay = [folder / name for name in (*lists, ANSWERS_FILE)]
     left: list[str] = []
@@ -11115,12 +11145,15 @@ def write_lists(folder: Path, rows: Iterable[Row], series: Mapping[str, Series])
             _say(f"{path} is not my-nimbie's and stays as it is: move it away, and the next run writes this list")
             continue
         try:
-            if not path.exists() or path.read_bytes() != text.encode():
+            if not dry_run and (not path.exists() or path.read_bytes() != text.encode()):
                 write_shared(str(path), text, 0o444)
         except OSError as e:
             err("256", f"{path} cannot be written: {e.strerror}")
     for path in sorted(folder.glob("*.tsv")):
         if not _made_here(path) or any(its.exists() and path.samefile(its) for its in stay):
+            continue
+        if dry_run:
+            _say(f"[DRY-RUN] Would move {path.name} to the trash: no recording belongs in it any more")
             continue
         try:
             r = run_tool("trash", str(path))
@@ -11133,11 +11166,161 @@ def write_lists(folder: Path, rows: Iterable[Row], series: Mapping[str, Series])
         else:
             _say(f"{path.name} is in the trash: no recording belongs in it any more")
     try:
-        with contextlib.suppress(FileExistsError), open(folder / ANSWERS_FILE, "x", encoding="utf-8") as f:
-            f.write(_ANSWERS_START)
+        if not dry_run:
+            with contextlib.suppress(FileExistsError), open(folder / ANSWERS_FILE, "x", encoding="utf-8") as f:
+                f.write(_ANSWERS_START)
     except OSError as e:
         err("257", f"{folder / ANSWERS_FILE} cannot be made: {e.strerror}")
     return tuple(left)
+
+
+def config_series(config: configparser.ConfigParser) -> dict[str, Series]:
+    """The shows in the config's [series], by the key that names their lists:
+    `quiz-night = Quiz Night | quiz night, qn`. A line that cannot be one stops
+    the run (ERROR 259)."""
+    shows: dict[str, Series] = {}
+    for key, value in config.items("series", raw=True):
+        name, _, words = (part.strip() for part in value.partition("|"))
+        same = next((other for other, show in shows.items() if _folded(show.name) == _folded(name)), None)
+        why = ""
+        if f"{key}.tsv" in (ANSWERS_FILE, f"{_NO_SHOW}.tsv"):
+            why = f"{key}.tsv is no show's list: take another key"
+        elif not re.fullmatch(r"\w[\w.-]*", key):
+            why = "the key names a file: it begins with a letter or a digit and holds only those, `-`, `_` and `.`"
+        elif not _folded(name):
+            why = "a show needs its name, as in `quiz-night = Quiz Night | quiz night, qn`"
+        elif same is not None:
+            why = f"`{same}` has that name already"
+        if why:
+            err("259", f"[series] `{key} = {value}`: {why}")
+        shows[key] = Series(name, tuple(filter(None, map(str.strip, words.split(",")))))
+    return shows
+
+
+def _min_minutes(config: configparser.ConfigParser) -> float:
+    """How long a title runs that is a recording and no clip, by the config."""
+    value = config.get("catalog", "min_minutes", raw=True)
+    with contextlib.suppress(ValueError):
+        if 0 <= float(value) < math.inf:
+            return float(value)
+    err("260", f"[catalog] min_minutes = `{value}`: it is a number of minutes, such as 2")
+
+
+@contextlib.contextmanager
+def _catalog_lock(folder: Path) -> Generator[None]:
+    """The catalog of the copies in FOLDER for this run alone, until it ends in
+    whatever way; a second run is refused (ERROR 262)."""
+    path = folder / DISCS_FILE.parent / "lock"
+    try:
+        path.parent.mkdir(exist_ok=True)
+        held = open(path, "a")
+    except OSError as e:
+        err("261", f"{path} cannot be made: {e.strerror}")
+    with held:
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            err("262", f"another `my-nimbie catalog` is at work in {folder}: wait until it has ended"
+                if isinstance(e, BlockingIOError) else f"{path} cannot be locked: {e.strerror}")
+        yield
+
+
+def _tell(what: str, why: str) -> None:
+    """WHAT went wrong with a show or an answer, and WHY below it, on stderr."""
+    print("\n".join([*wrap_kept(what, STOP_WIDTH, "", "  "), *wrap_kept(why, STOP_WIDTH, "  why:    ", " " * 10)]),
+          file=sys.stderr)
+
+
+def _look_up(command: str, shows: Iterable[Series]) -> dict[str, SeriesReply]:
+    """What COMMAND says of each of SHOWS, by their names. A show it says
+    nothing of, and a guide with gaps, is said once."""
+    replies: dict[str, SeriesReply] = {}
+    for show in shows:
+        reply = replies[show.name] = known_episodes(command, show.name)
+        entries = len(reply.guide)
+        if reply.failed:
+            _tell(f"{show.name}: no guide and no library files, so no numbers", reply.failed)
+        elif reply.state == "partial":
+            _say(f"{show.name}: the guide is partial, with {entries} {'entry' if entries == 1 else 'entries'}: a day "
+                 f"it lacks gets no number, and an episode you type is not checked")
+        elif reply.state == "missing":
+            _say(f"{show.name}: the guide is missing: no day gets a number, and an episode you type is not checked")
+    return replies
+
+
+def _tell_answers(answers: Answers, rows: Iterable[Row], form: str) -> bool:
+    """Name each of ANSWERS that does not count, by its line; whether there is one."""
+    listed = {row.recording: row.unreadable for row in rows}
+    wrong = {recording: (answer.line, why) for recording, answer in answers.by_recording.items()
+             if (why := listed.get(recording, "no list has such a recording"))}
+    if answers.lost:
+        lines = f"line {answers.lost[0]} does" if len(answers.lost) == 1 else f"lines {in_words(answers.lost, 'and')} do"
+        _tell(f"{ANSWERS_FILE} {lines} not count",
+              f"an answer begins with its recording, such as {recording_tag(form, 42, 2)}")
+    for recording, (line, why) in sorted(wrong.items(), key=lambda item: item[1]):
+        _tell(f"{ANSWERS_FILE} line {line} does not count, for {recording}", why)
+    return bool(answers.lost or wrong)
+
+
+def _tell_list(name: str, rows: Sequence[Row], width: int) -> None:
+    """The line on the list NAME, WIDTH wide, and with -V one on each of its ROWS."""
+    dated = sum(row.day is not None for row in rows)
+    proposed = sum(row.proposed is not None for row in rows)
+    parts = [f"{len(rows)} {'recording' if len(rows) == 1 else 'recordings'}"
+             f"{' of no known show' if name == f'{_NO_SHOW}.tsv' else ''}",
+             f"{dated} with a day" if dated else "", f"{proposed} proposed" if proposed else ""]
+    msg(f"{name:<{width}}  {', '.join(filter(None, parts))}")
+    for row in rows if verbose else ():
+        when = str(row.day or (f"{row.proposed} proposed" if row.proposed else "no day"))
+        cells = (row.recording, _COLUMNS["length"](row), when, _spans(row.episodes), row.menu, _note(row),
+                 _COLUMNS["dir"](row))
+        msg("\n".join(wrap_kept("  ".join(filter(None, cells)), STOP_WIDTH, "  ", "      ")))
+
+
+def cmd_catalog(config: configparser.ConfigParser, _args: argparse.Namespace) -> int:
+    """`catalog`: bring the lists beside the finished copies up to date. 1 when
+    a menu or an answer could not be read, a show could not be looked up or a
+    list not be written, the rest being done; else 0."""
+    copies = config.get("target_dirs", "read_dvd").strip()
+    folder = Path(copies)
+    if not copies or not folder.is_dir():
+        err("263", f"[target_dirs] read_dvd = `{copies}` is no folder: it names the one that holds the DVD copies")
+    series, min_minutes = config_series(config), _min_minutes(config)
+    form = config.get("catalog", "recording_tag", raw=True).strip()
+    recording_tag(form, 1, 1)   # refuses a form that names no recording, before anything is read
+    command = config.get("commands", "get_episode_infos", raw=True).strip()
+    answers_file = folder / ANSWERS_FILE
+    with contextlib.nullcontext() if dry_run else _catalog_lock(folder):
+        kept = read_discs_file(folder)
+        if kept is not None and kept.recording_tag != form:
+            _say(f"The recordings here keep the names of the first run, by `{kept.recording_tag}`: your answers go by "
+                 f"them. The config's recording_tag = `{form}` is not used")
+            form = kept.recording_tag
+        discs = read_discs(folder, kept.discs if kept else {})
+        text = answers_text(answers_file, kept is not None and kept.had_answers)
+        now = DiscsFile(form, answers_file.exists(), discs)
+        answers = read_answers(text, form, series)
+        replies = _look_up(command, series.values()) if command else {}
+        if series and not command:
+            _say("No episode numbers and nothing of the library: [commands] get_episode_infos is not set")
+        rows = settle(discs, answers, replies, series, form, min_minutes)
+        wrong = _tell_answers(answers, rows, form)
+        if now != kept and not dry_run:
+            write_discs_file(folder, now)
+        left = write_lists(folder, rows, series)
+    lists = {name: its for name, its in lists_of(rows, series).items() if name not in left}
+    for name, its in lists.items():
+        _tell_list(name, its, max(map(len, lists)))
+    if not rows:
+        msg(f"No list: no copy has a recording of {min_minutes:g} minutes or more")
+    elif not series:
+        _say("No show is known yet, so every recording is in unknown.tsv: name your shows in the config's [series], "
+             "a line each such as `quiz-night = Quiz Night | quiz night, qn` (`my-nimbie config` says where it is)")
+    msg(f"Your answers go into {answers_file}")
+    if dry_run:
+        msg("  [DRY-RUN] Nothing was written")
+    unread = any(disc.path is not None and disc.menu is None for disc in discs.values())
+    return int(wrong or unread or bool(left) or any(reply.failed for reply in replies.values()))
 
 
 # ---------------------------------------------------------------------------
@@ -11242,7 +11425,9 @@ class TestExpandNamingVars(unittest.TestCase):
         # the example config, the help texts and the README show the form the tool reads, and no other
         shown = generate_example_config() + CONFIG_VARS_HELP + OFFSET_HELP + build_parser().format_help() + "".join(
             sub.format_help() for sub in subcommand_parsers(build_parser()).values()) + readme_or_skip(self)
-        names = {"INDEX", "DISC_NR", "MEDIA_TYPE", "DVD_TITLE", "FLAVOR", "DATE"}
+        names = {"INDEX", "DISC_NR", "MEDIA_TYPE", "DVD_TITLE", "FLAVOR", "DATE",
+                 "disc", "title",   # of recording_tag
+                 "series"}          # of get_episode_infos
         self.assertEqual({m for m in re.findall(r"\{\{(\w+)\}\}", shown)}, names)
         self.assertEqual(re.findall(r"(?<!\{)\{(?:%s)\}" % "|".join(sorted(names)), shown), [])
 
@@ -25530,6 +25715,336 @@ class TestWriteLists(unittest.TestCase):
             self.assertIn(": Permission denied", said.getvalue())
 
 
+class TestCatalog(_CopiesTest):
+    """The verb `catalog`: from the copies, the answers and the lookups to the lists."""
+
+    GUIDE: Final = ("# guide\tcomplete\t/library/quiz\tQuiz Night\n2017-01-16\tS07E02\tFolge 702\t-\n"
+                    "2017-01-23\tS07E03\tFolge 703\t-\n# end\t2\tQuiz Night\n")
+
+    def setUp(self) -> None:
+        from unittest import mock
+        super().setUp()
+        rest = mock.patch(f"{__name__}.ANSWERS_REST", 0)   # no run waits for the file the one before it made
+        rest.start()
+        self.addCleanup(rest.stop)
+        self.conf = Path(self.s) / "conf"
+        self.answers = self.folder / "answers.tsv"
+        self.set("get_episode_infos", f"{self.s}/bin/guide {{{{series}}}}")
+        with open(self.conf, "a") as f:
+            f.write("    quiz-night = Quiz Night | mo-quiz\n")
+        # a reply for each show in a file of its name
+        write_fake_tool(self.s, "guide", "echo \"guide $*\" >> '{S}/calls'\n"
+                                         "[ -f '{S}'/\"$1.reply\" ] || { echo \"no show is called '$1'\" >&2; exit 1; }\n"
+                                         "cat '{S}'/\"$1.reply\"\n")
+        self.reply("Quiz Night", self.GUIDE)
+
+    def set(self, key: str, value: str) -> None:
+        text, n = re.subn(rf"(?m)^(    {key} =).*$", lambda m: f"{m[1]} {value}", self.conf.read_text())
+        self.assertEqual(n, 1, key)
+        self.conf.write_text(text)
+
+    def shows(self, *lines: str) -> None:
+        """Make LINES the config's [series]."""
+        head = self.conf.read_text().partition("[series]\n")[0]
+        self.conf.write_text(f"{head}[series]\n" + "".join(f"    {line}\n" for line in lines))
+
+    def reply(self, show: str, text: str) -> None:
+        (Path(self.s) / f"{show}.reply").write_text(text)
+
+    def answer(self, text: str) -> None:
+        """TEXT is the answers file, typed a while ago."""
+        self.answers.write_text(text)
+        os.utime(self.answers, (time.time() - 60, time.time() - 60))
+
+    def run_it(self) -> tuple[int, list[str], str]:
+        """`catalog`'s status, its lines, and what it says on stderr as one line."""
+        out, said = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(said):
+            rc = cmd_catalog(load_config(str(self.conf)), argparse.Namespace())
+        lines = said.getvalue().splitlines()
+        self.assertLessEqual(max(map(len, [*lines, *out.getvalue().splitlines()])), STOP_WIDTH + len(self.s))
+        return rc, out.getvalue().splitlines(), " ".join(" ".join(x for x in lines if "Building the" not in x).split())
+
+    def refused(self) -> str:
+        """What `catalog` says that stops at its start, nothing read or made."""
+        said = io.StringIO()
+        with self.assertRaises(Stopped), contextlib.redirect_stderr(said):
+            cmd_catalog(load_config(str(self.conf)), argparse.Namespace())
+        self.assertEqual((os.listdir(self.folder), calls(self.s)), ([], []))
+        return " ".join(said.getvalue().split())
+
+    def cells(self, name: str) -> dict[str, dict[str, str]]:
+        """The rows of the list NAME, by recording and column."""
+        _, columns, *lines = (self.folder / name).read_text().splitlines()
+        rows = [dict(zip(columns.split("\t"), line.split("\t"))) for line in lines]
+        return {row["recording"]: row for row in rows}
+
+    def files(self) -> dict[str, tuple[int, int]]:
+        """Each file beside the copies and below `.catalog`, with what changes when it is written."""
+        return {str(path.relative_to(self.folder)): (path.stat().st_ino, path.stat().st_mtime_ns)
+                for path in [*self.folder.glob("*.tsv"), *self.folder.glob(".catalog/*")]}
+
+    def test_a_run_writes_the_lists_and_says_what_they_hold(self) -> None:
+        self.copy("243 - DVD", text="Mo-Quiz 23.1.17")
+        self.copy("244 - DVD", text="Home video")
+        self.copy("351 - DVD", zeros=range(50, 100))
+        rc, out, said = self.run_it()
+        self.assertEqual((rc, out), (0, ["quiz-night.tsv  1 recording, 1 with a day",
+                                         "unknown.tsv     1 recording of no known show",
+                                         f"Your answers go into {self.answers}"]))
+        self.assertEqual(said, f"Reading 2 finished copies in {self.folder} Skipped 351 title 1 ends in zeros")
+        row = self.cells("quiz-night.tsv")["D-243.1"]
+        self.assertEqual((row["date"], row["episode"], row["folge"]), ("2017-01-23", "S07E03", "Folge 703"))
+        self.assertEqual(list(self.cells("unknown.tsv")), ["D-244.1"])
+        self.assertEqual(sorted(self.files()), [".catalog/discs.json", ".catalog/lock", "answers.tsv",
+                                                "quiz-night.tsv", "unknown.tsv"])
+
+    def test_what_nothing_changed_is_not_written_again(self) -> None:
+        self.copy("243 - DVD")
+        self.run_it()
+        self.run_it()   # the first one that finds an answers file
+        before = self.files()
+        self.assertEqual(self.run_it()[0], 0)
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.menus_read(), 1)
+
+    def test_a_recording_keeps_its_row_when_its_copy_goes(self) -> None:
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        self.run_it()
+        shutil.rmtree(self.folder / "243 - DVD")
+        rc, out, said = self.run_it()
+        self.assertEqual((rc, out[0]), (0, "quiz-night.tsv  1 recording, 1 with a day"))
+        self.assertEqual(said, f"Reading 0 finished copies in {self.folder}")
+        row = self.cells("quiz-night.tsv")["D-243.1"]
+        self.assertEqual((row["episode"], row["dir"], row["note"]), ("S07E03", "", "copy not there"))
+
+    def test_an_answer_counts_and_one_that_does_not_is_named_by_its_line(self) -> None:
+        for number in (243, 244, 245):
+            self.copy(f"{number} - DVD")
+        self.answer("D-243.1 23.1.17\nD-244.1 S99E01\nD-900.1 omit\nmy notes\nD-245.1 omit\nD-245.1 16.1.17\n\n7\n")
+        rc, out, said = self.run_it()
+        self.assertEqual((rc, out[0]), (1, "quiz-night.tsv  3 recordings, 1 with a day"))
+        self.assertEqual(said, " ".join((
+            f"Reading 3 finished copies in {self.folder}",
+            "answers.tsv lines 4 and 8 do not count why: an answer begins with its recording, such as D-042.2",
+            "answers.tsv line 2 does not count, for D-244.1 why: the guide has no S99E01",
+            "answers.tsv line 3 does not count, for D-900.1 why: no list has such a recording",
+            "answers.tsv line 5 does not count, for D-245.1 why: lines 5 and 6 are about it; a recording has one line")))
+        self.assertEqual(self.cells("quiz-night.tsv")["D-243.1"]["episode"], "S07E03")
+        self.answer("D-243.1 23.1.17\nx\n")
+        self.assertIn("answers.tsv line 2 does not count why: an answer begins", self.run_it()[2])
+
+    def test_answers_that_counted_are_not_lost_with_their_file(self) -> None:
+        self.copy("243 - DVD")
+        self.run_it()
+        self.answer("D-243.1 23.1.17\n")
+        self.run_it()
+        before = self.files()
+        self.answers.unlink()
+        said = io.StringIO()
+        with self.assertRaises(Stopped), contextlib.redirect_stderr(said):
+            self.run_it()
+        self.assertEqual({**self.files(), "answers.tsv": before["answers.tsv"]}, before)
+
+    def test_what_is_typed_during_a_run_stays_and_counts_in_the_next(self) -> None:
+        self.copy("243 - DVD")
+        self.answer("")
+        write_fake_tool(self.s, "guide", "echo 'D-243.1 23.1.17' > '{S}/out/answers.tsv'\ncat '{S}'/\"$1.reply\"\n")
+        self.run_it()
+        self.assertEqual(self.answers.read_text(), "D-243.1 23.1.17\n")
+        self.assertEqual(self.cells("quiz-night.tsv")["D-243.1"]["date"], "")
+        self.answer(self.answers.read_text())
+        self.run_it()
+        self.assertEqual(self.cells("quiz-night.tsv")["D-243.1"]["date"], "2017-01-23")
+
+    def test_each_show_that_lacks_its_guide_is_named_once(self) -> None:
+        self.copy("243 - DVD")
+        self.copy("244 - DVD")
+        self.shows("quiz-night = Quiz Night", "cooking = Cooking Duel", "garden = Garden Hour", "chess = Chess TV")
+        self.reply("Cooking Duel", "# guide\tpartial\t-\t-\n2017-01-16\tS07E02\t-\t-\n# end\t1\tCooking Duel\n")
+        self.reply("Garden Hour", "# guide\tmissing\t-\t-\n# end\t0\tGarden Hour\n")
+        rc, out, said = self.run_it()
+        self.assertEqual((rc, out[0]), (1, "quiz-night.tsv  2 recordings, 2 proposed"))
+        self.assertEqual(said, " ".join((
+            f"Reading 2 finished copies in {self.folder}",
+            "Cooking Duel: the guide is partial, with 1 entry: a day it lacks gets no number, and an episode you type is "
+            "not checked",
+            "Garden Hour: the guide is missing: no day gets a number, and an episode you type is not checked",
+            f"Chess TV: no guide and no library files, so no numbers why: {self.s}/bin/guide ended with 1: no show is "
+            "called 'Chess TV'")))
+        self.shows("cooking = Cooking Duel", "garden = Garden Hour")
+        self.assertEqual(self.run_it()[0], 0, "a guide with gaps is no failure")
+
+    def test_without_a_lookup_the_lists_have_no_numbers(self) -> None:
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        self.set("get_episode_infos", "")
+        rc, out, said = self.run_it()
+        self.assertEqual((rc, out[0]), (0, "quiz-night.tsv  1 recording, 1 with a day"))
+        self.assertTrue(said.endswith("No episode numbers and nothing of the library: [commands] get_episode_infos is "
+                                      "not set"), said)
+        self.assertEqual(self.cells("quiz-night.tsv")["D-243.1"]["episode"], "")
+
+    def test_without_shows_it_says_how_to_name_one(self) -> None:
+        self.shows()
+        rc, out, said = self.run_it()
+        self.assertEqual((rc, out), (0, ["No list: no copy has a recording of 2 minutes or more",
+                                         f"Your answers go into {self.answers}"]))
+        self.assertEqual(said, f"Reading 0 finished copies in {self.folder}")
+        self.copy("243 - DVD")
+        rc, out, said = self.run_it()
+        self.assertEqual((rc, out[0]), (0, "unknown.tsv  1 recording of no known show"))
+        self.assertTrue(said.endswith(
+            "No show is known yet, so every recording is in unknown.tsv: name your shows in the config's [series], a line "
+            "each such as `quiz-night = Quiz Night | quiz night, qn` (`my-nimbie config` says where it is)"), said)
+        self.assertEqual(calls(self.s).count("guide"), 0)
+
+    def test_dry_says_the_same_and_writes_nothing(self) -> None:
+        from unittest import mock
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        with mock.patch(f"{__name__}.dry_run", True):
+            dry = self.run_it()
+        self.assertEqual(os.listdir(self.folder), ["243 - DVD"])
+        rc, out, said = self.run_it()
+        self.assertEqual(dry, (rc, [*out, "  [DRY-RUN] Nothing was written"], said))
+        self.shows("quiz = Quiz Night")
+        (self.folder / "quiz.tsv").write_text("mine\n")
+        before = self.files()
+        with mock.patch(f"{__name__}.dry_run", True):
+            rc, out, said = self.run_it()
+        self.assertEqual((rc, out), (1, [f"Your answers go into {self.answers}", "  [DRY-RUN] Nothing was written"]))
+        self.assertIn(f"{self.folder / 'quiz.tsv'} is not my-nimbie's and stays as it is", said)
+        self.assertIn("[DRY-RUN] Would move quiz-night.tsv to the trash: no recording belongs in it any more", said)
+        self.assertEqual(self.files(), before)
+
+    def test_verbose_adds_a_line_for_each_recording_and_nothing_else(self) -> None:
+        from unittest import mock
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        self.copy("244 - DVD")
+        self.answer("D-244.1 omit\n")
+        rc, out, said = self.run_it()
+        with mock.patch(f"{__name__}.verbose", True):
+            more = self.run_it()
+        added = [line for line in more[1] if line not in out]
+        self.assertEqual((more[0], [line for line in more[1] if line in out], more[2]), (rc, out, said))
+        text = " ".join(" ".join(added).split())
+        self.assertIn(f"D-243.1 0:45:00 2017-01-23 S07E03 Quiz Night 23.1.17 {os.path.realpath(self.folder)}/243 - DVD",
+                      text)
+        self.assertIn("D-244.1 0:45:00 no day Quiz Night you said omit ", text)
+
+    def test_the_first_run_fixes_the_recordings_names(self) -> None:
+        self.copy("243 - DVD")
+        self.run_it()
+        self.set("recording_tag", "QN{{disc}}-{{title}}")
+        rc, _, said = self.run_it()
+        self.assertEqual((rc, list(self.cells("quiz-night.tsv"))), (0, ["D-243.1"]))
+        self.assertIn("The recordings here keep the names of the first run, by `D-{{disc}}.{{title}}`: your answers go by "
+                      "them. The config's recording_tag = `QN{{disc}}-{{title}}` is not used", said)
+        self.assertEqual(self.run_it()[2].count("is not used"), 1)
+
+    def test_what_could_not_be_done_ends_with_1(self) -> None:
+        self.copy("243 - DVD")
+        (self.folder / "quiz-night.tsv").write_text("mine\n")
+        self.assertEqual(self.run_it()[:2], (1, [f"Your answers go into {self.answers}"]), "a list not written")
+        (self.folder / "quiz-night.tsv").unlink()
+        self.assertEqual(self.run_it()[0], 0)
+        write_fake_tool(self.s, "ffmpeg", "exit 1\n")
+        self.copy("244 - DVD")
+        write_fake_tool(self.s, "ffmpeg", "exit 1\n")
+        rc, _, said = self.run_it()
+        self.assertEqual((rc, "No menu could be read of #244" in said), (1, True), said)
+        self.assertEqual(self.cells("unknown.tsv")["D-244.1"]["note"], "its menu could not be read")
+
+    def test_a_config_it_cannot_work_with_stops_it_at_the_start(self) -> None:
+        good = self.conf.read_text()
+        for key, name, why in (("Answers", "Quiz", "answers.tsv is no show's list: take another key"),
+                               ("UNKNOWN", "Quiz", "unknown.tsv is no show's list: take another key"),
+                               ("quiz/night", "Quiz", "the key names a file: it begins with"),
+                               (".quiz", "Quiz", "the key names a file: it begins with"),
+                               ("quiz", "", "a show needs its name, as in"), ("quiz", "| quiz", "a show needs its name"),
+                               ("mo-quiz", "quiz  night", "`quiz-night` has that name already")):
+            with self.subTest(key=key, name=name):
+                self.shows("quiz-night = Quiz Night", f"{key} = {name}")
+                said = self.refused()
+                self.assertIn(f"ERROR 259 [1]: [series] `{key.lower()} = ", said)
+                self.assertIn(why, said)
+        self.conf.write_text(good)
+        for key, value, why in (
+                ("min_minutes", "two", "ERROR 260 [1]: [catalog] min_minutes = `two`: it is a number of minutes"),
+                ("min_minutes", "-1", "ERROR 260"), ("min_minutes", "nan", "ERROR 260"), ("min_minutes", "", "ERROR 260"),
+                ("recording_tag", "{{disc}}.{{title}}", "ERROR 246"),
+                ("read_dvd", "", "ERROR 263 [1]: [target_dirs] read_dvd = `` is no folder"),
+                ("read_dvd", f"{self.s}/none", f"ERROR 263 [1]: [target_dirs] read_dvd = `{self.s}/none` is no folder")):
+            with self.subTest(key=key, value=value):
+                self.set(key, value)
+                self.assertIn(why, self.refused())
+                self.conf.write_text(good)
+
+    def test_the_shows_of_the_config(self) -> None:
+        self.shows("Quiz-Night = 100% Quiz | quiz night,  qn ,", "k\u00fcche.2 = K\u00fcchenduell")
+        self.assertEqual(config_series(load_config(str(self.conf))),
+                         {"quiz-night": Series("100% Quiz", ("quiz night", "qn")), "k\u00fcche.2": Series("K\u00fcchenduell")})
+        self.shows()
+        self.assertEqual(config_series(load_config(str(self.conf))), {})
+
+    def start(self, *argv: str) -> subprocess.Popen[str]:
+        return subprocess.Popen([sys.executable, "-I", "-B", os.path.realpath(__file__), "-c", str(self.conf), *argv],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                                env=test_env(self.s))
+
+    def test_a_second_run_is_refused_and_an_interrupted_one_is_made_good(self) -> None:
+        self.copy("243 - DVD")
+        write_fake_tool(self.s, "guide", "echo guide >> '{S}/calls'\nexec sleep 30\n")
+        first = self.start("catalog")
+        try:
+            end = time.monotonic() + 30
+            while "guide" not in calls(self.s) and time.monotonic() < end:
+                time.sleep(0.05)
+            second = self.start("--catalog")
+            self.assertIn(f"ERROR 262 [1]: another `my-nimbie catalog` is at work in {self.folder}",
+                          " ".join(second.communicate(timeout=30)[1].split()))
+            self.assertEqual(second.returncode, 1)
+        finally:
+            first.send_signal(signal.SIGINT)
+            out, said = first.communicate(timeout=30)
+        self.assertEqual((first.returncode, out, "Traceback" in said), (130, "", False), said)
+        self.assertEqual(sorted(self.files()), [".catalog/lock"])
+        write_fake_tool(self.s, "guide", "echo guide >> '{S}/calls'\nexit 1\n")
+        for argv, rc in ((("catalog",), 1), (("--dry", "catalog"), 1), (("catalog", "quiz-night"), 2)):
+            r = self.start(*argv)
+            r.communicate(timeout=30)
+            self.assertEqual(r.returncode, rc, argv)
+        self.assertIn("quiz-night.tsv", self.files())
+
+    def test_it_needs_no_usb_and_so_no_environment_of_its_own(self) -> None:
+        for argv, needs in (("catalog", False), ("--catalog", False), ("--dry catalog", False), ("-V -L catalog", False),
+                            ("-c x.conf catalog", False), ("--config=/x catalog", False), ("-L /x/log catalog", False),
+                            ("version", False), ("--version", False), ("help batch", False), ("batch --help", False),
+                            ("", True), ("batch", True), ("-c catalog batch", True), ("--dry load", True)):
+            with self.subTest(argv=argv):
+                self.assertEqual(_needs_usb(["/x/my-nimbie", *argv.split()]), needs)
+
+    def test_help_readme_and_completion_tell_of_it(self) -> None:
+        parser = subcommand_parsers(build_parser())["catalog"]
+        text = parser.description or ""
+        self.assertLessEqual(max(map(len, text.splitlines())), 100, text)
+        self.assertIn("--dry", parser.epilog or "")
+        with open(os.path.realpath(__file__), encoding="utf-8") as f:
+            self.assertIn("\n        'catalog:List the recordings on the finished DVD copies, one list for each show'\n",
+                          f.read())
+        readme = readme_or_skip(self)
+        self.assertIn("| `catalog` |", readme)
+        section = readme.split("\n## Naming Recordings with `catalog`\n", 1)[1].split("\n## ", 1)[0]
+        for column in _COLUMNS:
+            self.assertIn(f"`{column}`", section)
+        # each answer the two show can be read
+        for shown in (text, section):
+            typed = "\n".join(re.split(r"  +", line.strip())[0] + "\t" + re.split(r"  +", line.strip())[1]
+                              for line in shown.splitlines() if re.match(r" +D-042[.]\d  ", line))
+            answers = read_answers(typed, "D-{{disc}}.{{title}}", {"quiz-night": Series("Quiz Night")})
+            self.assertGreaterEqual(len(answers.by_recording), 4)
+            self.assertEqual([a for a in answers.by_recording.values() if a.unreadable], [])
+
+
 class TestErrCodes(unittest.TestCase):
     """Every error leaves through err() with a code of its own: `ERROR <code> [<rc>]: <text>`."""
 
@@ -26362,6 +26877,10 @@ Config sections:
   [naming]      per-disc name pattern (name_prefix, name, name_postfix)
   [batch]       batch settings        (max_discs, mount_timeout, result_file, ...)
   [camera]      what `camera` films with (video_device, audio_device, video_size, framerate)
+  [catalog]     what `catalog` lists (min_minutes, recording_tag); it reads read_dvd's copies
+  [series]      the shows `catalog` knows, a line each:
+                quiz-night = Quiz Night | quiz night, qn
+                (its list, its name in the library, other words the DVDs' menus use for it)
 
 Variables in [commands] ($VAR or ${{VAR}} syntax):
   $MOUNT_POINT  — disc mount point (from [nimbie] mount_point)
@@ -26431,6 +26950,9 @@ COMMANDS: (can also be used as --command)
     status        The running batch and its bins, or the device state (also: no command)
     monitor       Continuous live stream of batch progress
     camera        Film the Nimbie: a still, --seconds N, or -- <command> while it runs
+
+  Finished DVD copies:
+    catalog       List their recordings, one list for each show: the day, the episode
 
   Disc handling:
     load          Load next disc from hopper into drive
@@ -26798,6 +27320,30 @@ audio_device, the first whose name starts with the value (`my-nimbie help config
 A Ctrl-C during `-- <command>` goes to the command; the film ends after it.""")
     _p.add_argument("--seconds", type=int, metavar="N", help="film N seconds (no command)")
     _p.set_defaults(run=None)
+    _p.epilog = _GLOBAL_EPILOG
+
+    _p = sub.add_parser("catalog",
+                        formatter_class=_NimbieFormatter,
+                        help=argparse.SUPPRESS,
+                        usage="my-nimbie catalog",
+                        description=f"""\
+Read the finished DVD copies in [target_dirs] read_dvd and list their recordings,
+one read-only list for each show of [series] beside the copies, such as
+quiz-night.tsv, and unknown.tsv. No drive, disc or camera is needed.
+
+Your answers go into {ANSWERS_FILE} beside the lists, one line each:
+  D-042.2  23.1.17                 its day; also 2017-01-23
+  D-042.3  Quiz Night 23.1.17      its show, its day, or both
+  D-042.4  S03E07-E08              its episode
+  D-042.5  omit                    not wanted: no day is proposed for it
+To accept proposals, copy the columns recording and proposed into it.
+
+--dry reads and says the same and writes nothing; -V also names each recording,
+with its day, its episode, its menu's text and its folder.
+
+Exit 0 done, also when nothing was to do; 1 a menu or an answer could not be
+read, a show could not be looked up or something could not be written; 2 usage;
+130 interrupted.""")
     _p.epilog = _GLOBAL_EPILOG
 
     reset_parser = sub.add_parser("reset",
@@ -27298,6 +27844,13 @@ def _main() -> None:
     # camera -- no USB, no lock: it films, and moves only what its command moves
     if args.command == "camera":
         rc = cmd_camera(config, args)
+        if rc:
+            sys.exit(rc)
+        return
+
+    # catalog -- no USB, no run lock: it reads the copies and has a lock of its own beside them
+    if args.command == "catalog":
+        rc = cmd_catalog(config, args)
         if rc:
             sys.exit(rc)
         return

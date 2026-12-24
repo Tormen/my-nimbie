@@ -256,3 +256,22 @@ write_lists	TestWriteLists.test_what_no_run_wrote_is_left_and_named	a file of th
 write_lists	TestWriteLists.test_a_list_no_recording_belongs_in_goes_to_the_trash	a renamed key, and a trash that fails
 write_lists	TestWriteLists.test_the_answers_file_is_made_once_and_never_opened_for_writing_again	also with a whole list pasted at its top
 write_lists	TestWriteLists.test_a_folder_that_takes_no_file_says_why	a read-only folder
+cmd_catalog	TestCatalog.test_a_run_writes_the_lists_and_says_what_they_hold	two lists, and a copy that is damaged
+cmd_catalog	TestCatalog.test_what_nothing_changed_is_not_written_again	a third run writes no file
+cmd_catalog	TestCatalog.test_a_recording_keeps_its_row_when_its_copy_goes	its row, its menu read once
+_tell_answers	TestCatalog.test_an_answer_counts_and_one_that_does_not_is_named_by_its_line	lines without a recording, two for one, an episode the guide lacks, a recording no list has
+cmd_catalog	TestCatalog.test_answers_that_counted_are_not_lost_with_their_file	answers.tsv gone after a run took it
+cmd_catalog	TestCatalog.test_what_is_typed_during_a_run_stays_and_counts_in_the_next	typed while a show is looked up
+_look_up	TestCatalog.test_each_show_that_lacks_its_guide_is_named_once	partial, missing and failed
+cmd_catalog	TestCatalog.test_without_a_lookup_the_lists_have_no_numbers	get_episode_infos empty
+cmd_catalog	TestCatalog.test_without_shows_it_says_how_to_name_one	an empty [series], with no copy and with one
+cmd_catalog	TestCatalog.test_dry_says_the_same_and_writes_nothing	the first run, a file of the owner's, a list for the trash
+write_lists	TestCatalog.test_dry_says_the_same_and_writes_nothing	with --dry
+_tell_list	TestCatalog.test_verbose_adds_a_line_for_each_recording_and_nothing_else	-V beside the default output
+cmd_catalog	TestCatalog.test_the_first_run_fixes_the_recordings_names	a recording_tag changed later
+cmd_catalog	TestCatalog.test_what_could_not_be_done_ends_with_1	a list not written, a menu not read
+config_series	TestCatalog.test_a_config_it_cannot_work_with_stops_it_at_the_start	keys and names that cannot be
+_min_minutes	TestCatalog.test_a_config_it_cannot_work_with_stops_it_at_the_start	no number, below 0, nan, empty
+config_series	TestCatalog.test_the_shows_of_the_config	a % and an umlaut in a name, blanks and commas too many
+_catalog_lock	TestCatalog.test_a_second_run_is_refused_and_an_interrupted_one_is_made_good	two runs at once, a Ctrl-C
+_needs_usb	TestCatalog.test_it_needs_no_usb_and_so_no_environment_of_its_own	behind global options, and a file called catalog
