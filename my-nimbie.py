@@ -9687,7 +9687,8 @@ def _check_film(title: Title, film: _Film) -> None:
     """Raise UnusableCopy when FILM, the files of TITLE's set, lacks part of the title."""
     need, have = max(c.last for c in title.cells) + 1, film.sectors()
     if need > have:
-        raise UnusableCopy(f"title {title.number} is cut off: it needs {need} sectors, the copy has {have}")
+        raise UnusableCopy(f"title {title.number} is cut off: it needs {need} sectors, the copy has {have}: still being "
+                           "read, or damaged")
     if all(film.all_zero(part) for part in _tail(title.cells)):
         raise UnusableCopy(f"title {title.number} ends in zeros: read the disc again")
 
@@ -24362,7 +24363,8 @@ class TestReadTitles(_CopyTest):
 
     def test_a_copy_cut_off_says_what_it_needs_and_has(self) -> None:
         self.one_set([(2700, [(0, 59)]), (2700, [(60, 299)])], 200)
-        self.assertEqual(self.unusable(), "title 2 is cut off: it needs 300 sectors, the copy has 200")
+        self.assertEqual(self.unusable(), "title 2 is cut off: it needs 300 sectors, the copy has 200: still being read, "
+                                          "or damaged")
 
     def test_a_title_ending_in_zeros_is_a_read_that_failed(self) -> None:
         # disc 351: the file has its full length, and nothing from some sector on
