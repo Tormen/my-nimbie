@@ -180,3 +180,21 @@ _ISO_DAY	TestReadAnswers.test_every_form_of_an_answer	`2017-01-23`
 _TYPED_EPISODES	TestReadAnswers.test_every_form_of_an_answer	`S03E07-E08`
 ANSWERS_REST	TestAnswersText.test_a_file_changed_just_now_is_read_again_once_it_rests	a file caught half saved
 answers_text	TestAnswersText.test_none_there_is_empty_only_while_there_never_was_one	the answers file was deleted
+_discs_text	TestDiscsFile.test_what_is_kept_is_read_back	a disc without a copy, a day or a menu
+_disc_entry	TestDiscsFile.test_what_my_nimbie_does_not_write_is_not_taken_for_it	a value of another kind, a disc listed twice
+read_discs_file	TestDiscsFile.test_a_torn_file_stops_and_stays	a discs.json cut short
+DISCS_FILE	TestDiscsFile.test_what_is_kept_is_read_back	where a run looks for what the last one kept
+write_shared	TestDiscsFile.test_what_is_kept_is_read_back	discs.json replaced whole, no temporary file left
+_read_copy	TestReadDiscs.test_a_refused_copy_leaves_what_was_known	disc 469: the new copy ends in zeros
+_read_copy	TestReadDiscs.test_a_copy_moved_and_linked_is_the_same	disc 243 on another disk, with the Finder's files
+_read_copy	TestReadDiscs.test_an_unfinished_rescue_is_no_copy	disc 394: a MISSING.txt beside its files
+_read_copy	TestReadDiscs.test_a_film_listed_twice_is_one_title	the older recorder's second list of titles
+_read_copy	TestReadDiscs.test_two_folders_for_one_disc_are_named_and_neither_is_read	`9 - DVD` and `009 - DVD`
+_find_video_ts	TestReadDiscs.test_a_link_to_a_disk_that_is_not_there_names_it	a link to a disk that is not mounted
+_COPY_FOLDER	TestReadDiscs.test_a_failed_read_is_named_until_there_is_a_copy	`391 - DVD.FAILED`, `392 - DVD.FAILED-2`
+copy_reference	TestReadDiscs.test_a_copy_moved_and_linked_is_the_same	the Finder's files beside the DVD's own
+read_discs	TestReadDiscs.test_another_copy_is_named_and_read_anew	disc 469: a copy 18 seconds shorter
+read_discs	TestReadDiscs.test_a_copy_removed_leaves_what_was_known	the folder of disc 243 deleted
+read_discs	TestReadDiscs.test_a_menu_that_could_not_be_read_is_tried_again	a menu that fails once
+read_discs	TestReadDiscs.test_two_links_to_one_copy_are_two_discs	two links to one copy
+_say	TestReadDiscs.test_a_refused_copy_leaves_what_was_known	disc 469: named with its reason

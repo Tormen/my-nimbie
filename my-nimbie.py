@@ -513,6 +513,7 @@ import fcntl
 import grp
 import hashlib
 import io
+import json
 import math
 import pwd
 import select
@@ -1386,8 +1387,8 @@ def shared_temp(path: str, text: str) -> str:
 
 
 def write_shared(path: str, text: str) -> None:
-    """Replace PATH -- the marker, the reader's pid file, STATUS_FILE -- by
-    TEXT: shared_temp, os.replace, then a folder fsync. A failure raises its
+    """Replace PATH -- the marker, the reader's pid file, STATUS_FILE, the
+    catalog's discs.json -- by TEXT: shared_temp, os.replace, then a folder fsync. A failure raises its
     OSError with the temp file removed and PATH as it was: never a truncated
     PATH."""
     folder = os.path.dirname(path)
@@ -9488,7 +9489,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
 # ---------------------------------------------------------------------------
 # Catalog, the reading half: what the copied DVDs hold, from their files alone
 # (no USB, no drive): titles, menu, names, proposed broadcast days, the name a
-# recording has for good, and what the user answers about it
+# recording has for good, what the user answers about it, and the discs known
 # ---------------------------------------------------------------------------
 SECTOR: Final = 2048
 # A failed read leaves a hole of 512 sectors and more; the older recorder's own tables are padded
@@ -10404,6 +10405,167 @@ def answers_text(path: Path, had_one: bool) -> str:
         if b"\0" not in data:   # UTF-16 without its mark decodes, with a NUL beside each letter
             return data.decode("utf-8")
     err("249", f"{path} is no UTF-8 text: save it in that encoding")
+
+
+@dataclasses.dataclass(frozen=True)
+class Disc:
+    """What is known of one copied DVD: its NUMBER, by its folder; PATH, its
+    VIDEO_TS with every link resolved, None while the copy is not there;
+    REFERENCE, `copy_reference`'s for its content; WRITTEN, `disc_date`'s day;
+    TITLES, the number and seconds of each film; MENU, None while it could not
+    be read."""
+    number: int
+    path: Path | None
+    reference: str
+    written: datetime.date | None
+    titles: tuple[tuple[int, int], ...]
+    menu: Menu | None
+
+
+@dataclasses.dataclass(frozen=True)
+class DiscsFile:
+    """What a run keeps for the next one, beside the copies: the DISCS by their
+    numbers; RECORDING_TAG, the form their recordings are named by; and
+    HAD_ANSWERS, whether there was an answers file."""
+    recording_tag: str
+    had_answers: bool
+    discs: dict[int, Disc]
+
+
+DISCS_FILE: Final = Path(".catalog", "discs.json")   # below the folder of the copies
+
+
+def _discs_text(kept: DiscsFile) -> str:
+    """KEPT as DISCS_FILE holds it."""
+    return json.dumps({"recording_tag": kept.recording_tag, "had_answers": kept.had_answers,
+                       "discs": [dataclasses.asdict(disc) for disc in kept.discs.values()]},
+                      default=str, indent=1) + "\n"   # str: a path, and a day as 2017-01-23
+
+
+def _disc_entry(entry: dict[str, Any]) -> Disc:
+    """The disc whose entry in DISCS_FILE is ENTRY."""
+    path, written, menu = entry["path"], entry["written"], entry["menu"]
+    return Disc(int(entry["number"]), None if path is None else Path(path), str(entry["reference"]),
+                None if written is None else datetime.date.fromisoformat(written),
+                tuple((int(number), int(seconds)) for number, seconds in entry["titles"]),
+                None if menu is None else Menu(str(menu["disc_name"]), tuple(
+                    MenuCell(int(cell["number"]), str(cell["text"])) for cell in menu["cells"])))
+
+
+def read_discs_file(folder: Path) -> DiscsFile | None:
+    """What the last run kept in FOLDER, the copies' own; None before the first
+    one. A file that is not whole, or not as `write_discs_file` writes it, is
+    ERROR 250: taken for none, it would cost what only it still knows."""
+    path = folder / DISCS_FILE
+    try:
+        raw: Any = json.loads(path.read_text(encoding="utf-8"))
+        discs = [_disc_entry(entry) for entry in raw["discs"]]
+        kept = DiscsFile(str(raw["recording_tag"]), bool(raw["had_answers"]), {disc.number: disc for disc in discs})
+        if json.loads(_discs_text(kept)) != raw:   # one check for every value's kind, and for a disc listed twice
+            raise ValueError("it holds what my-nimbie does not write")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        err("250", f"{path} cannot be read: {type(e).__name__}: {e}\n\n"
+                   f"  Put a whole one back, or delete it. Without it every disc is read again from the copies\n"
+                   f"  that are there; the recordings of a copy that is gone lose their rows.")
+    return kept
+
+
+def write_discs_file(folder: Path, kept: DiscsFile) -> None:
+    """Keep KEPT in FOLDER for the next run: the old file or the new one, never a part."""
+    path = folder / DISCS_FILE
+    try:
+        path.parent.mkdir(exist_ok=True)
+        write_shared(str(path), _discs_text(kept))
+    except OSError as e:
+        err("251", f"{path} cannot be written: {e.strerror}")
+
+
+def copy_reference(video_ts: Path) -> str:
+    """Six characters for the content of the copy VIDEO_TS: the names and
+    lengths of the DVD's own files, and the bytes of its indexes. The same
+    wherever the copy lies and whatever the Finder adds. Two copies whose films
+    differ in their bytes alone share it: only reading them whole would tell."""
+    digest = hashlib.sha256()
+    for path in sorted(video_ts.iterdir()):
+        # `._VTS_01_0.IFO` is the Finder's, on a disk of another system
+        if path.suffix in (".IFO", ".BUP", ".VOB") and not path.name.startswith("."):
+            digest.update(f"{path.name}\0{path.stat().st_size}\0".encode())
+            if path.suffix == ".IFO":
+                digest.update(path.read_bytes())
+    return digest.hexdigest()[:6]
+
+
+# A copy's folder; what may stand behind it is `set_aside`'s, for a read that failed
+_COPY_FOLDER: Final = re.compile(r"([0-9]+) - DVD(\.FAILED(?:-[0-9]+)?)?")
+
+
+def _read_copy(number: int, folders: Sequence[Path], before: Disc | None) -> Disc:
+    """Disc NUMBER as the one copy in FOLDERS holds it, with what was read
+    BEFORE of the same content, its menu and its day: a copy that was moved may
+    have lost its files' times. UnusableCopy says why it is no usable copy."""
+    if not folders:
+        raise UnusableCopy("failed copy")
+    if len(folders) > 1:
+        raise UnusableCopy(f"{len(folders)} folders for one disc: {', '.join(f.name for f in folders)}")
+    folder, = folders
+    if os.path.lexists(folder / "MISSING.txt"):
+        raise UnusableCopy("its rescue is not done: see its MISSING.txt")
+    found = _find_video_ts(str(folder), max_depth=1)
+    if found is None:
+        raise UnusableCopy(f"no VIDEO_TS in {os.path.realpath(folder)}")   # a link: the disk it needs is seen
+    video_ts = Path(os.path.realpath(found))
+    titles = tuple((t.number, t.seconds) for t in recordings(read_titles(video_ts), 0))
+    try:
+        reference = copy_reference(video_ts)
+    except OSError as e:
+        raise UnusableCopy(str(e)) from e
+    if before is None or before.reference != reference:
+        return Disc(number, video_ts, reference, disc_date(video_ts), titles, None)
+    return Disc(number, video_ts, reference, before.written or disc_date(video_ts), titles, before.menu)
+
+
+def _say(text: str) -> None:
+    """A line about a copy, on stderr, wrapped as a stop is."""
+    print("\n".join(wrap_kept(text, STOP_WIDTH, "", "  ")), file=sys.stderr)
+
+
+def read_discs(folder: Path, known: Mapping[int, Disc]) -> dict[int, Disc]:
+    """The discs by number: KNOWN, what the last run kept, brought up to date
+    with the copies in FOLDER, the folders `<number> - DVD` or links to them. A
+    copy that cannot be used is named with its reason, and what is known of its
+    disc stays, without a path, as it does when the copy is gone. A menu is
+    read once per content, and again as long as nothing could be read in it."""
+    copies: dict[int, list[Path]] = {}
+    try:
+        for entry in sorted(folder.iterdir()):
+            if m := _COPY_FOLDER.fullmatch(entry.name):
+                copies.setdefault(int(m[1]), []).extend([] if m[2] else [entry])
+    except OSError as e:
+        err("252", f"the copies in {folder} cannot be listed: {e.strerror}")
+    discs = {number: dataclasses.replace(disc, path=None) for number, disc in known.items()}
+    for number, folders in sorted(copies.items()):
+        before = known.get(number)
+        try:
+            disc = discs[number] = _read_copy(number, folders, before)
+        except UnusableCopy as e:
+            _say(f"Skipped {number}  {e}")
+            continue
+        if before is not None and before.reference != disc.reference:
+            _say(f"{number} is another copy than before")
+    unread = {number: disc.path for number, disc in discs.items() if disc.path is not None and disc.menu is None}
+    dbg(f"read_discs: {folder}: {len(copies)} copies, {len(known)} discs known, {len(unread)} menus to read")
+    menus = read_menus(dict.fromkeys(unread.values()))   # two links may lead to one copy
+    failed: list[int] = []
+    for number, path in unread.items():
+        if menus[path] == Menu("", ()):
+            failed.append(number)
+        else:
+            discs[number] = dataclasses.replace(discs[number], menu=menus[path])
+    if failed:
+        _say(f"No menu could be read of {numbers(failed)}: the next run tries again")
+    return dict(sorted(discs.items()))
 
 
 # ---------------------------------------------------------------------------
@@ -23859,6 +24021,228 @@ class TestAnswersText(unittest.TestCase):
     def test_one_that_cannot_be_read_says_why(self) -> None:
         self.path.mkdir()
         self.assertIn(f"ERROR 248 [1]: {self.path} cannot be read: Is a directory", self.refused(had_one=False))
+
+
+class TestDiscsFile(unittest.TestCase):
+    """read_discs_file and write_discs_file: what one run keeps for the next."""
+
+    KEPT: Final = DiscsFile("D-{{disc}}.{{title}}", True, {
+        9: Disc(9, None, "3f9a21", None, ((1, 2700), (4, 15)), None),
+        243: Disc(243, Path("/copies/243 - DVD/VIDEO_TS"), "00ab12", datetime.date(2017, 2, 1), ((2, 2567),),
+                  Menu("0001 Quiz-243", (MenuCell(1, ""), MenuCell(2, "K\u00fcche \"23.1.17\""))))})
+
+    def setUp(self) -> None:
+        self.folder = Path(new_scratch()) / "out"
+        self.path = self.folder / ".catalog" / "discs.json"
+
+    def refused(self, call: Callable[[], object]) -> str:
+        said = io.StringIO()
+        with self.assertRaises(Stopped), contextlib.redirect_stderr(said):
+            call()
+        return " ".join(said.getvalue().split())
+
+    def test_what_is_kept_is_read_back(self) -> None:
+        self.assertIsNone(read_discs_file(self.folder), "before the first run")
+        for kept in (self.KEPT, DiscsFile("{{disc}}-{{title}}", False, {})):
+            write_discs_file(self.folder, kept)
+            self.assertEqual(read_discs_file(self.folder), kept)
+        self.assertEqual(os.listdir(self.path.parent), ["discs.json"], "no temporary file is left")
+
+    def test_a_torn_file_stops_and_stays(self) -> None:
+        write_discs_file(self.folder, self.KEPT)
+        whole = self.path.read_bytes()
+        for torn in (b"", whole[:len(whole) // 2], whole[:-3], b"\xff\xfe" + whole):
+            with self.subTest(size=len(torn)):
+                self.path.write_bytes(torn)
+                said = self.refused(lambda: read_discs_file(self.folder))
+                self.assertIn(f"ERROR 250 [1]: {self.path} cannot be read: ", said)
+                self.assertIn("or delete it. Without it every disc is read again from the copies that are there; "
+                              "the recordings of a copy that is gone lose their rows.", said)
+                self.assertEqual(self.path.read_bytes(), torn)
+
+    def test_what_my_nimbie_does_not_write_is_not_taken_for_it(self) -> None:
+        write_discs_file(self.folder, self.KEPT)
+        whole = self.path.read_text()
+        for old, new in (('"number": 243', '"number": "243"'), ('"number": 243', '"number": 9'),
+                         ('"reference": "3f9a21"', '"reference": null'), ('"had_answers": true', '"had_answers": "no"'),
+                         ('"written": "2017-02-01"', '"written": "1.2.17"'), ('"titles"', '"title"'),
+                         ('"disc_name"', '"more": 1, "disc_name"'), (whole, "[]"), (whole, "null")):
+            with self.subTest(new=new):
+                self.assertIn(old, whole)
+                self.path.write_text(whole.replace(old, new, 1))
+                self.assertIn("ERROR 250 [1]: ", self.refused(lambda: read_discs_file(self.folder)))
+
+    def test_one_that_cannot_be_written_says_why(self) -> None:
+        self.path.parent.write_text("a file, no folder")
+        self.assertIn(f"ERROR 251 [1]: {self.path} cannot be written: File exists",
+                      self.refused(lambda: write_discs_file(self.folder, self.KEPT)))
+
+
+class TestReadDiscs(_ReaderTest):
+    """read_discs: the copies there now, and what is still known of the others."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.folder = Path(self.s) / "out"
+        self.elsewhere = Path(self.s) / "another-disk"
+        self.elsewhere.mkdir()
+
+    def copy(self, name: str, seconds: int = 2700, zeros: Iterable[int] = (), text: str = "Quiz Night") -> Path:
+        """A copy in the folder NAME: one title, its files all of 2017-02-01; its VIDEO_TS, links resolved."""
+        self.video_ts = self.folder / name / "DVD_VIDEO_RECORDER" / "VIDEO_TS"
+        self.video_ts.mkdir(parents=True)
+        self.one_set([(seconds, [(0, 99)])], 100, zeros)
+        self.menu_film(self.video_ts, self.cell(1, text))
+        for path in self.video_ts.iterdir():
+            os.utime(path, (1485950000, 1485950000))
+        return Path(os.path.realpath(self.video_ts))
+
+    def read(self, known: Mapping[int, Disc] | None = None) -> tuple[dict[int, Disc], list[str]]:
+        """What read_discs gives, and the lines it says."""
+        got: list[dict[int, Disc]] = []
+        said = self.quietly(lambda: got.append(read_discs(self.folder, known or {})))
+        self.assertEqual(len(got), 1, said)
+        return got[0], [line for line in said.splitlines() if "Building the menu reader" not in line]
+
+    def menus_read(self) -> int:
+        return sum(c.startswith("ffmpeg ") for c in calls(self.s))
+
+    def test_a_copy_is_read_once_and_its_menu_with_it(self) -> None:
+        path = self.copy("243 - DVD")
+        discs, said = self.read()
+        reference = discs[243].reference
+        self.assertRegex(reference, r"\A[0-9a-f]{6}\Z")
+        self.assertEqual((discs, said), ({243: Disc(243, path, reference, datetime.date(2017, 2, 1), ((1, 2700),),
+                                                    Menu("", (MenuCell(1, "Quiz Night"),)))}, []))
+        self.assertEqual(self.read(discs), (discs, []))
+        self.assertEqual(self.menus_read(), 1)
+
+    def test_another_copy_is_named_and_read_anew(self) -> None:
+        # disc 469 was read a second time, and the new copy ran 18 seconds less
+        self.copy("469 - DVD")
+        before, _ = self.read()
+        shutil.rmtree(self.folder / "469 - DVD")
+        self.copy("469 - DVD", seconds=2682, text="Quiz Extra")
+        discs, said = self.read(before)
+        self.assertEqual(said, ["469 is another copy than before"])
+        self.assertNotEqual(discs[469].reference, before[469].reference)
+        self.assertEqual((discs[469].titles, discs[469].menu), (((1, 2682),), Menu("", (MenuCell(1, "Quiz Extra"),))))
+        self.assertEqual(self.read(discs), (discs, []), "named once")
+
+    def test_a_refused_copy_leaves_what_was_known(self) -> None:
+        self.copy("469 - DVD")
+        before, _ = self.read()
+        shutil.rmtree(self.folder / "469 - DVD")
+        self.copy("469 - DVD", seconds=2682, zeros=range(50, 100))
+        discs, said = self.read(before)
+        self.assertEqual(said, ["Skipped 469  title 1 ends in zeros"])
+        self.assertEqual(discs, {469: dataclasses.replace(before[469], path=None)})
+        self.assertEqual(self.read()[0], {}, "a disc never known has no entry")
+
+    def test_a_copy_moved_and_linked_is_the_same(self) -> None:
+        self.copy("243 - DVD")
+        before, _ = self.read()
+        shutil.move(self.folder / "243 - DVD", self.elsewhere / "243")
+        (self.folder / "243 - DVD").symlink_to(self.elsewhere / "243")
+        moved = Path(os.path.realpath(self.elsewhere / "243")) / "DVD_VIDEO_RECORDER" / "VIDEO_TS"
+        for name in (".DS_Store", "._VTS_01_0.IFO"):   # the Finder's; the second on a disk of another system
+            (moved / name).write_bytes(b"x")
+        self.assertEqual(self.read(before), ({243: dataclasses.replace(before[243], path=moved)}, []))
+        self.assertEqual(self.menus_read(), 1)
+
+    def test_a_copy_removed_leaves_what_was_known(self) -> None:
+        self.copy("243 - DVD")
+        self.copy("244 - DVD")
+        before, _ = self.read()
+        shutil.rmtree(self.folder / "243 - DVD")
+        discs, said = self.read(before)
+        self.assertEqual((discs, said), ({243: dataclasses.replace(before[243], path=None), 244: before[244]}, []))
+        self.copy("243 - DVD")
+        self.assertEqual(self.read(discs), (before, []), "put back: the menu it had")
+        self.assertEqual(self.menus_read(), 2)
+
+    def test_a_link_to_a_disk_that_is_not_there_names_it(self) -> None:
+        self.copy("243 - DVD")
+        before, _ = self.read()
+        shutil.rmtree(self.folder / "243 - DVD")
+        (self.folder / "243 - DVD").symlink_to("/Volumes/no-such-disk/243")
+        discs, said = self.read(before)
+        self.assertEqual(said, ["Skipped 243  no VIDEO_TS in /Volumes/no-such-disk/243"])
+        self.assertEqual(discs, {243: dataclasses.replace(before[243], path=None)})
+
+    def test_a_menu_that_could_not_be_read_is_tried_again(self) -> None:
+        film = self.copy("243 - DVD") / "menu"
+        film.rename(Path(self.s) / "menu")
+        discs, said = self.read()
+        self.assertEqual(said[-1], "No menu could be read of #243: the next run tries again")
+        self.assertIsNone(discs[243].menu)
+        (Path(self.s) / "menu").rename(film)
+        again, said = self.read(discs)
+        self.assertEqual((again, said), ({243: dataclasses.replace(
+            discs[243], menu=Menu("", (MenuCell(1, "Quiz Night"),)))}, []))
+        self.read(again)
+        self.assertEqual(self.menus_read(), 2)
+
+    def test_an_unfinished_rescue_is_no_copy(self) -> None:
+        # its files have their full length, zeros where the disc gave nothing
+        self.copy("394 - DVD")
+        before, _ = self.read()
+        (self.folder / "394 - DVD" / "MISSING.txt").write_text("7m 25s of 3h 45m missing\n")
+        self.assertEqual(self.read(before), ({394: dataclasses.replace(before[394], path=None)},
+                                             ["Skipped 394  its rescue is not done: see its MISSING.txt"]))
+
+    def test_a_film_listed_twice_is_one_title(self) -> None:
+        # the older recorder's index and menu name every film a second time, under higher numbers
+        self.copy("12 - DVD")
+        self.one_set([(2700, [(0, 49)]), (15, [(50, 99)])], 100)
+        _write_disc(self.video_ts, [(1, 1), (1, 2), (1, 1), (1, 2)])
+        self.menu_film(self.video_ts, [line for n in range(1, 5) for line in self.cell(n, f"Quiz {n % 2}")])
+        discs, _ = self.read()
+        self.assertEqual(discs[12].titles, ((1, 2700), (2, 15)))
+
+    def test_two_folders_for_one_disc_are_named_and_neither_is_read(self) -> None:
+        self.copy("9 - DVD")
+        before, _ = self.read()
+        self.copy("009 - DVD", seconds=1800)
+        self.assertEqual(self.read(before), ({9: dataclasses.replace(before[9], path=None)},
+                                             ["Skipped 9  2 folders for one disc: 009 - DVD, 9 - DVD"]))
+
+    def test_a_failed_read_is_named_until_there_is_a_copy(self) -> None:
+        for name in ("391 - DVD.FAILED", "392 - DVD.FAILED", "392 - DVD.FAILED-2", "393 - DVD.RESCUE",
+                     "394 - DVD copy", "Quiz - DVD", ".catalog"):
+            (self.folder / name).mkdir()
+        self.copy("392 - DVD")
+        discs, said = self.read()
+        self.assertEqual((list(discs), said), ([392], ["Skipped 391  failed copy"]))
+
+    def test_two_links_to_one_copy_are_two_discs(self) -> None:
+        self.copy("200 - DVD")
+        (self.folder / "201 - DVD").symlink_to(self.folder / "200 - DVD")
+        discs, said = self.read()
+        self.assertEqual((discs, said), ({200: discs[200], 201: dataclasses.replace(discs[200], number=201)}, []))
+        self.assertIsNotNone(discs[201].menu)
+
+    def test_no_copies_folder_is_an_error(self) -> None:
+        self.folder = Path(self.s) / "not-mounted"
+        said = " ".join(self.quietly(lambda: read_discs(self.folder, {})).split())
+        self.assertIn(f"ERROR 252 [1]: the copies in {self.folder} cannot be listed: No such file or directory", said)
+
+    def test_the_reference_is_of_the_dvds_own_files(self) -> None:
+        video_ts = self.copy("243 - DVD")
+        index, film = video_ts / "VTS_01_0.IFO", video_ts / "VTS_01_1.VOB"
+        reference = copy_reference(video_ts)
+        os.utime(film)
+        film.write_bytes(b"\xaa" * film.stat().st_size)
+        self.assertEqual(copy_reference(video_ts), reference, "the film's bytes are not read")
+        whole = index.read_bytes()
+        changes: tuple[Callable[[], object], ...] = (
+            lambda: index.write_bytes(whole[:-1] + b"\xff"), lambda: film.write_bytes(bytes(SECTOR)),
+            lambda: film.rename(video_ts / "VTS_01_2.VOB"), lambda: (video_ts / "VTS_01_0.BUP").write_bytes(whole))
+        seen = {reference}
+        for change in changes:
+            change()
+            seen.add(copy_reference(video_ts))
+        self.assertEqual(len(seen), 5, "each change gives another one")
 
 
 class TestErrCodes(unittest.TestCase):
