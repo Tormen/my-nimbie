@@ -2926,6 +2926,7 @@ class BatchStatus:
 
     def record_accept(self, index: int | None=None, dir_name: str="", source_size: int=0, elapsed: float=0.0, total_elapsed: float | None=None) -> None:
         self.accepted += 1
+        self.in_front += 1
         if index is not None:
             self.record_disc(index, dir_name, source_size, elapsed, 0, "successful", total_elapsed=total_elapsed)
         self.update("accepted")
@@ -2933,6 +2934,7 @@ class BatchStatus:
     def record_reject(self, index: int | None=None, dir_name: str="", source_size: int=0, elapsed: float=0.0, rc: int=1,
                       total_elapsed: float | None=None, fail_reason: str="", result: str="FAILED") -> None:
         self.rejected += 1
+        self.in_lower += 1
         if index is not None:
             self.record_disc(index, dir_name, source_size, elapsed, rc, result,
                              total_elapsed=total_elapsed, fail_reason=fail_reason)
@@ -3367,6 +3369,39 @@ def _read_empty_at(path: str, pid: int) -> int | None:
     return None
 
 
+@dataclasses.dataclass(frozen=True)
+class BinCount:
+    """How full a batch's bin is: COUNT discs in it, the batch pausing at HOLDS
+    (0: never), and the TOTAL it dropped there since its start."""
+    count: int
+    holds: int
+    total: int
+
+    def text(self) -> str:
+        if self.holds == 0:
+            return f"{self.count} (never pauses)"
+        left = self.holds - self.count
+        note = " (full)" if left <= 0 else f" (pauses after {left} more)" if self.count else ""
+        return f"{self.count} of {self.holds}{note}"
+
+
+def bin_now(sf: dict[str, str], below: bool) -> BinCount | None:
+    """The front bin, or with BELOW the space below the Nimbie, of the batch whose
+    status file is SF, an `empty` it has not taken yet counted; None when SF
+    holds no bin counts (next, or a version before them)."""
+    def number(key: str) -> int:
+        value = sf.get(key, "")
+        return int(value) if value.isdigit() else 0
+
+    count_key, holds_key, total_key = (("in_lower", "lower_holds", "rejected") if below
+                                       else ("in_front", "front_holds", "accepted"))
+    if count_key not in sf:
+        return None
+    total = number(total_key)
+    emptied_at = _read_empty_at(_empty_file(below), number("pid"))
+    return BinCount(number(count_key) if emptied_at is None else max(0, total - emptied_at), number(holds_key), total)
+
+
 def _clear_empty_files() -> None:
     for path in (EMPTY_FRONT_FILE, EMPTY_BELOW_FILE):
         try:
@@ -3421,22 +3456,15 @@ def cmd_empty(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
         msg("  No batch is running — nothing changed.")
         return
     pid = holder.pid
-    total_key = "rejected" if below else "accepted"
-    bin_key = "in_lower" if below else "in_front"
-    if bin_key not in sf:
+    now = bin_now(sf, below)
+    if now is None:
         # A batch of a version before the bin counts never reads the signal file
         msg(f"  The running batch (pid {pid}) is of a version that does not know `empty` — nothing changed. "
             f"Its {label.lower()} count stays; end it with `my-nimbie cancel` (or when it is between discs) and start it again with this version.")
         return
-    holds_key = "lower_holds" if below else "front_holds"
-    total = int(sf.get(total_key, "0")) if sf.get(total_key, "0").isdigit() else 0
-    old_raw = int(sf.get(bin_key, str(total))) if sf.get(bin_key, "").isdigit() else total
-    holds = int(sf.get(holds_key, "0")) if sf.get(holds_key, "0").isdigit() else 0
     path = _empty_file(below)
-    prev_at = _read_empty_at(path, pid)
-    old = max(0, total - prev_at) if prev_at is not None else old_raw
     try:
-        write_shared(path, f"{pid} {total}\n")
+        write_shared(path, f"{pid} {now.total}\n")
     except OSError as e:
         err("231", f"Could not write {path}: {e}")
     pause_prefix = "space below the Nimbie full:" if below else "front bin full:"
@@ -3447,10 +3475,10 @@ def cmd_empty(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
             resumed = True
         except FileNotFoundError:
             pass
-    next_part = (f"next pause after {holds} more {'disc' if holds == 1 else 'discs'}"
-                 if holds > 0 else "no bin pause configured")
+    next_part = (f"next pause after {now.holds} more {'disc' if now.holds == 1 else 'discs'}"
+                 if now.holds > 0 else "no bin pause configured")
     extra = "; paused batch resumed" if resumed else ""
-    msg(f"  {label}: count {old} -> 0 ({next_part}{extra}).")
+    msg(f"  {label}: count {now.count} -> 0 ({next_part}{extra}).")
 
 
 # ---------------------------------------------------------------------------
@@ -8405,6 +8433,10 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
 
         msg(f"  Accepted:    {sf.get('accepted', '?')}")
         msg(f"  Rejected:    {sf.get('rejected', '?')}")
+        for label, below in (("Front bin:", False), ("Below:", True)):
+            in_bin = bin_now(sf, below)
+            if in_bin is not None:
+                msg(f"  {label:<12} {in_bin.text()}")
         if verbose:
             if sf.get("started"):
                 msg(f"  Started:     {sf['started']}")
@@ -10591,6 +10623,19 @@ class TestMonitorCommandParser(unittest.TestCase):
         self.assertIn("CTRL+C", desc, "description should mention CTRL+C to stop")
         self.assertIn("no USB", desc, "description should mention no USB calls (safe to run alongside batch)")
 
+    def test_help_names_no_path_of_before_site_conf(self) -> None:
+        # the parser is built before site.conf is read: `monitor --help` named the
+        # built-in folders where the site has its own
+        parser = build_parser()
+        helps = {"--help": parser.format_help(),
+                 **{verb: p.format_help() for verb, p in subcommand_parsers(parser).items()}}
+        for where, text in helps.items():
+            for path in (DEFAULT_STATUS_JSON, DEFAULT_LOGFILE):
+                self.assertNotIn(path, text, where)
+        for where in ("--help", "monitor"):
+            self.assertIn("$DATA_BASE_DIR/<user>/my-nimbie/status-log.json", helps[where])
+            self.assertIn("$LOG_BASE_DIR/<user>/my-nimbie.log", helps[where])
+
     def test_help_subcommand_shows_description_not_usage(self) -> None:
         """--help batch output must contain the description and NOT the usage line."""
         import io, sys as _sys
@@ -10638,6 +10683,10 @@ class TestCommandHelpDescriptions(unittest.TestCase):
         p = self._get_subparser("status")
         self.assertTrue(p.description and len(p.description) > 20)
         self.assertIn("--config", p.epilog or "")
+        text = " ".join((p.description or "").split())
+        self.assertNotIn("Last N lines", text)   # status beside a run prints none of status-log.json
+        self.assertIn("`my-nimbie` alone does the same", text)
+        self.assertIn("how full each bin is", text)
 
     def test_reset_has_diagnostics_flag(self) -> None:
         p = self._get_subparser("reset")
@@ -10672,8 +10721,7 @@ class TestCommandHelpDescriptions(unittest.TestCase):
     def test_help_and_readme_name_the_problem_disc_checks(self) -> None:
         # the owner, 2026-12-20 & 2026-12-23, vendor manual, 2026-12-22: all four points in README and --help
         help_text = build_parser().format_help()
-        real_help = help_text.replace(os.path.dirname(DEFAULT_LOGFILE), "/var/log/mine/me")
-        self.assertLessEqual(max(len(x) for x in real_help.splitlines()), 100, real_help)
+        self.assertLessEqual(max(len(x) for x in help_text.splitlines()), 100, help_text)
         epilog = " ".join((build_parser().epilog or "").split())
         readme = readme_or_skip(self)
         readme_att = " ".join(readme.split("**ATTENTION: discs that do not fall**", 1)[1]
@@ -12974,6 +13022,75 @@ class TestLiveness(_HeldRun):
         self.assertIn("CRASHED", out)
         self.assertIn("No disc in drive.", out)
         self.assertTrue(os.path.exists(STATUS_FILE))
+
+    def _bins(self, *lines: str, mode: str = "batch", signal_front: int | None = None) -> tuple[int, list[str]]:
+        """status beside a live run whose status file holds LINES too, with an
+        `empty` at SIGNAL_FRONT discs it has not taken yet: the run's pid, the bin lines."""
+        pid = self._v23(mode)
+        with open(STATUS_FILE, "a") as f:
+            f.write("".join(f"{x}\n" for x in lines))
+        if signal_front is not None:
+            with open(EMPTY_FRONT_FILE, "w") as f:
+                f.write(f"{pid} {signal_front}\n")
+        rc, out = self._main(["status"], FakeDev())
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"'my-nimbie {mode}' in progress:", out)
+        return pid, [x for x in out.splitlines() if x.startswith(("  Front bin:", "  Below:"))]
+
+    def test_m_my_nimbie_alone_is_status_beside_a_run_real_case(self) -> None:
+        # the owner, 2026-12-23: "my-nimbie for me to see the status of a runing session"; it
+        # printed the help, rc 1, and status said nothing of the bins this file holds
+        _, bins = self._bins("accepted=19", "rejected=0", "in_front=19", "front_holds=28", "in_lower=0",
+                             "lower_holds=15")
+        self.assertEqual(bins, ["  Front bin:   19 of 28 (pauses after 9 more)", "  Below:       0 of 15"])
+        self._same_alone(FakeDev)
+
+    def test_n_my_nimbie_alone_is_status_with_no_run_and_after_a_crash(self) -> None:
+        self._same_alone(FakeDev)
+        self._status_file(99999999)
+        self._same_alone(FakeDev)
+
+    def _same_alone(self, dev: Callable[[], FakeDev]) -> None:
+        """`my-nimbie` and `my-nimbie status`: rc 0 and the same lines but for the
+        time of the look, the last one naming the help."""
+        said: list[str] = []
+        for argv in ([], ["status"]):
+            rc, out = self._main(argv, dev())
+            self.assertEqual(rc, 0, f"{argv}: {out}")
+            self.assertEqual(out.splitlines()[-1], "  (every command: my-nimbie --help)", argv)
+            said.append(re.sub(r"\d{4}-\d\d-\d\d_\d{4}\.\d\d\.\d{3}", "NOW", out))
+        self.assertEqual(said[0], said[1])
+
+    def test_o_status_counts_with_an_empty_the_batch_has_not_taken_yet_real_case(self) -> None:
+        # real case 2026-12-23 20:04: `empty` said "count 20 -> 0" at 21 accepted, and the status
+        # file still said in_front=20: the batch takes the signal only once its disc is done
+        keys = ("rejected=0", "in_front=20", "front_holds=28", "in_lower=0", "lower_holds=15")
+        _, bins = self._bins("accepted=21", *keys, signal_front=21)
+        self.assertEqual(bins[0], "  Front bin:   0 of 28")
+        _, bins = self._bins("accepted=23", *keys, signal_front=21)   # two more dropped since
+        self.assertEqual(bins[0], "  Front bin:   2 of 28 (pauses after 26 more)")
+        with open(EMPTY_FRONT_FILE, "w") as f:
+            f.write("99999999 21\n")   # another batch's signal
+        _, bins = self._bins("accepted=20", *keys)
+        self.assertEqual(bins[0], "  Front bin:   20 of 28 (pauses after 8 more)")
+
+    def test_p_a_full_bin_one_that_never_pauses_and_a_run_without_bins(self) -> None:
+        _, bins = self._bins("accepted=28", "rejected=3", "in_front=28", "front_holds=28", "in_lower=3",
+                             "lower_holds=0")
+        self.assertEqual(bins, ["  Front bin:   28 of 28 (full)", "  Below:       3 (never pauses)"])
+        self.assertEqual(self._bins("accepted=8", "rejected=0")[1], [])   # a batch of a version before the bins
+        self.assertEqual(self._bins("accepted=1", "rejected=0", mode="next")[1], [])
+
+    def test_q_a_disc_dropped_counts_in_its_bin_at_once(self) -> None:
+        # the loop counted the bins only before the next load, after a `pause` had
+        # ended: the file of 20:04 said accepted=21 and in_front=20
+        status = BatchStatus("default", "/mnt", "/out", mode="batch")
+        status.front_holds, status.lower_holds = 28, 15
+        for _ in range(3):
+            status.record_accept()
+        status.record_reject()
+        sf = BatchStatus.read_file()
+        self.assertEqual((sf["accepted"], sf["in_front"], sf["rejected"], sf["in_lower"]), ("3", "3", "1", "1"))
 
 
 class _MarkerRun(unittest.TestCase):
@@ -22496,7 +22613,7 @@ COMMANDS: (can also be used as --command)
     next          Process exactly one disc (same setup as batch, for testing)
 
   Status & monitoring:
-    status        One-time hardware + batch progress snapshot
+    status        The running batch and its bins, or the device state (also: no command)
     monitor       Continuous live stream of batch progress
     camera        Film the Nimbie: a still, --seconds N, or -- <command> while it runs
 
@@ -22536,7 +22653,7 @@ ATTENTION -- DISCS THAT DO NOT FALL (look before you fill the hopper):
 EXAMPLES:
   my-nimbie load                          Load next disc from hopper
   my-nimbie eject go                      The disc in the drive to the front bin, UNVERIFIED
-  my-nimbie status                        Show device state or batch progress
+  my-nimbie                               The running batch and its bins, or the device state
   my-nimbie camera -- my-nimbie load      Film the Nimbie while it loads a disc
 
   my-nimbie batch                         List flavors, or run DEFAULT command if configured
@@ -22557,10 +22674,10 @@ BATCH FLAVORS:
   Optional: set on_load_DEFAULT to allow "batch" without a flavor.
 
 MONITORING A RUNNING BATCH:
-  my-nimbie status              One-time hardware + batch status snapshot
+  my-nimbie                     The batch as it is now, with its bins (my-nimbie status)
   my-nimbie monitor             Ongoing status (device state + status-log.json)
-  Status log: {DEFAULT_STATUS_JSON}
-  Logfile:    {DEFAULT_LOGFILE}  (tail -f; with -D/-DD or -L)
+  Status log: {STATE_DIR_HELP}/status-log.json
+  Logfile:    {LOG_FILE_HELP}  (tail -f; with -D/-DD or -L)
   kill -USR1 <pid_of_running_my-nimbie>   Print live status to batch process stderr
 
 DETAILED HELP:
@@ -22685,28 +22802,29 @@ disc swap. The disc stays in the drive tray until physically ejected.""")
                         formatter_class=_NimbieFormatter,
                         help=argparse.SUPPRESS,
                         description="""\
-One-time snapshot of hardware state, batch progress, and the last few
-status-log entries. Run it once from any terminal to see what is happening.
+What the Nimbie does now, from any terminal. `my-nimbie` alone does the same.
 
   status   — one-time snapshot (call it repeatedly yourself)
   monitor  — continuous live stream, auto-updating (run once, leave open)
 
-Hardware state:
-  disc_available   — disc(s) in the input hopper
-  disc_in_tray     — disc currently in the optical drive tray
-  disc_lifted      — disc currently held by the gripper arm
-  tray_out         — drive tray is open
+Beside a running batch or next (read from its files, no USB used):
+  - The command, the current disc and what happens to it
+  - Accepted and rejected discs
+  - batch: how full each bin is and after how many more discs it pauses,
+    an `empty` it has not taken yet counted
+  - The target directory and the disc's own folder (with its size)
+  - The command's progress and the last disc's result
 
-If a batch or next job is running, also shows:
-  - Current disc number and index
-  - Accept / reject counts
-  - Target directory and current disc output dir (with size)
-  - Command progress
-  - Last N lines from the status-log.json (same data monitor shows)
-  - Crash info (if the job died unexpectedly)
+With no run:
+  - The last run's result
+  - Whether a disc is in the hopper, on the tray or lifted, and the tray out
+  - The stage the Nimbie is at and the next command
+  - The drive, its media and the last status-log entry
 
-Use -V (verbose) for additional detail including USB state bits and
-drive tray state from drutil.""")
+After a run that died: its command, its disc, and whether one is in the drive.
+
+-V adds drutil's report of the drive; beside a run also its start and last
+update, with no run the hardware diagnostics.""")
     _p.epilog = _GLOBAL_EPILOG
 
     _p = sub.add_parser("accept",
@@ -22818,7 +22936,7 @@ Continuous live stream of batch/next progress and USB bus state (0.1 s).
   monitor  — continuous live stream, auto-updating (run once, leave open)
 
 batch and next automatically write the status-JSON file:
-  {DEFAULT_STATUS_JSON}
+  {STATE_DIR_HELP}/status-log.json
 This command reads that file and performs read-only USB bus enumeration
 (normal / bootloader 04D8:000B / offline) — no USB writes, never opens or
 claims the device, safe to run alongside a batch.
@@ -22828,7 +22946,7 @@ Prints a STATUS block at the start and every time a new disc begins.
 Press CTRL+C to stop.
 
 Logfile (when batch was started with -D/-DD or -L):
-  tail -f {DEFAULT_LOGFILE}
+  tail -f {LOG_FILE_HELP}
 
 Column legend:
   T=disc_in_tray  A=disc_available  L=disc_lifted  O=tray_out   ■=yes  □=no
@@ -23275,8 +23393,7 @@ def _main() -> None:
     dry_run = args.dry
 
     if not args.command:
-        parser.print_help()
-        sys.exit(1)
+        args.command = "status"
 
     # Commands that need no config, no USB
     if args.command == "version":
@@ -23424,36 +23541,9 @@ def _main() -> None:
             cmd_unmount(None, config, args)
             return
 
-        # Status command: check for bootloader mode first — show that instead of failing to connect
-        if args.command == "status" and skip is None:
-            try:
-                if usb_find(BL_VID, BL_PID) is not None:
-                    cmd_status(None, config, args)
-                    return
-            except Exception:
-                pass
-
-        # Status command: beside a live run, or with a reason to skip it, no USB look
         if args.command == "status":
-            if skip is not None:
-                cmd_status(None, config, args, skip=skip, live=live)
-                return
-            sf = BatchStatus.read_file()
-            crashed = bool(sf) and sf.get("state") not in TERMINAL_STATES
-            # Idle or crashed: a failed look is no exit 021; after a crash, a failed
-            # query too shows the status without hardware
-            nimbie, skip = _status_look(config)
-            if nimbie is None:
-                cmd_status(None, config, args, skip=skip)
-                return
-            try:
-                cmd_status(nimbie, config, args)
-            except (SystemExit, Exception) as e:
-                if not crashed:
-                    raise
-                cmd_status(None, config, args, skip=_look_failed(e))
-            finally:
-                nimbie.disconnect()
+            run_status(config, args, skip, live)
+            msg("  (every command: my-nimbie --help)")
             return
 
         # reset command handles its own USB (may talk to bootloader, not normal Nimbie)
@@ -23507,6 +23597,38 @@ def _main() -> None:
                 nimbie.disconnect()
     finally:
         release_run()
+
+
+def run_status(config: configparser.ConfigParser, args: argparse.Namespace, skip: str | None,
+               live: Live | None) -> None:
+    """status with the USB look it may take: none beside a LIVE run or with a
+    reason to SKIP it, none in bootloader mode."""
+    if skip is not None:
+        cmd_status(None, config, args, skip=skip, live=live)
+        return
+    try:
+        bootloader = usb_find(BL_VID, BL_PID) is not None
+    except Exception:
+        bootloader = False
+    if bootloader:
+        cmd_status(None, config, args)
+        return
+    sf = BatchStatus.read_file()
+    crashed = bool(sf) and sf.get("state") not in TERMINAL_STATES
+    # Idle or crashed: a failed look is no exit 021; after a crash, a failed
+    # query too shows the status without hardware
+    nimbie, skip = _status_look(config)
+    if nimbie is None:
+        cmd_status(None, config, args, skip=skip)
+        return
+    try:
+        cmd_status(nimbie, config, args)
+    except (SystemExit, Exception) as e:
+        if not crashed:
+            raise
+        cmd_status(None, config, args, skip=_look_failed(e))
+    finally:
+        nimbie.disconnect()
 
 
 def _look_failed(e: BaseException) -> str:

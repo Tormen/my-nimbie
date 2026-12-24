@@ -161,7 +161,7 @@ my-nimbie --create-config ~/.my-nimbie.conf
 vim ~/.my-nimbie.conf
 
 # 3. Check device status (moves nothing; the first run is not recorded yet)
-my-nimbie status
+my-nimbie
 
 # 4. The first command that moves (any but status and unmount) moves nothing:
 #    it stops with ERROR 116 ("first 2.4 command on this machine") and names
@@ -201,7 +201,7 @@ See also the vendor's [Operation manual](#operation-manual-the-vendors).
 | `eject [go]` | Plain: prints the plan, moves nothing. `go`: the disc in the drive (or on the open tray) to the front (accept) bin, a result line UNVERIFIED (#N from the run's recorded stop D or T, else `#?`); successful, with its recorded folder, when the run's READ-OK line names #N |
 | `reject [go]` | Plain: prints the plan, moves nothing. `go`: the disc in the drive (or on the open tray) to the lower (reject) bin, the space below the Nimbie, a result line UNVERIFIED (the plan says so too for a disc its READ-OK line names) |
 | `unmount` | Unmount the disc from the optical drive (no USB needed) |
-| `status` | Show device state, or batch progress if a batch is running |
+| `status`, or no command | The running batch or next with, for a batch, how full its bins are; with no run the device state |
 | `next <flavor>` | Process exactly one disc (same setup as batch, for testing) |
 | `batch <flavor>` | Batch mode: load and read disc after disc until the hopper is empty; a disc it read goes to the front bin, one it cannot read drops below the Nimbie |
 | `accept` | Tell a paused batch/next to accept the current disc if its folder passes the read check (else it is a failed read) |
@@ -438,8 +438,8 @@ my-nimbie batch --prefix "{DATE}_{INDEX}" --name " - {DVD_TITLE}" readdvd
 While a batch is running:
 
 ```bash
-# From another terminal
-my-nimbie status
+# From another terminal (the same as my-nimbie status)
+my-nimbie
 
 # Send SIGUSR1 for live status dump to stderr
 kill -USR1 <pid>
@@ -452,6 +452,14 @@ cat result      # per-disc result log
 
 The status file contains key=value pairs: `state`, `mode`, `pid`, `flavor`,
 `disc_nr`, `accepted`, `rejected`, `started`, `last_update`, etc.
+
+Beside a batch `my-nimbie` says how full its bins are, an `empty` the batch has not taken
+yet (it takes it once its disc is done) already counted:
+
+```
+  Front bin:   19 of 28 (pauses after 9 more)
+  Below:       0 of 15
+```
 
 A `batch` without `--max` reads until the hopper is empty, so discs can be added on
 top while it runs: once a disc has dropped and the tray is closed, the reader runs for

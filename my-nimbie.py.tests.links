@@ -115,3 +115,9 @@ hopper_empty	TestBatchCount.test_c_an_empty_hopper_at_the_first_disc_stops_134_a
 preserve_video_ts_times	TestPreserveVideoTsTimes.test_e_batch_and_next_preserve_timestamps_before_eject	batch, next: copy keeps disc's VIDEO_TS timestamps before eject
 cmd_batch	TestPreserveVideoTsTimes.test_e_batch_and_next_preserve_timestamps_before_eject	batch: copy keeps disc's VIDEO_TS timestamps before eject
 cmd_next	TestPreserveVideoTsTimes.test_e_batch_and_next_preserve_timestamps_before_eject	next: copy keeps disc's VIDEO_TS timestamps before eject
+_main	TestLiveness.test_m_my_nimbie_alone_is_status_beside_a_run_real_case	my-nimbie typed alone during a run printed the help, rc 1, not the status
+cmd_status	TestLiveness.test_m_my_nimbie_alone_is_status_beside_a_run_real_case	status beside a batch with in_front=19 front_holds=28 said nothing of the bins
+run_status	TestLiveness.test_n_my_nimbie_alone_is_status_with_no_run_and_after_a_crash	my-nimbie and my-nimbie status the same, idle and after a crash
+bin_now	TestLiveness.test_o_status_counts_with_an_empty_the_batch_has_not_taken_yet_real_case	empty said 20 -> 0 at 21 accepted, the status file still in_front=20
+BinCount	TestLiveness.test_p_a_full_bin_one_that_never_pauses_and_a_run_without_bins	28 of 28; front_bin_capacity 0; a status file without bin keys; next
+BatchStatus	TestLiveness.test_q_a_disc_dropped_counts_in_its_bin_at_once	the status file said accepted=21 and in_front=20 until the next load
