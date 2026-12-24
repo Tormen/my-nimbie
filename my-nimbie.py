@@ -10775,6 +10775,12 @@ class HeldFile:
     episodes: tuple[str, ...]
 
 
+def _first_named(files: Sequence[HeldFile]) -> str:
+    """FILES, one at least, as a note says them: the first by its name, the others counted."""
+    more = len(files) - 1
+    return Path(files[0].path).name + (f", and {more} {'file' if more == 1 else 'files'} more" if more else "")
+
+
 @dataclasses.dataclass(frozen=True)
 class SeriesReply:
     """What the lookup says of one show. FAILED is why it says nothing, else "".
@@ -11068,10 +11074,9 @@ class _Lookup:
                        key=lambda file: file.days or (datetime.date.max,))
         if not found:
             return ""
-        first, more = found[0], len(found) - 1
-        numbers = in_words([number for number in episodes if number in first.episodes], "and")
-        return (f"the library has {numbers} {f'under {first.days[0]}' if first.days else 'without a day'}: "
-                f"{Path(first.path).name}" + (f", and {more} {'file' if more == 1 else 'files'} more" if more else ""))
+        numbers = in_words([number for number in episodes if number in found[0].episodes], "and")
+        under = f"under {found[0].days[0]}" if found[0].days else "without a day"
+        return f"the library has {numbers} {under}: {_first_named(found)}"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -11239,10 +11244,14 @@ def _spans(episodes: Iterable[str]) -> str:
     return ", ".join(f"{run[0]}-{run[-1][run[-1].index('E'):]}" if len(run) > 1 else run[0] for run in runs)
 
 
+def _answer_said(row: Row) -> str:
+    """What became of the user's answer for ROW, where it gave no day, show or episode; else ""."""
+    return "you said omit" if row.omit else f"your answer does not count: {row.unreadable}" if row.unreadable else ""
+
+
 def _note(row: Row) -> str:
     """What stands in ROW's note: first what became of the user's answer."""
-    answer = "you said omit" if row.omit else f"your answer does not count: {row.unreadable}" if row.unreadable else ""
-    return "; ".join(filter(None, (answer, row.note)))
+    return "; ".join(filter(None, (_answer_said(row), row.note)))
 
 
 # A list's columns, each with what it says of a recording
