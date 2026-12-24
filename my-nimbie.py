@@ -836,6 +836,9 @@ LIFT_SETTLE_S: Final = 16.0   # after LIFT's AT+O, before the state read that sa
 MOTION_DEADLINE_S: Final = 20.0   # every motion's reply but PLACE's (PLACE_YOUNG_S)
 DROP_SETTLE_S: Final = 1.0    # after a drop's AT+O, before the bit-4 poll
 BIT4_CLEAR_S: Final = 10.0    # the bit-4 poll (1 s) after a drop: bit 4 reads 0 within it
+UNMOUNT_TRY_S: Final = 30.0   # one `diskutil unmount`
+UNMOUNT_PAUSE_S: Final = 10.0 # a run's pause between two tries while macOS keeps the disc mounted
+UNMOUNT_SAY_S: Final = 300.0  # how often a run says that it still waits for that
 RECLOSE_WAIT_S: Final = 3.0       # pause with tray out before closing again to recheck a drive that answered No Media
 RECHECK_MEDIA_S: Final = 16.0     # after re-closing the tray, poll drutil status this long for the drive to see the disc
 RECHECK_POLL_S: Final = 2.0       # interval between drutil status polls after re-closing the tray
@@ -3925,6 +3928,7 @@ def cmd_create_config(path: str | None) -> None:
 TOOLS: Final[dict[str, str]] = {
     "drutil": "/usr/bin/drutil",
     "diskutil": "/usr/sbin/diskutil",
+    "lsof": "/usr/sbin/lsof",
     "caffeinate": "/usr/bin/caffeinate",
     "trash": "/usr/bin/trash",
     "ps": "/bin/ps",
@@ -5767,60 +5771,99 @@ def _rotate_run_files(status_json: str | None=None) -> None:
         _rotate_file(status_json)
 
 
-def unmount_disc(mount_point: str, force: bool = True) -> str | None:
+def unmount_disc(mount_point: str, force: bool = True, say: bool = True) -> str | None:
     """Unmount the disc before mechanical eject: None once it is not mounted,
     else the failure in words (the last diskutil's command, rc and first
-    stderr line, or its timeout).
+    stderr line, or its timeout); SAY prints each failure as a WARNING.
 
-    Tries a normal unmount first.  If macOS loginwindow (or Finder) dissents
-    the unmount and FORCE is set, retries with 'diskutil unmount force' —
-    safe for eject and the batch, whose own reader has ended before this is
-    called; `unmount` passes False: a reader it cannot see may read the disc.
+    Tries a normal unmount first. When that fails or hangs and FORCE is set,
+    'diskutil unmount force' follows: safe for eject and the batch, whose own
+    reader has ended before this is called; `unmount` passes False: a reader
+    it cannot see may read the disc.
     """
     if not mounted(mount_point):
         dbg(f"Not mounted: {mount_point}")
         return None
 
     vrb(f"  Unmounting {mount_point}...")
-    cmd = ["diskutil", "unmount", mount_point]
-    try:
-        result = run_tool(*cmd, timeout=30)
-        if result.returncode == 0:
-            vrb(f"  Unmounted successfully")
-            return None
-        stderr = result.stderr.strip()
-        warn(f"Unmount failed: {stderr}")
-        # loginwindow or Finder holds the volume — retry with force
-        if force and ("dissented" in stderr or "failed to unmount" in stderr.lower()):
-            vrb(f"  Retrying with force unmount...")
-            cmd = ["diskutil", "unmount", "force", mount_point]
-            result = run_tool(*cmd, timeout=30)
-            if result.returncode == 0:
-                vrb(f"  Force unmount succeeded")
+    why = ""
+    for how in ((), ("force",)) if force else ((),):
+        cmd = ["diskutil", "unmount", *how, mount_point]
+        try:
+            result = run_tool(*cmd, timeout=UNMOUNT_TRY_S)
+        except subprocess.TimeoutExpired:
+            if not mounted(mount_point):   # macOS finished it after diskutil was given up
                 return None
-            stderr = result.stderr.strip()
-            warn(f"Force unmount also failed: {stderr}")
-        return f"`{shlex.join(cmd)}` rc {result.returncode}: {(stderr.splitlines() or ['no stderr'])[0]}"
-    except subprocess.TimeoutExpired:
-        warn(f"Unmount timed out for {mount_point}")
-        return f"`{shlex.join(cmd)}` timed out after 30 s"
+            why = f"`{shlex.join(cmd)}` timed out after {UNMOUNT_TRY_S:g} s"
+        else:
+            if result.returncode == 0:
+                vrb("  Force unmount succeeded" if how else "  Unmounted successfully")
+                return None
+            why = (f"`{shlex.join(cmd)}` rc {result.returncode}: "
+                   f"{(result.stderr.strip().splitlines() or ['no stderr'])[0]}")
+        if say:
+            warn(why)
+    return why
+
+
+def open_on(mount_point: str) -> str:
+    """The programs with a file open on MOUNT_POINT, as lsof names them:
+    "Finder (pid 88)", comma-separated. lsof shows this user's programs only,
+    so an empty answer says just that."""
+    try:
+        listed = run_tool("lsof", "-w", "-F", "pc", mount_point, timeout=10).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return "not known, lsof gave no answer"
+    names: list[str] = []
+    pid = ""
+    for line in listed:   # p<pid>, then c<command>, then its files
+        if line.startswith("p"):
+            pid = line[1:]
+        elif line.startswith("c"):
+            names.append(f"{line[1:]} (pid {pid})")
+    return ", ".join(names) or "none of your programs (lsof), so macOS itself is busy with it"
+
+
+def unmount_or_wait(status: BatchStatus, mount_point: str, nr: int, check: Callable[[str], None]) -> None:
+    """Unmount #NR for a run, however long macOS keeps it mounted: tried again
+    every UNMOUNT_PAUSE_S, said at the first failure and every UNMOUNT_SAY_S
+    with who has a file open on it (which nothing can tell afterwards). A run
+    that waits goes on by itself once the hold passes; one that stops stands
+    until a person comes. Only a stop request ends the wait: CHECK, the
+    caller's check_point with its own code and place, is given the point's name."""
+    start = time.monotonic()
+    said: float | None = None
+    while (why := unmount_disc(mount_point, say=False)) is not None:
+        now = time.monotonic()
+        if said is None or now - said >= UNMOUNT_SAY_S:
+            said = now
+            status.update(f"waiting: macOS keeps #{nr} mounted")
+            lines = wrap_kept(f"macOS keeps #{nr} mounted, for {status.fmt_elapsed(now - start)} so far: {why}",
+                              STOP_WIDTH - 11, "", "    ")
+            for part in (f"a file on it is open in: {open_on(mount_point)}",
+                         f"it is tried again every {UNMOUNT_PAUSE_S:g} s; the run goes on by itself once it works",
+                         "Ctrl-C ends the run, the disc in the closed drive"):
+                lines += wrap_kept(part, STOP_WIDTH, "    - ", "      ")
+            warn("\n".join(lines))
+        until = now + UNMOUNT_PAUSE_S
+        while time.monotonic() < until:
+            check("while macOS kept the disc mounted")
+            time.sleep(min(1.0, UNMOUNT_PAUSE_S))
+    if said is not None:
+        msg(f"  #{nr} is unmounted after {status.fmt_elapsed(time.monotonic() - start)}: the run goes on")
 
 
 def unmount_read(status: BatchStatus, mount_point: str, nr: int, dir_name: str, source_size: int,
                  elapsed: float) -> None:
-    """Unmount #NR after its good read; when the unmount fails, stop 225 D,
-    read: the disc stays in the closed drive and its READ-OK line is written
-    (record_read_ok), so its next takes it to the front bin, recorded
-    successful, once what holds the mount has ended."""
-    why = unmount_disc(mount_point)
-    if why is None:
-        return
+    """Unmount #NR after its good read (unmount_or_wait). A stop request
+    during the wait stops 225 D, read: the disc stays in the closed drive and
+    its READ-OK line is written (record_read_ok), so its next takes it to the
+    front bin, recorded successful."""
     p = Place("D", nr, flavor=status.flavor, verb=status.mode, run=status.run, read=True)
-    held = f"find what holds {mount_point} (`lsof +D {mount_point}`) and end it; then "
     try:
-        stop("225", "the unmount", dataclasses.replace(p, next=held + p.next_text()), why)
+        unmount_or_wait(status, mount_point, nr, lambda when: check_point("225", p, when))
     except Stopped:
-        record_read_ok(status, nr, dir_name, source_size, elapsed, status.get_disc_total_elapsed(), "unmount failed")
+        record_read_ok(status, nr, dir_name, source_size, elapsed, status.get_disc_total_elapsed(), "not unmounted")
         raise
 
 
@@ -6128,23 +6171,21 @@ def in_a_row(failed: list[int]) -> str:
 def drop_unreadable(nimbie: NimbieDevice, status: BatchStatus, nr: int, why: str, rc: int, dir_name: str = "",
                     size: int = 0, elapsed: float = 0.0) -> None:
     """Disc #NR cannot be read (WHY): its folder set aside, the disc dropped below
-    the Nimbie and recorded FAILED. When the unmount fails, stops 227 D before
-    the REJECT, keeping the disc in the closed drive while macOS still holds it
-    mounted. So the front bin holds only discs that were read, and the batch goes on."""
+    the Nimbie and recorded FAILED. While macOS keeps it mounted the run waits
+    before the REJECT (unmount_or_wait); a stop request then stops 227 D, the disc
+    in the closed drive. So the front bin holds only discs that were read, and the
+    batch goes on."""
     warn(f"Disc #{nr} cannot be read: {why}")
     folder = set_aside(dir_name)
     total = status.get_disc_total_elapsed()
-    unmount_err = unmount_disc(status.mount_point)
-    if unmount_err is not None:
-        p = Place("D", nr, flavor=status.flavor, verb=status.mode, run=status.run, read=False)
-        held = f"find what holds {status.mount_point} (`lsof +D {status.mount_point}`) and end it; then "
-        try:
-            stop("227", "the unmount", dataclasses.replace(p, next=held + p.next_text()), unmount_err)
-        except Stopped:
-            status.record_disc(nr, folder, size, elapsed, rc, "FAILED", total_elapsed=total,
-                               fail_reason=f"{why}; unmount failed")
-            add_evidence(f"#{nr} could not be read: {why}")
-            raise
+    p = Place("D", nr, flavor=status.flavor, verb=status.mode, run=status.run, read=False)
+    try:
+        unmount_or_wait(status, status.mount_point, nr, lambda when: check_point("227", p, when))
+    except Stopped:
+        status.record_disc(nr, folder, size, elapsed, rc, "FAILED", total_elapsed=total,
+                           fail_reason=f"{why}; not unmounted")
+        add_evidence(f"#{nr} could not be read: {why}")
+        raise
     msg(f"  Disc #{nr}: REJECTING (it drops below the Nimbie, the batch goes on)")
     try:
         nimbie.eject_reject(nr, False, placed=True, mount_point=status.mount_point)
@@ -7068,6 +7109,15 @@ def _last_run(letter: Letter, nr: int | None, read: bool = False) -> Place:
     mode = sf.get("mode")
     return Place(letter, nr, sf.get("flavor") or None, mode if mode in ("next", "batch") else None,
                  run=RunLine.of_file(sf), read=read)
+
+
+def disc_found(letter: Letter) -> Place:
+    """The Place of a disc that `status` finds at LETTER: with D or T it is the
+    last run's recorded disc, read when its READ-OK line says so -- the disc
+    that `eject go` and `reject go` mean (recorded_disc), so that `status`
+    advises what they will do."""
+    r = recorded_disc() if letter in ("D", "T") else None
+    return _last_run(letter, None if r is None else r.nr, r is not None and r.read_ok)
 
 
 def _gripper_diag(nimbie: NimbieDevice, when: str) -> None:
@@ -8223,10 +8273,10 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
             if disc_on_tray:
                 msg(f"  Disc in drive! (in_tray={state['disc_in_tray']}, lifted={state['disc_lifted']})")
                 letter: Letter = "H" if state["disc_lifted"] else "T" if state["tray_out"] else "D"
-                msg("\n".join(next_lines(_last_run(letter, None).next_text())))
+                msg("\n".join(next_lines(disc_found(letter).next_text())))
             elif disc_in_closed_drive:
                 msg(f"  Disc in closed drive (confirmed by optical drive)")
-                msg("\n".join(next_lines(_last_run("D", None).next_text())))
+                msg("\n".join(next_lines(disc_found("D").next_text())))
             else:
                 msg(f"  No disc in drive.")
                 m = read_marker()
@@ -8351,10 +8401,10 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
         advice = "\n".join(next_lines(Place('H').next_text()))
     elif in_tray and not tray_out:
         stage = "3/5  Disc in drive (tray closed) — ready for read/rip"
-        advice = "\n".join(next_lines(Place('D', None, None, 'next').next_text()))
+        advice = "\n".join(next_lines(disc_found("D").next_text()))
     elif in_tray and tray_out:
         stage = "2/5  Disc on open tray — waiting for tray close"
-        advice = "\n".join(next_lines(Place('T', None, None, 'next').next_text()))
+        advice = "\n".join(next_lines(disc_found("T").next_text()))
     elif tray_out and not in_tray:
         stage = "1/5  Tray open, empty — waiting for disc"
         advice = ("  Actions:\n"
@@ -8362,7 +8412,7 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
                   "    Place a disc manually on the tray, then run my-nimbie next <flavor>")
     elif not tray_out and not in_tray and not lifted and has_media:
         stage = "3/5  Disc in drive (tray closed, detected by optical drive)"
-        advice = "\n".join(next_lines(Place('D', None, None, 'next').next_text()))
+        advice = "\n".join(next_lines(disc_found("D").next_text()))
     elif not tray_out and not in_tray and not lifted:
         stage = "0/5  Idle — no disc in drive"
         if avail:
@@ -10621,6 +10671,9 @@ case "$1" in
   *) exit 1 ;;
 esac
 """,
+    "lsof": """printf '%s\\n' "lsof $*" >> '{S}/calls'
+exit 1
+""",
     "caffeinate": """printf '%s\\n' "caffeinate $*" >> '{S}/calls'
 """,
     "trash": """printf '%s\\n' "trash $*" >> '{S}/calls'
@@ -11186,6 +11239,8 @@ def _stopped_case(argv: list[str]) -> None:
             mock.patch.object(NimbieDevice, "load_disc", load), \
             mock.patch.object(NimbieDevice, "eject_accept", drops[0]), \
             mock.patch.object(NimbieDevice, "eject_reject", drops[1]), \
+            mock.patch.object(sys.modules[__name__], "UNMOUNT_TRY_S", 3.0), \
+            mock.patch.object(sys.modules[__name__], "UNMOUNT_PAUSE_S", 0.1), \
             FakeClock() if clocked else contextlib.nullcontext():
         main()
 
@@ -17140,6 +17195,23 @@ class TestStop(unittest.TestCase):
         rc, out = self._child("plain", "cancel")
         self.assertIn("ERROR 064 [1]:", out)
 
+    def test_ea_status_after_a_stop_with_the_disc_read_advises_eject_go(self) -> None:
+        # 2026-12-24 00:46: after 225 D #501, READ-OK, `status` advised to read it again or to reject it
+        s = scratch()
+        write_fake_tool(s, "drutil", _FAKE_TOOLS["drutil"].replace("Type: No Media Inserted", "Type: DVD-R"))
+        for read, first in ((True, "    1. `my-nimbie eject go`: front bin, recorded successful (read before the stop)"),
+                            (False, "    - `my-nimbie batch readdvd --offset 500 --use-loaded` reads it again")):
+            with open(STATUS_FILE, "w") as f:
+                f.write("state=stopped\nmode=batch\npid=99999999\ncli=my-nimbie batch readdvd --offset 466\n"
+                        "flavor=readdvd\ndisc_nr=35\nidx_offset=466\nstop=225 D 501\n"
+                        + (f"last_disc=#501 {'READ-OK' if read else 'FAILED'}, rc=0, cmd=3m 25s\n"))
+            for verb in (("status",), ("-V", "status")):
+                rc, out = self._child("plain", *verb)
+                self.assertEqual(rc, 0, out)
+                lines = out.splitlines()
+                self.assertIn(first, lines, out)
+                self.assertEqual("reject go" in out, not read, out)
+
     def test_a_an_err_before_the_loop_prints_last_too(self) -> None:
         s = scratch()
         write_fake_tool(s, "drutil", _FAKE_TOOLS["drutil"].replace("Type: No Media Inserted", "Type: DVD-ROM"))
@@ -19202,25 +19274,77 @@ class TestFailedRead(unittest.TestCase):
             self.assertIn("READ VERIFICATION FAILED", out, verb)
             self.assertNotIn("ACCEPTING", out, verb)
 
-    def test_h_unmount_failure_stops_225(self) -> None:
-        # v2.6 ignored unmount_disc's False and went on to eject a mounted disc
+    # the run of 2026-12-23: `diskutil unmount` hung past its limit, and worked later at the first try
+    HELD: Final = """printf '%s\\n' "diskutil $*" >> '{S}/calls'
+[ "$1" = unmount ] || exit 1
+case $(grep -c '^diskutil unmount' '{S}/calls') in
+  1) exec sleep 60 ;;
+  2|3) echo "Unmount of disk4 failed: at least one volume could not be unmounted" >&2; exit 1 ;;
+esac
+rm -f '{S}/mounted'
+"""
+    HOLDER: Final = """printf 'p88\\ncFinder\\nf4\\n'\n"""
+
+    @staticmethod
+    def interrupted_wait(mode: str, *argv: str) -> tuple[int, str]:
+        """The child case `stopped MODE ARGV`, sent a Ctrl-C once STATUS_FILE says
+        that macOS keeps the disc mounted: its rc and output."""
+        s = scratch()
+        start = len(child_output(s))
+        child = start_child_case("stopped", mode, *argv)
+        try:
+            deadline = _real_monotonic() + 60
+            while "macOS keeps #1 mounted" not in BatchStatus.read_file().get("state", ""):
+                assert child.poll() is None, child_output(s)[start:]
+                assert _real_monotonic() < deadline, child_output(s)[start:]
+                _real_sleep(0.05)
+            os.killpg(child.pid, signal.SIGINT)
+            child.wait(timeout=60)
+        finally:
+            if child.poll() is None:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+        return child.returncode, child_output(s)[start:]
+
+    def test_h_an_unmount_that_hangs_is_waited_out(self) -> None:
+        # v2.12 stopped the batch for good (225) at the first unmount that took more than 30 s
         s = scratch()
         mp = os.path.join(s, "mnt")
+        write_fake_tool(s, "reader", _FAKE_TOOLS["reader"] + self.WRITES)
+        write_fake_tool(s, "diskutil", self.HELD)
+        write_fake_tool(s, "lsof", self.HOLDER)
+        for verb in self.VERBS:
+            empty_out(s)
+            for name in ("calls", "drop-args"):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(s, name))
+            rc, out = TestStop._child("drop-args", *verb)   # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(rc, 0, f"{verb}: {out[-1500:]}")
+            flat = " ".join(out.split())
+            self.assertIn("WARNING: macOS keeps #1 mounted, for 0m 03s so far: `diskutil unmount force "
+                          f"{mp}` rc 1: Unmount of disk4 failed: at least one volume could not be unmounted "
+                          "- a file on it is open in: Finder (pid 88) - it is tried again every 0.1 s", flat)
+            self.assertEqual(flat.count("macOS keeps #1 mounted"), 1, flat)
+            self.assertRegex(flat, r"#1 is unmounted after 0m \d\ds: the run goes on")
+            self.assertEqual([c for c in calls(s) if c.startswith("diskutil unmount")],
+                             [f"diskutil unmount {mp}", f"diskutil unmount force {mp}"] * 2)
+            self.assertEqual(_read_lines(os.path.join(s, "drop-args")), ["eject_accept 1"], f"{verb}: {out[-1500:]}")
+            self.assertRegex("\n".join(_read_lines(DEFAULT_RESULT_FILE)[-2:]), r"#\s+1  successful ")
+
+    def test_ha_a_stop_request_ends_the_wait_with_the_read_kept(self) -> None:
+        s = scratch()
         write_fake_tool(s, "reader", _FAKE_TOOLS["reader"] + self.WRITES)
         write_fake_tool(s, "diskutil", TestFirstRun.DISSENTED)
         for verb in self.VERBS:
             empty_out(s)
             log0 = len(fakedev_log(s))
-            rc, out = TestStop._child("mounted", *verb)   # pyright: ignore[reportPrivateUsage]
-            self.assertEqual(rc, 1, f"{verb}: {out[-1500:]}")
-            flat = " ".join(out[out.index("ERROR 225 [1]") if "ERROR 225 [1]" in out else 0:].split())
-            self.assertIn("ERROR 225 [1]: stopped at the unmount: #1 in the closed drive, read (its READ-OK line); "
-                          f"`diskutil unmount force {mp}` rc 1: Unmount of disk4 failed: at least one volume could not "
-                          "be unmounted: dissented by PID 77; #1 was read (READ-OK); next: find what holds "
-                          f"{mp} (`lsof +D {mp}`) and end it; then `my-nimbie eject go`: front bin, recorded "
-                          "successful (read before the stop); then ", flat, verb)
-            self.assertEqual(flat.count("eject go"), 1, flat)
-            self.assertNotIn("once it leaves", flat)
+            rc, out = self.interrupted_wait("mounted", *verb)
+            self.assertEqual(rc, 130, f"{verb}: {out[-1500:]}")
+            self.assertNotIn("ERROR", out, verb)
+            flat = " ".join(out[out.index("WARNING 225 [130]") if "WARNING 225 [130]" in out else 0:].split())
+            self.assertIn("#1 in the closed drive, read (its READ-OK line)", flat, verb)
+            self.assertIn("SIGINT while macOS kept the disc mounted", flat, verb)
+            self.assertIn("`my-nimbie eject go`: front bin, recorded successful (read before the stop)", flat, verb)
             lines = _read_lines(DEFAULT_RESULT_FILE)
             self.assertRegex(lines[-2], r"#\s+1  READ-OK ", f"{verb}: {out[-1500:]}")
             self.assertIn("STOPPED 225", lines[-1])
@@ -19230,20 +19354,17 @@ class TestFailedRead(unittest.TestCase):
             for w in self.MOVES:
                 self.assertNotIn(w, fakedev_log(s)[log0:], f"{verb}: {out[-1500:]}")
 
-    def test_i_failed_read_unmount_failure_stops_227_before_reject(self) -> None:
+    def test_i_an_unreadable_disc_is_not_rejected_while_it_is_mounted(self) -> None:
         # v2.8's drop_unreadable ignored unmount_disc's error and rejected a mounted disc
         s = scratch()
-        mp = os.path.join(s, "mnt")
         write_fake_tool(s, "reader", _FAKE_TOOLS["reader"] + self.WRITES + "exit 2\n")
         write_fake_tool(s, "diskutil", TestFirstRun.DISSENTED)
         empty_out(s)
-        rc, out = TestStop._child("drop-args", "batch", "--max", "1")   # pyright: ignore[reportPrivateUsage]
-        self.assertEqual(rc, 1, out[-1500:])
-        flat = " ".join(out[out.index("ERROR 227 [1]") if "ERROR 227 [1]" in out else 0:].split())
-        self.assertIn("ERROR 227 [1]: stopped at the unmount: #1 in the closed drive, not known to be read; "
-                      f"`diskutil unmount force {mp}` rc 1: Unmount of disk4 failed: at least one volume could not "
-                      "be unmounted: dissented by PID 77; #1 could not be read: the reader exited 2; next: find what "
-                      f"holds {mp} (`lsof +D {mp}`) and end it; then ", flat)
+        rc, out = self.interrupted_wait("drop-args", "batch", "--max", "1")
+        self.assertEqual(rc, 130, out[-1500:])
+        flat = " ".join(out[out.index("WARNING 227 [130]") if "WARNING 227 [130]" in out else 0:].split())
+        self.assertIn("#1 in the closed drive, not known to be read", flat)
+        self.assertIn("#1 could not be read: the reader exited 2", flat)
         self.assertNotIn("REJECTING", out)
         lines = _read_lines(DEFAULT_RESULT_FILE)
         self.assertRegex(lines[-2], r"#\s+1  FAILED ", out[-1500:])
@@ -19251,6 +19372,12 @@ class TestFailedRead(unittest.TestCase):
         self.assertEqual(BatchStatus.read_file().get("stop"), "227 D 1", out[-1500:])
         drop_file = os.path.join(s, "drop-args")
         self.assertEqual(_read_lines(drop_file) if os.path.exists(drop_file) else [], [], out[-1500:])
+
+    def test_ia_open_on_names_programs_or_says_what_lsof_can_see(self) -> None:
+        s = scratch()
+        self.assertEqual(open_on("/x"), "none of your programs (lsof), so macOS itself is busy with it")
+        write_fake_tool(s, "lsof", "printf 'p88\\ncFinder\\nf4\\nf5\\np901\\ncQuick Look\\nf3\\n'\n")
+        self.assertEqual(open_on("/x"), "Finder (pid 88), Quick Look (pid 901)")
 
     def test_j_on_load_pause_prints_no_command_failed_or_pause_on_err(self) -> None:
         # v2.8 set rc = 1 for on_load = pause and entered the shared pause loop, printing

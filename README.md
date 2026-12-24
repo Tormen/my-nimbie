@@ -821,14 +821,26 @@ it to (the front bin; the lower bin for `reject go`), then `my-nimbie close-tray
 and `my-nimbie reset --check-gripper`. It names the disc "read: its READ-OK line"
 only when it was read. The three filmed runs of 2026-12-20 all read bit 4 1.
 
-After a good read, `batch` and `next` unmount the disc (`diskutil unmount force`
-when the plain unmount is refused). When that fails too, they stop D (ERROR 225)
-before anything moves: the disc stays in the closed drive and its READ-OK line is
-written. The line names diskutil's answer: "stopped at the unmount: #N in the closed
-drive, read (its READ-OK line); `diskutil unmount force <mount point>` rc 1: <its
-first stderr line>; #N was read (READ-OK); next: find what holds <mount point>
-(`lsof +D <mount point>`) and end it; then `my-nimbie eject go`: front bin, recorded
-successful (read before the stop); then `my-nimbie <the run> --offset <N> ...`".
+After a read, `batch` and `next` unmount the disc before anything moves (`diskutil
+unmount`, then `diskutil unmount force` when that is refused or takes more than 30 s).
+While macOS still keeps it mounted, the run waits, however long that takes: it tries
+again every 10 s, says so at the first failure and every 5 minutes, and goes on by
+itself once it works:
+
+```text
+  WARNING: macOS keeps #501 mounted, for 1m 00s so far: `diskutil unmount force <mount point>`
+    timed out after 30 s
+    - a file on it is open in: Finder (pid 88)
+    - it is tried again every 10 s; the run goes on by itself once it works
+    - Ctrl-C ends the run, the disc in the closed drive
+  #501 is unmounted after 1m 12s: the run goes on
+```
+
+`lsof` names only your own programs; it answers "none of your programs" when macOS
+itself is busy with the disc. A Ctrl-C during the wait stops D (WARNING 225 [130]) with
+the disc in the closed drive and its READ-OK line written: `my-nimbie eject go` then
+takes it to the front bin, recorded successful. A disc that could not be read waits the
+same way before it drops below the Nimbie (WARNING 227 [130], its FAILED line written).
 
 `batch` does not start with the tray out (ERROR 159: look, then `my-nimbie
 close-tray`). A run's start asks `drutil status` when the tray is in and bit 3
@@ -1412,6 +1424,21 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
 - **`eject go` 6 s after `close-tray`** said the drive shows no disc (ERROR 136): `drutil
   status` still read No Media. 40 s later the same command ejected the disc.
 - **Next** (the owner): the front feet go back down, and rims are looked at before a disc goes in.
+
+#### 2026-12-24 00:56  #FROM:the 141 unmounts in my-nimbie's log since 2026-12-22 with the time each took, and `tmutil listlocalsnapshots /` and `tmutil status`
+
+How long macOS takes to unmount a read disc, and the one time it took too long:
+
+- The 107 unmounts before 2026-12-23 18:17 took 0.25 s in the median, 1.1 s at most.
+- At 18:17:43 a Time Machine backup to a network volume began, which ran for hours. The 32
+  unmounts after it took 1.0 s in the median; six took 3.8, 4.7, 8.5, 9.2, 15.3 and more
+  than 30 s. The last one ended the batch (ERROR 225 of 2.11), the disc read and well.
+- Hours later the same disc unmounted at the first try, in 2.8 s, with no file open on it.
+- Filming the machine is not it: a film ran beside the quick ones, too.
+
+That the backup is the cause is likely, not proven: nobody looked at who held the disc while
+it hung. Since then a run waits for the unmount instead of stopping, and names the
+programs with a file open on the disc while it waits.
 
 #### 2026-12-23 12:17  #FROM:an excerpt of a good copy damaged on purpose and decoded with ffmpeg, the partial copies of M1-391 and M1-394 beside their IFO files, and the reads of M1-418 and M1-419; evidence in `,archive/hardware-runs-2026-12-23.local/read-errors.txt`
 
@@ -2584,8 +2611,8 @@ Unmount failed for /Volumes/...: dissented by PID 190 (loginwindow)
 macOS Finder (via loginwindow) holds optical volumes and can veto unmount
 requests. The batch crashed mid-accept sequence.
 
-**Fix:** `unmount_disc()` now retries with `diskutil unmount force <path>` when
-the error contains "dissented" or "failed to unmount" (for `eject` and the batch,
+**Now:** `unmount_disc()` tries `diskutil unmount force <path>` when the plain
+unmount is refused or takes more than 30 s (for `eject` and the batch,
 after their own reader ended; `unmount` never forces). Force unmount overrides
 the loginwindow veto. Confirmed working on subsequent discs.
 
