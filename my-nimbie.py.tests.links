@@ -273,6 +273,7 @@ settle	TestSettle.test_a_recording_that_the_menu_does_not_name_says_so	an empty 
 settle	TestSettle.test_a_disc_nobody_knows_parts_its_neighbours	two copied discs, 32 missing between them
 _Said	TestSettle.test_a_day_typed_and_an_episode_agree	the day of a proposal and an episode typed below it
 settle	TestSettle.test_a_shows_name_in_an_episodes_title_speaks_for_no_day	the first disc: two names of one show
+settle	TestSettle.test_an_omitted_recording_takes_no_day_from_the_others	a broadcast copied onto a second disc
 _days_said	TestSettle.test_more_than_four_days_are_counted_not_listed	a list of 23 days in one note
 write_lists	TestWriteLists.test_a_list_for_each_show_and_one_for_the_rest	the columns, their order, the modes, the lists' order
 _COLUMNS	TestWriteLists.test_what_a_cell_shows	each column's text; tabs and line ends of a menu
@@ -325,7 +326,8 @@ _tell_selection	TestCatalogEncode.test_several_held_for_one_reason_are_counted_a
 _to_encode_now	TestCatalogEncode.test_a_recording_is_encoded_once	an .UNFINISHED film beside it
 _rows_named	TestCatalogEncode.test_recordings_are_named_as_a_person_types_them	d-44.1 for D-044.1
 _look_up	TestCatalogEncode.test_nothing_of_a_show_is_encoded_while_the_library_cannot_be_asked	
-_to_encode_now	TestCatalogEncode.test_a_line_that_names_no_recording_holds_everything	D-243,1 omit
+_to_encode_now	TestCatalogEncode.test_a_line_that_may_be_the_omit_of_another_holds_everything	D-243,1 omit; D-234.1 omti
+_bring_up_to_date	TestCatalogEncode.test_a_day_for_a_copy_that_could_not_be_read_holds_nothing	D-351.2 14.5.18, whose copy was unfinished
 cmd_catalog	TestCatalogEncode.test_what_it_needs_is_checked_before_anything_is_read	
 _encoder_table	TestCatalogEncode.test_the_rows_name_the_folder_behind_every_link	
 _write_table	TestCatalogEncode.test_stdout_holds_the_rows_alone	-D -L beside --ready, and a reader that is gone
