@@ -527,14 +527,15 @@ enough to find the film again. To encode one again, move its film away first. Le
 folder alone while it is being encoded.
 
 A recording is held, and named with the reason, when its copy is gone, when you said
-`omit`, when your answer does not count, and when the library has it: a file with its name,
-or one of its show and day, unless that has the number of another episode of that day.
-All of a show is held while the library cannot be asked. `-F` or `--force` takes all the
-same what the library has or may have. A recording without a day can only be found there
-by its name, and a file of the library that has neither a day nor a number of the guide
-can be any recording: how many there are of both is said. A film in the library goes by its
-file's name: what is wrong there is corrected there, not in `answers.tsv`. While a line of `answers.tsv` names no recording
-of the lists, nothing is encoded: a mistyped number may have been your `omit`.
+`omit`, when your answer does not count, and when the library has it: a file with its
+name, or one of its show and day, unless that has the number of another episode of that
+day. All of a show is held while the library cannot be asked. `-F` or `--force` takes all
+the same what the library has or may have. A recording without a day can only be found
+there by its name, and a file of the library that has neither a day nor a number of the
+guide can be any recording: how many there are of both is said. A film in the library goes
+by its file's name: what is wrong there is corrected there, not in `answers.tsv`. While a
+line of `answers.tsv` names no recording of the lists, nothing is encoded: a mistyped
+number may have been your `omit`.
 
 **Encoder interface.** `--ready` prints, and `--encode` passes on standard input, a table in
 UTF-8 with a tab between the columns and a header: `disc title length dir output`. `dir` is
