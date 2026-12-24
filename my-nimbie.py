@@ -9766,6 +9766,10 @@ OCR_SOURCE: Final = r"""import Foundation
 import ImageIO
 import Vision
 
+func oneLine(_ text: String) -> String {
+  text.components(separatedBy: .whitespacesAndNewlines).joined(separator: " ")
+}
+
 func readText(_ path: String, _ nr: Int) -> [String] {
   guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
     let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
@@ -9775,14 +9779,13 @@ func readText(_ path: String, _ nr: Int) -> [String] {
   request.recognitionLanguages = ["de-DE"]
   request.usesLanguageCorrection = true
   do { try VNImageRequestHandler(cgImage: image, options: [:]).perform([request]) } catch {
-    return ["\(nr)\t!\t\(error.localizedDescription)"]
+    return ["\(nr)\t!\t\(oneLine(error.localizedDescription))"]
   }
   let w = Double(image.width), h = Double(image.height)
   return (request.results ?? []).compactMap { found in
     guard let best = found.topCandidates(1).first else { return nil }
     let box = found.boundingBox
-    let text = best.string.components(separatedBy: .whitespacesAndNewlines).joined(separator: " ")
-    return "\(nr)\t\(box.minX * w)\t\((1 - box.maxY) * h)\t\(box.width * w)\t\(box.height * h)\t\(text)"
+    return "\(nr)\t\(box.minX * w)\t\((1 - box.maxY) * h)\t\(box.width * w)\t\(box.height * h)\t\(oneLine(best.string))"
   }
 }
 
@@ -24320,6 +24323,17 @@ class TestReadText(_ReaderTest):
         self.quietly(lambda: got.append(read_text([two, none])[0]))
         self.assertEqual(got, [{two: (TextLine("Quiz Night", 10.5, 20, 100, 14), TextLine("23.1.17", 10, 40, 90, 14)),
                                 none: ()}])
+
+    def test_whatever_text_the_real_reader_prints_is_one_line(self) -> None:
+        # its lines are told apart by their line ends, their fields by tabs; an error's own text can hold both
+        self.assertIn("""func oneLine(_ text: String) -> String {
+  text.components(separatedBy: .whitespacesAndNewlines).joined(separator: " ")
+}""", OCR_SOURCE)
+        printed = re.findall(r'"\\\(nr\)\\t.*"', OCR_SOURCE)
+        self.assertEqual(len(printed), 3, "the lines it prints")
+        for line in printed:
+            for free in re.findall(r"\\\(((?:[^()]|\([^()]*\))*)\)", line):
+                self.assertRegex(free, r"\Anr\Z|\AoneLine\(|\*", line)
 
     def test_no_picture_asks_for_no_compiler(self) -> None:
         self.assertEqual(read_text([]), ({}, {}))
