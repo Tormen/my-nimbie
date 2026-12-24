@@ -259,20 +259,24 @@ def split_parts(text: str) -> list[str]:
     return [x.strip() for x in parts if x.strip()]
 
 
-def next_lines(text: str) -> list[str]:
-    """A next (its parts joined by "; ") as a person reads it: "How to go on:",
-    then numbered steps, or a dash each when there is one only or a choice (a
-    part opens with "or "); no line over STOP_WIDTH columns."""
+def step_lines(text: str) -> list[str]:
+    """TEXT's parts (joined by "; ") as numbered steps, or a dash each when there
+    is one only or a choice (a part opens with "or "); no line over STOP_WIDTH
+    columns."""
     steps = split_parts(text)
-    if not steps:
-        return []
-    lines = ["  How to go on:"]
+    lines: list[str] = []
     choice = len(steps) == 1 or any(x.startswith("or ") for x in steps)
     for i, step in enumerate(steps, 1):
         mark = "    - " if choice else f"    {i}. "
         step = step.removeprefix("then ")
         lines += wrap_kept(step[0].upper() + step[1:], STOP_WIDTH, mark, " " * len(mark))
     return lines
+
+
+def next_lines(text: str) -> list[str]:
+    """A next as a person reads it: "How to go on:", then its step_lines."""
+    steps = step_lines(text)
+    return ["  How to go on:", *steps] if steps else []
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1263,7 +1267,7 @@ _LOOK_CLAUSE: Final[dict[Unfinished, str]] = {
     "ACCEPT": "may still be in the gripper", "REJECT": "may still be in the gripper"}
 # The head of the look for a marker incomplete by its why alone.
 _LOOK_WHY_HEAD: Final[dict[Why, str]] = {
-    "first-run": "a v2.3 run may have stopped mid-motion",
+    "first-run": "an older my-nimbie may have stopped mid-motion",
     "crashed": "an earlier run ended unfinished and may have stopped mid-motion",
     "replacement": "the marker file could not be read"}
 
@@ -1993,16 +1997,16 @@ V23_READER_CHECK: Final = ("check that `ps -axo pid,pgid,stat,command` lists no 
                            "the same target right after the `kill -TERM`), and check again; never open the tray "
                            "(`my-nimbie open-tray` or an eject) while one is listed")
 V23_STOP_TEXT: Final = ("as its user: first, if any of its processes is stopped (a T in the STAT column of `ps -axo "
-                        "pid,pgid,stat,command`: Ctrl-Z, or v2.3's `pause` on its reader): `kill -CONT` on its group "
-                        "(its pgid with a minus sign before it); then `kill -INT` on its pid once: a v2.3 next or "
-                        "hand verb (load, eject, reject, reset) exits at once, wherever the disc is; a running v2.3 "
+                        "pid,pgid,stat,command`: Ctrl-Z, or its `pause` on its reader): `kill -CONT` on its group "
+                        "(its pgid with a minus sign before it); then `kill -INT` on its pid once: a next or "
+                        "hand verb (load, eject, reject, reset) exits at once, wherever the disc is; a running "
                         "batch finishes its disc, then stops (wait while `ps -p` on that pid lists it and its status "
                         "file (`my-nimbie status`, as its user) does not say paused; a reader that does not end: "
                         "`kill -TERM` on each process of its `on_load` or `on_validate` command (the `sh -c` and "
                         "what it started), and the batch then rejects that disc and stops (under `--pause-on-err`: "
                         "pauses; with `on_validate`, after a TERM'd `on_load` that command runs next and decides); "
                         "while it loads, settles or waits for the mount it rejects that disc unread, to the lower "
-                        "bin: read it again); a v2.3 batch whose status file says paused exits only at a second "
+                        "bin: read it again); a batch whose status file says paused exits only at a second "
                         "`kill -INT`; then " + V23_READER_CHECK)
 # the text after a v2.3 run's way to stop it, as err 022 ends
 _V23_TAIL: Final = ("then look at the tray, the dropper, the gripper and the cam wheels, take out what you see, "
@@ -2042,13 +2046,13 @@ class V23:
     def running(self) -> tuple[str, str]:
         """The refusal beside it: its evidence and its next (V23_STOP_TEXT
         names what each mode does at the signal)."""
-        return (f"a v2.3 {self.mode} (pid {self.pid}) is running",
+        return (f"an older my-nimbie's {self.mode} (pid {self.pid}) is running",
                 f"wait for it to end, or end it: {V23_STOP_TEXT}; {_V23_TAIL}")
 
     def paused(self) -> tuple[str, str]:
         """The pause answer's refusal beside it: its evidence and its next."""
-        evidence = (f"a v2.3 batch (pid {self.pid}) is paused" if self.mode == "batch"
-                    else f"a v2.3 next (pid {self.pid}) waits for an answer")
+        evidence = (f"an older my-nimbie's batch (pid {self.pid}) is paused" if self.mode == "batch"
+                    else f"an older my-nimbie's next (pid {self.pid}) waits for an answer")
         return evidence, f"end it: {V23_STOP_TEXT}; {_V23_TAIL}"
 
 
@@ -2296,14 +2300,14 @@ def wait_part(m: Marker | Unreadable | None) -> str:
 
 
 # U's texts after the look (u_look). A lit or flashing ERROR is a hardware
-# error 2.4 cannot clear, and a re-enumeration may run the cam-wheel homing
+# error no command clears, and a re-enumeration may run the cam-wheel homing
 # spin: ERROR is tested before any replug, and no caller's tail follows it.
 _U_BOOTLOADER: Final = ("it is in bootloader mode (04D8:000B is enumerated; README \"Bootloader Device Identity\"): "
                         "do not touch its switch or the cable; `my-nimbie reset --sign-and-reset` (it keeps the "
                         "marker)")
 _U_ERROR: Final = ("if ERROR is lit or flashes, it reports a hardware error (README \"ERROR LED State — Not Yet "
-                   "Readable\"): do not touch the cable; never switch it off while a disc may be in it; 2.4 cannot "
-                   "clear this: nothing else to send; nothing below applies (all four LEDs solid and "
+                   "Readable\"): do not touch the cable; never switch it off while a disc may be in it; no my-nimbie "
+                   "command clears this: nothing else to send; nothing below applies (all four LEDs solid and "
                    "`system_profiler SPUSBDataType` lists a device with Vendor ID 0x04d8 and Product ID 0x000b: "
                    "bootloader mode instead: `my-nimbie reset --sign-and-reset`, then the command again (in a run: "
                    "`my-nimbie status` names the last run: its command with the `--offset` after the result file's "
@@ -2564,14 +2568,16 @@ def marker_rules(verb: str) -> str | None:
 # The first run: the first verb of the lock sets on a machine finds no `run`
 # ---------------------------------------------------------------------------
 # The process check's next: what ends each kind of my-nimbie process it lists.
-PROCESS_NEXT: Final = ("wait for it to end, or end it (several: each): a `monitor` or a 2.4 verb: as its user, "
+PROCESS_NEXT: Final = ("wait for it to end, or end it (several: each): a `monitor` or a verb of this my-nimbie: as "
+                       "its user, "
                        "`kill -INT` on its pid (stopped, a T in the STAT column of `ps -axo pid,stat,command`: "
-                       "`kill -CONT` on it first, or `fg`; a 2.4 verb listed here holds a `run` someone deleted by "
-                       "hand, so `my-nimbie cancel` finds no lock); a v2.3 run: " + V23_STOP_TEXT
+                       "`kill -CONT` on it first, or `fg`; a verb of this my-nimbie listed here holds a `run` someone "
+                       "deleted by "
+                       "hand, so `my-nimbie cancel` finds no lock); a run of an older my-nimbie: " + V23_STOP_TEXT
                        + "; then the command again, which asks the look first")
-FIRST_RUN_TEXT: Final = "first 2.4 command on this machine"
+FIRST_RUN_TEXT: Final = "no run is recorded on this machine yet"
 # What status and unmount print at the first run, which they do not record:
-NOT_RECORDED: Final = (f"{FIRST_RUN_TEXT} not yet recorded: the next verb other than `status` and `unmount` asks "
+NOT_RECORDED: Final = (f"{FIRST_RUN_TEXT}: the next verb other than `status` and `unmount` asks "
                        f"the look")
 
 
@@ -4681,8 +4687,9 @@ class NimbieDevice:
         if not claimed:
             reason = ("another program holds the interface (a my-nimbie verb, an older copy, or another tool; "
                       "`pgrep -lf my-nimbie` lists the my-nimbie ones; `ps -axo pid,user,command` lists every "
-                      "process): wait for it to end (a stopped one that is no v2.3 run: `kill -CONT` on its pid; "
-                      f"a v2.3 run: {V23_STOP_TEXT}); {_V23_TAIL}")
+                      "process): wait for it to end (a stopped one that is no run of an older my-nimbie: `kill -CONT` "
+                      "on its pid; "
+                      f"a run of an older my-nimbie: {V23_STOP_TEXT}); {_V23_TAIL}")
             err("022", "Cannot claim Nimbie USB interface after 5s\n\n"
                 "  Possible reasons:\n"
                 "    - Another program is holding the device\n"
@@ -7416,7 +7423,8 @@ def cmd_unmount(_nimbie: NimbieDevice | None, config: configparser.ConfigParser,
     if unmount_disc(mount_point, force=False) is None:
         msg(f"Unmounted {mount_point}")
     else:
-        hint = "\n".join(wrap_kept(f"a reader a v2.3 run left may read it: {V23_READER_CHECK}; when none is listed: "
+        hint = "\n".join(wrap_kept(f"a reader an older my-nimbie left may read it: {V23_READER_CHECK}; when none is "
+                                    f"listed: "
                                     f"`diskutil unmount force {mount_point}`, as your own act", 76, "  ", "  "))
         err("039", f"Failed to unmount {mount_point}\n\n"
             f"  The disc may be in use by another process.\n"
@@ -7425,8 +7433,8 @@ def cmd_unmount(_nimbie: NimbieDevice | None, config: configparser.ConfigParser,
 # What plain `eject` and `reject` plan: where `go` drops the disc, and what is known of its read,
 # keyed (verb, read): read when the run's READ-OK line names the recorded disc
 _DROP_PLAN: Final[dict[tuple[str, bool], str]] = {
-    ("eject", False): "the front bin, UNVERIFIED: 2.4 does not know whether it was read",
-    ("reject", False): "the space below the Nimbie, UNVERIFIED: 2.4 does not know whether it was read",
+    ("eject", False): "the front bin, UNVERIFIED: my-nimbie does not know whether it was read",
+    ("reject", False): "the space below the Nimbie, UNVERIFIED: my-nimbie does not know whether it was read",
     ("eject", True): "the front bin, recorded successful: its READ-OK line shows it read before the stop",
     ("reject", True): "the space below the Nimbie, UNVERIFIED, though its READ-OK line shows it read before the stop",
 }
@@ -8274,14 +8282,27 @@ def cmd_probe(_nimbie: NimbieDevice | None, _config: configparser.ConfigParser, 
     msg("")
 
 
+# status's steps while no Nimbie is on USB: _OFF_STEPS, or _OFF_MARKER_STEPS under a
+# marker, whose disc is looked for before its switch or its cable is touched
+_OFF_STEPS: Final = ("switched off on purpose: nothing to do; "
+                     "to use it, all LEDs dark: hopper empty, no disc in sight, switch it on, wait 36 s, then "
+                     "`my-nimbie status`; "
+                     "an LED is on: touch neither switch nor cable: `my-nimbie status -V` says what its LEDs mean")
+_OFF_MARKER_STEPS: Final = ("switched off on purpose: nothing to do until you use it; "
+                            "before you switch it on or touch its cable: a disc may be in it (the marker above): "
+                            "`my-nimbie status -V` says where to look and what to do")
+
+
 def _no_nimbie(ts: str, m: Marker | Unreadable | None) -> None:
-    """status's text for no Nimbie enumerated: what was looked for, then U's
-    text without the Nimbie (u_look) under the marker M; the caller prints its
-    `my-nimbie status` line."""
-    msg(f"{ts}  no Nimbie is enumerated (neither 1723:0945 nor 04D8:000B)")
-    msg("")
-    for line in wrap_kept(u_look(m, "absent", "; then run:"), 76, "  ", "  "):
-        msg(line)
+    """status's text for no Nimbie on USB under the marker M: what is so, what
+    was looked for, then the steps, the everyday case first; with -V below them
+    U's whole text without the Nimbie (u_look), its steps by the LEDs."""
+    msg(f"{ts}  the Nimbie is off or not connected (USB: no 1723:0945, no 04D8:000B)")
+    msg("\n".join(step_lines(_OFF_STEPS if m is None else _OFF_MARKER_STEPS)))
+    if verbose:
+        msg("")
+        msg("  By its LEDs:")
+        msg("\n".join(step_lines(u_look(m, "absent", "; then `my-nimbie status`"))))
 
 
 def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _args: argparse.Namespace,
@@ -8422,7 +8443,6 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
 
         else:
             _no_nimbie(ts, m)
-            msg(f"    my-nimbie status   — check device state and disc position")
         return
         # Don't fall through — we already queried hardware above
 
@@ -8516,7 +8536,6 @@ def cmd_status(nimbie: NimbieDevice | None, config: configparser.ConfigParser, _
         return
     if nimbie is None:
         _no_nimbie(ts, m)
-        msg("    my-nimbie status")
         return
     msg(f"{ts}  Querying Nimbie status...")
     state = nimbie.get_state()
@@ -13023,7 +13042,7 @@ cat '{pid_file}' > '{s}/pid-content'
             ({"step": "REJECT", "motion": "REJECT"}, ["the REJECT of #7", "#7 may still be in the gripper"], []),
             ({"reply": "AT+S03"}, ["the last motion of #7 did not complete (reply=AT+S03)",
                                    "#7 may be half lifted, caught at the tray's edge, or still in the gripper"], []),
-            ({**hand, "why": "first-run"}, ["a v2.3 run may have stopped mid-motion"], ["did not complete"]),
+            ({**hand, "why": "first-run"}, ["an older my-nimbie may have stopped mid-motion"], ["did not complete"]),
             ({**hand, "why": "crashed"}, ["an earlier run ended unfinished"], ["did not complete"]),
             ({**hand, "why": "replacement"}, ["the marker file could not be read"], ["did not complete"]),
             ({"motion": "LIFT", "reply": "AT+S03"}, ["the LIFT of #7 did not complete (motion=LIFT)"],
@@ -13248,11 +13267,11 @@ class TestRunLock(_HeldRun):
         self._end(child)
         rc, out = self._main(["cancel"])
         self.assertEqual(rc, 1, out)
-        self.assertIn("ERROR 064 [1]: no running 2.4 run (nothing holds the lock)", out)
+        self.assertIn("ERROR 064 [1]: no run to cancel (nothing holds the lock)", out)
         os.unlink(RUN_FILE)   # no `run` at all: no holder either
         rc, out = self._main(["cancel"])
         self.assertEqual(rc, 1, out)
-        self.assertIn("ERROR 064 [1]: no running 2.4 run (nothing holds the lock)", out)
+        self.assertIn("ERROR 064 [1]: no run to cancel (nothing holds the lock)", out)
 
     def test_f_a_dry_load_beside_a_holder_is_refused_and_writes_nothing(self) -> None:
         self._hold("load")
@@ -13288,7 +13307,8 @@ class TestRunLock(_HeldRun):
             rc, out = self._main([verb])
             self.assertEqual(rc, 1, out)
             self.assertIn("ERROR 095 [1]: stopped at the pause answer: nothing moved, nothing in hand; the paused "
-                          "run 99999999 is not a running 2.4 run (it holds no lock); next: `my-nimbie status` shows "
+                          "run 99999999 is no run this my-nimbie can answer (it holds no lock); next: `my-nimbie "
+                          "status` shows "
                           "where the disc is", out)
             self.assertFalse(os.path.exists(COMMAND_FILE))
         child = self._hold("load")
@@ -13517,7 +13537,8 @@ class TestLiveness(_HeldRun):
         rc, out = self._main(["load"], dev)
         self.assertEqual(rc, 1, out)
         flat = " ".join(out.split())
-        self.assertIn(f"ERROR 096 [1]: stopped at the live-run check: nothing moved, nothing in hand; a v2.3 batch "
+        self.assertIn(f"ERROR 096 [1]: stopped at the live-run check: nothing moved, nothing in hand; an older "
+                      f"my-nimbie's batch "
                       f"(pid {pid}) is running; next: wait for it to end, or end it: as its user: first, if any of "
                       f"its processes is stopped", flat)
         self._assert_v23_text(flat)
@@ -13535,7 +13556,8 @@ class TestLiveness(_HeldRun):
             before = len(calls(s))
             rc, out = self._main(argv, dev)
             self.assertEqual(rc, 1, f"{argv}: {out}")
-            self.assertIn(f"ERROR 096 [1]: stopped at the live-run check: nothing moved, nothing in hand; a v2.3 "
+            self.assertIn(f"ERROR 096 [1]: stopped at the live-run check: nothing moved, nothing in hand; an older "
+                          f"my-nimbie's "
                           f"batch (pid {pid}) is running", out)
             self.assertEqual(dev.writes, [], argv)
             self.assertEqual([c for c in calls(s)[before:] if c.startswith(("drutil", "diskutil"))], [], argv)
@@ -13545,13 +13567,14 @@ class TestLiveness(_HeldRun):
         rc, out = self._main(["cancel"])
         self.assertEqual(rc, 1, out)
         flat = " ".join(out.split())
-        self.assertIn(f"ERROR 064 [1]: no running 2.4 run (nothing holds the lock); a v2.3 batch (pid {pid}) is "
+        self.assertIn(f"ERROR 064 [1]: no run to cancel (nothing holds the lock); an older my-nimbie's batch (pid "
+                      f"{pid}) is "
                       f"running: wait for it to end, or end it: as its user:", flat)
         self._assert_v23_text(flat)
         pid = self._v23("batch", "running", "-e")
         rc, out = self._main(["load"], FakeDev())
         self.assertEqual(rc, 1, out)
-        self.assertIn(f"a v2.3 batch (pid {pid}) is running", out)
+        self.assertIn(f"an older my-nimbie's batch (pid {pid}) is running", out)
 
     def _assert_v23_text(self, flat: str) -> None:
         """FLAT, a v2.3 refusal with its whitespace collapsed, holds V23_STOP_TEXT
@@ -13566,7 +13589,8 @@ class TestLiveness(_HeldRun):
         self.assertEqual(rc, 1, out)
         flat = " ".join(out.split())
         self.assertIn(f"ERROR 095 [1]: stopped at the pause answer: nothing moved, nothing in hand; the paused run "
-                      f"{pid} is not a running 2.4 run (it holds no lock); a v2.3 batch (pid {pid}) is paused; next: "
+                      f"{pid} is no run this my-nimbie can answer (it holds no lock); an older my-nimbie's batch (pid "
+                      f"{pid}) is paused; next: "
                       f"end it: as its user: first,", flat)
         self.assertIn("exits only at a second `kill -INT`", flat)
         self._assert_v23_text(flat)
@@ -13575,14 +13599,15 @@ class TestLiveness(_HeldRun):
         rc, out = self._main(["stop"])
         self.assertEqual(rc, 1, out)
         flat = " ".join(out.split())
-        self.assertIn(f"a v2.3 next (pid {pid}) waits for an answer; next: end it: as its user:", flat)
+        self.assertIn(f"an older my-nimbie's next (pid {pid}) waits for an answer; next: end it: as its user:", flat)
         self._assert_v23_text(flat)
         self.assertFalse(os.path.exists(COMMAND_FILE))
         self._status_file(pid, "next")
         rc, out = self._main(["load"], FakeDev())
         self.assertEqual(rc, 1, out)
         flat = " ".join(out.split())
-        self.assertIn(f"a v2.3 next (pid {pid}) is running; next: wait for it to end, or end it: as its user:", flat)
+        self.assertIn(f"an older my-nimbie's next (pid {pid}) is running; next: wait for it to end, or end it: as its "
+                      f"user:", flat)
         self._assert_v23_text(flat)
 
     def test_e_a_pid_that_runs_no_my_nimbie_is_no_live_run(self) -> None:
@@ -13664,7 +13689,7 @@ class TestLiveness(_HeldRun):
         self.assertEqual(rc, 0, out)
         self.assertRegex(out.splitlines()[0], rf"^marker {path}: #7 since \d{{4}}-\d\d-\d\d \d\d:\d\d:\d\d at LIFT; "
                                               rf"next: {re.escape(CHECK_GRIPPER)}$")
-        self.assertIn("no Nimbie is enumerated", out)
+        self.assertIn("the Nimbie is off or not connected", out)
         self.assertIn("switch it on", out)
         marker(Marker(8, now - 30, "PLACE", "-", 4242, motion="PLACE"))
         rc, out = self._main(["status"])
@@ -16486,7 +16511,8 @@ class TestFirstRun(_MarkerRun):
 
     NOW: Final = 1_000_000   # FakeClock's start
     LIST: Final = "look at the tray, the dropper, the gripper and the cam wheels and take out what you see"
-    FIRST: Final = ("first 2.4 command on this machine: a v2.3 run may have stopped mid-motion; next: a disc may be "
+    FIRST: Final = ("no run is recorded on this machine yet: an older my-nimbie may have stopped mid-motion; next: a "
+                    "disc may be "
                     "half lifted")
     DISSENTED: Final = """printf '%s\\n' "diskutil $*" >> '{S}/calls'
 echo "Unmount of disk4 failed: at least one volume could not be unmounted: dissented by PID 77" >&2
@@ -16577,10 +16603,10 @@ exit 1
             start = len(fakedev_log(s))
             rc, out = self._main(["status"], FakeDev())
             self.assertEqual(rc, 0, out)
-            self.assertIn("first 2.4 command on this machine not yet recorded: the next verb other than `status` "
+            self.assertIn("no run is recorded on this machine yet: the next verb other than `status` "
                           "and `unmount` asks the look", out)
             self.assertNotIn("ERROR 116", out)
-            self.assertNotIn("first 2.4 command on this machine:", out)
+            self.assertNotIn("no run is recorded on this machine yet: an older", out)
             self.assertEqual((read_marker(), os.path.exists(RUN_FILE)), (None, False))
             self.assertIn(TestStop.GET_STATE_W, fakedev_log(s)[start:], out)
         mp = os.path.join(s, "mnt")
@@ -16588,7 +16614,7 @@ exit 1
             f.write(mp + "\n")
         rc, out = self._main(["unmount"])
         self.assertEqual(rc, 0, out)
-        self.assertIn("not yet recorded", out)
+        self.assertIn("no run is recorded on this machine yet: the next verb", out)
         self.assertIn(f"diskutil unmount {mp}", calls(s))
         self.assertEqual((read_marker(), os.path.exists(RUN_FILE)), (None, False))
         rc, out = self._main(["load"], FakeDev())
@@ -16600,7 +16626,7 @@ exit 1
         self.assertEqual(rc, 1, out)
         flat = self._flat(out)
         self.assertIn("ERROR 116 [1]: stopped at the first run: #7 may be in the mechanism; a marker, if any, is kept; "
-                      "first 2.4 command on this machine: the LIFT of #7 did not complete", flat)
+                      "no run is recorded on this machine yet: the LIFT of #7 did not complete", flat)
         self.assertIn(f"then {' '.join(V23_READER_CHECK.split())}; then (hopper empty", flat)
         m = self._read()
         self.assertEqual((m.why, m.looked, m.motion, m.since, m.nr), ("first-run", True, "LIFT", self.NOW - 300, 7))
@@ -16693,7 +16719,7 @@ exit 1
         self.assertEqual(rc, 1, out)
         flat = self._flat(out)
         self.assertIn(f"ERROR 116 [1]: stopped at the first run: #7 may be in the mechanism; a marker, if any, is "
-                      f"kept; first 2.4 command on this machine; next: {self.LIST}; then "
+                      f"kept; no run is recorded on this machine yet; next: {self.LIST}; then "
                       f"{' '.join(V23_READER_CHECK.split())}; then (hopper empty", flat)
         m = self._read()
         self.assertEqual((m.why, m.looked, m.step), ("first-run", True, "PLACE"))
@@ -16718,7 +16744,7 @@ exit 1
         rc, out = self._main(["load"], FakeDev())
         self.assertEqual(rc, 1, out)
         self.assertIn(f"ERROR 116 [1]: stopped at the first run: #7 may be in the mechanism; a marker, if any, is "
-                      f"kept; first 2.4 command on this machine; next: {self.LIST}", self._flat(out))
+                      f"kept; no run is recorded on this machine yet; next: {self.LIST}", self._flat(out))
 
     def test_l_run_is_created_0660_whatever_the_umask(self) -> None:
         old = os.umask(0o022)
@@ -16933,7 +16959,7 @@ exit 1
         self.assertIn("ERROR 112 [1]: stopped at the process check: nothing moved, nothing in hand; my-nimbie runs: "
                       "4242 other '/usr/bin/python3 -u /x/my-nimbie.py load'; next: wait for it to end, or end it", flat)
         self.assertIn(" ".join(V23_STOP_TEXT.split()), flat)
-        self.assertIn("a `monitor` or a 2.4 verb: as its user, `kill -INT` on its pid", flat)
+        self.assertIn("a `monitor` or a verb of this my-nimbie: as its user, `kill -INT` on its pid", flat)
         self.assertIn("deleted by hand", flat)
         self.assertNotIn("4243", out)
         for x in ("<", "a stopped one (Ctrl-Z)", "each), as its user"):
@@ -17651,9 +17677,11 @@ class TestNoStaleText(unittest.TestCase):
                             "Try unplugging and reconnecting", "NVM write commit time", "finds valid app, runs it",
                             "end it only when it is", "if READY flashes and LINK is dark",
                             "if ERROR flashes, it reports", "a paused v2.3 run: `kill -INT <pid>` twice",
-                            "and again while `ps -p` lists it", "do not touch its switch; 2.4 cannot clear this",
+                            "and again while `ps -p` lists it",
+                            "do not touch its switch; no my-nimbie command clears this",
                             "only when its status file says paused", ", and nothing below applies",
-                            "twice (a paused v2.3 batch", "do not touch its switch or the cable; 2.4 cannot clear this",
+                            "twice (a paused v2.3 batch",
+                            "do not touch its switch or the cable; no my-nimbie command clears this",
                             "(its `on_load` command)", "before every PLACE_DISC retry", "RETAINER WHEEL",
                             "reject the disc and stop", "reject the current disc and stop", "will be REJECTED",
                             "ERROR: OFF", "wait 5s, reconnect",
@@ -17682,6 +17710,24 @@ class TestNoStaleText(unittest.TestCase):
         hits += [f"{phrase!r} in {where} (any case)" for where, text in texts.items()
                  for phrase in self.FALSIFIED_ANY_CASE
                  if re.search(rf"\b{re.escape(phrase)}\b", " ".join(text.split()), re.IGNORECASE)]
+        self.assertEqual(hits, [])
+
+    def test_no_message_names_an_older_release(self) -> None:
+        # macado, 2026-12-24: 2.15 answered "2.4 cannot clear this"; a text that names the
+        # release it was written for is wrong from the next one on
+        import ast
+        with open(os.path.realpath(__file__), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        hits: list[str] = []
+        for top in tree.body:
+            if isinstance(top, ast.ClassDef) and top.name.startswith("Test"):
+                continue
+            nodes = list(ast.walk(top))
+            docs = {id(n.body[0].value) for n in nodes
+                    if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and isinstance(n.body[0], ast.Expr)}
+            hits += [f"{n.lineno}: {n.value[:80]!r}" for n in nodes
+                     if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docs
+                     and n.value != SCRIPT_VERSION and re.search(r"(?<![\d.])v?2\.\d+(?![\d.])", n.value)]
         self.assertEqual(hits, [])
 
     def test_no_removed_flag_in_its_verb(self) -> None:
@@ -17754,9 +17800,10 @@ class TestNoPowerCycle(unittest.TestCase):
     # U's no-Nimbie look, each after "what you see": literals, not u_look's
     LOOK: Final = ("stay dark for 5 s", "(hopper empty) switch it on", "READY is on or flashes", "(ERROR dark)",
                    "if ERROR is lit or flashes, it reports a hardware error", "nothing below applies",
-                   "do not touch its switch", "2.4 cannot clear this: nothing else to send",
+                   "do not touch its switch", "no my-nimbie command clears this: nothing else to send",
                    "system_profiler SPUSBDataType",
-                   "do not touch the cable; never switch it off while a disc may be in it; 2.4 cannot clear this: "
+                   "do not touch the cable; never switch it off while a disc may be in it; no my-nimbie command "
+                   "clears this: "
                    "nothing else to send; nothing below applies",
                    "`my-nimbie status` names the last run", "Vendor ID 0x04d8 and Product ID 0x000b")
 
@@ -17807,9 +17854,11 @@ class TestNoPowerCycle(unittest.TestCase):
         self.assertIn("`pgrep -lf my-nimbie`", out)
         self.assertNotIn("unplugging", out)
         flat = " ".join(out.split())
-        self.assertIn("wait for it to end (a stopped one that is no v2.3 run: `kill -CONT` on its pid", flat, out)
+        self.assertIn("wait for it to end (a stopped one that is no run of an older my-nimbie: `kill -CONT` on its "
+                      "pid", flat, out)
         self.assertIn("`kill -INT` on its pid once", flat, out)
-        self.assertIn(f"a v2.3 run: {' '.join(V23_STOP_TEXT.split())}); {' '.join(_V23_TAIL.split())}", flat, out)
+        self.assertIn(f"a run of an older my-nimbie: {' '.join(V23_STOP_TEXT.split())}); {' '.join(_V23_TAIL.split())}",
+                      flat, out)
         self.assertIn("its `on_load` or `on_validate` command", flat, out)
         self.assertIn("that command runs next and decides", flat, out)
         self.assertNotIn("again while", flat, out)
@@ -17834,8 +17883,9 @@ class TestNoPowerCycle(unittest.TestCase):
         rc, out = self._main(["status"])
         self.assertEqual(rc, 0, out)
         self.assertIn("CRASHED", out)
-        self.assertIn("no Nimbie is enumerated (neither 1723:0945 nor 04D8:000B)", out)
-        self.assertIn("unplug and replug the USB cable", " ".join(out.split()))
+        self.assertIn(self.OFF, out)
+        self.assertIn("    1. Switched off on purpose: nothing to do\n", out)
+        self.assertLessEqual(len(out[out.index(self.OFF):].splitlines()), 6, out)   # below the crash's own lines
         self.assertEqual(self._any_case(out), [], out)
 
     def test_f_idle_status_with_no_device_is_no_error(self) -> None:
@@ -17843,15 +17893,56 @@ class TestNoPowerCycle(unittest.TestCase):
             f.write("mode=batch\nstate=finished\npid=99999999\n")
         rc, out = self._main(["status"])
         self.assertEqual(rc, 0, out)
-        self.assertIn("no Nimbie is enumerated (neither 1723:0945 nor 04D8:000B)", out)
-        flat = " ".join(out.split())
-        self.assertIn(" ".join(u_look(None, "absent", "; then run:").split()), flat)
-        self.assertLess(flat.index("Else:"), flat.index("then run:"), out)
-        self.assertIn("switch it on", out)
-        self._assert_look(out)
-        self._assert_spans_whole(out[out.index("no Nimbie is enumerated"):].splitlines())
+        self.assertIn(self.OFF, out)
+        self.assertNotIn("By its LEDs", out)
+        rc, long = self._main(["status", "-V"])   # every line of the short text, then the look by the LEDs
+        self.assertEqual(rc, 0, long)
+        self.assertEqual([ln for ln in out[out.index(self.OFF):].splitlines() if ln not in long], [], long)
+        self.assertIn("  By its LEDs:\n    1. Look at the tray", long)
+        self.assertIn("switch it on", long)
+        self._assert_look(re.sub(r"\n +\d+\. (\w)", lambda m: "; " + m[1].lower(), long))   # the steps as one text
+        self._assert_spans_whole(long[long.index(self.OFF):].splitlines())
+        out = long
         self.assertNotRegex(out, r"ERROR \d{3}")   # no ERROR line; the look names the ERROR LED
         self.assertEqual(self._any_case(out), [], out)
+
+    # status's first line with no Nimbie on USB, after the time
+    OFF: Final = "the Nimbie is off or not connected (USB: no 1723:0945, no 04D8:000B)"
+
+    def test_k_status_with_the_nimbie_switched_off_is_short_real_case(self) -> None:
+        # macado 2026-12-24 10:06, the Nimbie switched off by the owner, nothing running: 2.15 printed
+        # these two inside a paragraph of 18 lines, and named an older release than the one that ran
+        was = ("no Nimbie is enumerated (neither 1723:0945 nor 04D8:000B)",
+               "2.4 cannot clear this: nothing else to send")
+        with open(STATUS_FILE, "w") as f:
+            f.write("mode=batch\nstate=finished\npid=99999999\ncommand_line=my-nimbie batch\ndisc_nr=219\n"
+                    "accepted=19\nrejected=1\n")
+        for argv in ([], ["status"]):
+            rc, out = self._main(argv)
+            self.assertEqual(rc, 0, out)
+            lines = out.rstrip("\n").splitlines()
+            self.assertLessEqual(len(lines), 12, out)
+            self.assertEqual([x for x in lines if len(x) > 100], [], out)
+            for phrase in was:
+                self.assertNotIn(phrase, " ".join(out.split()), out)
+            at = next((i for i, x in enumerate(lines) if x.endswith(self.OFF)), None)
+            assert at is not None, out
+            self.assertEqual(lines[at + 1], "    1. Switched off on purpose: nothing to do", out)
+            self.assertTrue(lines[at + 2].startswith("    2. To use it, all LEDs dark: hopper empty"), out)
+            self._assert_spans_whole(lines)
+
+    def test_l_under_a_marker_status_names_the_disc_before_the_switch(self) -> None:
+        # FakeClock starts at 1_000_000
+        write_marker(Marker(7, 1_000_000 - 300, "LIFT", "000101100", 4242, motion="LIFT"))
+        rc, out = self._main(["status"])
+        self.assertEqual(rc, 0, out)
+        flat = " ".join(out.split())
+        self.assertIn("2. Before you switch it on or touch its cable: a disc may be in it (the marker above): "
+                      "`my-nimbie status -V` says where to look", flat)
+        self.assertNotIn("hopper empty, no disc in sight", flat)
+        self.assertLess(flat.index("marker "), flat.index(self.OFF), out)
+        rc, out = self._main(["status", "-V"])
+        self.assertIn("1. The LIFT of #7 did not complete", " ".join(out.split()))
 
     def test_g_idle_status_whose_look_fails_names_the_error(self) -> None:
         from unittest import mock
@@ -20789,7 +20880,8 @@ class TestTableC(_MarkerRun):
                  moves=("tray close",), after=(7, "LIFT", None, False, None, "LIFT", None)),
         TrayCase("c2/close", "first-run", "close-tray", "out",
                  marker=Marker(None, NOW - 300, "HAND", "-", 4242, why="first-run"), rc=1, code="157",
-                 text=("the marker: #? may be in the mechanism; a marker, if any, is kept; a v2.3 run may have stopped "
+                 text=("the marker: #? may be in the mechanism; a marker, if any, is kept; an older my-nimbie may "
+                       "have stopped "
                        "mid-motion; next: a disc may be half lifted",),
                  after=(None, "HAND", "first-run", True, None, None, None)),
         TrayCase("c2/close", "first-run, disc on the tray", "close-tray", "out", bits="000100000",
@@ -21433,7 +21525,7 @@ class TestCheckGripper(_GripperRun):
         with self.clock:
             nexts = [Place("U").next_text(None), Place("U", absent=True).next_text(None),
                      Place("U", 7, "readdvd", "batch").next_text(_gm())]
-        texts = nexts + [u_look(None, "absent", "; then the command again"), u_look(None, "absent", "; then run:")]
+        texts = nexts + [u_look(None, "absent", "; then the command again")]
         for t in texts:
             branch = t[t.index("if ERROR is lit"):t.index("Else:")]
             self.assertLess(t.index("if ERROR is lit or flashes"), t.index("unplug and replug"), t)
@@ -21441,7 +21533,6 @@ class TestCheckGripper(_GripperRun):
             self.assertIn("nothing below applies", branch)
             self.assertEqual(branch.count("the command again"), 1, branch)   # the bootloader exit's
             self.assertIn("`my-nimbie reset --sign-and-reset`, then the command again", branch)
-            self.assertNotIn("then run:", branch)
             self.assertNotIn("check-gripper", branch)
             self.assertEqual(branch.count("`my-nimbie status`"), branch.count("`my-nimbie status` names the last run"))
             self.assertNotIn("`my-nimbie status`", t[t.index("Else:"):])
@@ -21760,7 +21851,7 @@ class TestCheckGripper(_GripperRun):
         self.assertEqual(rc, 0, out)
         rc, out = self._cg(self._dev())
         self.assertIn("ERROR 157 [1]", out)
-        self.assertIn("a v2.3 run may have stopped mid-motion", out)
+        self.assertIn("an older my-nimbie may have stopped mid-motion", out)
         self.assertEqual(self._accepts(), 0, out)
         rc, out = self._cg(self._dev())
         self.assertEqual((rc, self._accepts()), (0, 1), out)
@@ -21937,9 +22028,9 @@ class TestEjectGo(_EjectRun):
     append a result line UNVERIFIED (S1.17's cases without a cell id)."""
 
     PLAN: Final = {"eject": "eject: the plan, nothing moved: `my-nimbie eject go` takes #? from the drive or the "
-                            "open tray to the front bin, UNVERIFIED: 2.4 does not know whether it was read",
+                            "open tray to the front bin, UNVERIFIED: my-nimbie does not know whether it was read",
                    "reject": "reject: the plan, nothing moved: `my-nimbie reject go` takes #? from the drive or the "
-                             "open tray to the space below the Nimbie, UNVERIFIED: 2.4 does not know whether "
+                             "open tray to the space below the Nimbie, UNVERIFIED: my-nimbie does not know whether "
                              "it was read"}
 
     def _ready(self) -> IdleDev:
@@ -22108,7 +22199,8 @@ class TestEjectGo(_EjectRun):
                       "Nimbie, UNVERIFIED, though its READ-OK line shows it read before the stop", out)
         self._status_file(*[x.replace("#207", "#206") for x in self.READ_OK])   # another disc's line: not read
         rc, out = self._main(["eject"])
-        self.assertIn("takes #207 from the drive or the open tray to the front bin, UNVERIFIED: 2.4 does not know", out)
+        self.assertIn("takes #207 from the drive or the open tray to the front bin, UNVERIFIED: my-nimbie does not "
+                      "know", out)
 
     def test_n_eject_and_reject_go_wait_for_drive_to_settle_before_136(self) -> None:
         # 2026-12-20 run9: eject go right after close-tray stopped 136 while the drive had not read the disc yet
@@ -24250,7 +24342,7 @@ With go: take the disc in the drive (or on the open tray) to the front
 (accept) bin.
 
 go unmounts it, opens the tray, lifts the disc, closes the tray and drops it
-on the front bin, then appends a result line UNVERIFIED (2.4 does not know
+on the front bin, then appends a result line UNVERIFIED (my-nimbie does not know
 whether it was read): #N from the run's recorded stop when it says the disc is
 in the drive or on the open tray, else #?. Take it off the bin then.
 
@@ -24935,7 +25027,7 @@ def _main() -> None:
         content = run_holder()
         if content is None:
             v = or_stop(v23_run)
-            err("064", "no running 2.4 run (nothing holds the lock)"
+            err("064", "no run to cancel (nothing holds the lock)"
                 + ("" if v is None else "; " + ": ".join(v.running())))
         h = parse_holder(content)
         me = pwd.getpwuid(os.getuid()).pw_name
@@ -24982,10 +25074,10 @@ def _main() -> None:
             content = run_holder()
             paused = sf.get("pid", "?")
             if content is None or str(parse_holder(content).pid) != paused:
-                evidence = f"the paused run {paused} is not a running 2.4 run (it holds no lock)"
+                evidence = f"the paused run {paused} is no run this my-nimbie can answer (it holds no lock)"
                 nxt = "`my-nimbie status` shows where the disc is"
                 v = or_stop(v23_run)
-                if v is not None:   # a v2.3 run: how to stop it, by its mode
+                if v is not None:   # a run of an older my-nimbie: how to stop it, by its mode
                     v_evidence, nxt = v.paused()
                     evidence = f"{evidence}; {v_evidence}"
                 stop("095", "the pause answer", Place("N", next=nxt), evidence)

@@ -110,17 +110,17 @@ and skips its USB look.
 
 Before the first 2.4 command, stop every user's v2.3 run and every `monitor`, as its
 user. A v2.3 run: end it as its user: first, if any of its processes is stopped (a T
-in the STAT column of `ps -axo pid,pgid,stat,command`: Ctrl-Z, or v2.3's `pause` on
+in the STAT column of `ps -axo pid,pgid,stat,command`: Ctrl-Z, or its `pause` on
 its reader): `kill -CONT` on its group (its pgid with a minus sign before it); then
-`kill -INT` on its pid once: a v2.3 next or hand verb (load, eject, reject, reset)
-exits at once, wherever the disc is; a running v2.3 batch finishes its disc, then
+`kill -INT` on its pid once: a next or hand verb (load, eject, reject, reset)
+exits at once, wherever the disc is; a running batch finishes its disc, then
 stops (wait while `ps -p` on that pid lists it and its status file
 (`my-nimbie status`, as its user) does not say paused; a reader that does not end:
 `kill -TERM` on each process of its `on_load` or `on_validate` command (the `sh -c`
 and what it started), and the batch then rejects that disc and stops (under
 `--pause-on-err`: pauses; with `on_validate`, after a TERM'd `on_load` that command
 runs next and decides); while it loads, settles or waits for the mount it rejects
-that disc unread, to the lower bin: read it again); a v2.3 batch whose status file
+that disc unread, to the lower bin: read it again); a batch whose status file
 says paused exits only at a second `kill -INT`; then check that
 `ps -axo pid,pgid,stat,command` lists no reader it left (its `on_load` or
 `on_validate` command): if one is listed, wait for it to end, or, as its user,
@@ -164,7 +164,7 @@ vim ~/.my-nimbie.conf
 my-nimbie
 
 # 4. The first command that moves (any but status and unmount) moves nothing:
-#    it stops with ERROR 116 ("first 2.4 command on this machine") and names
+#    it stops with ERROR 116 ("no run is recorded on this machine yet") and names
 #    the look at the Nimbie; until step 5 every such command stops (ERROR 105)
 my-nimbie next readdvd
 
