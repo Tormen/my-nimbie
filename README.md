@@ -513,9 +513,11 @@ trash. A file of that name that `catalog` did not make is left as it is, and nam
 
 **What is kept.** `.catalog/discs.json`, beside the copies, holds what was read from each
 disc, so a menu is read once, and a recording keeps its row when you remove its copy.
-Without that file everything is read again, from the copies that are left. The first run
-fixes `recording_tag` for this folder, as your answers name the recordings by it: a form
-that begins with a letter and holds `{{disc}}` and `{{title}}`.
+Without that file everything is read again, from the copies that are left. It also holds
+the form of the recordings' names, `recording_tag`, from the first disc or answer on, as
+your answers go by them: a form that begins with a letter and holds `{{disc}}` and
+`{{title}}`. To change it later, delete the file, and name the recordings anew in your
+answers.
 
 `--dry` reads and says the same and writes nothing. `-V` also names each recording on the
 screen. Two runs at once are refused.

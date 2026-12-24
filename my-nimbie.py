@@ -3779,17 +3779,28 @@ def find_config_file(explicit_path: str | None, site: Site) -> str:
 
 
 def load_config(config_path: str):
-    """Load config from file, with built-in defaults for missing values."""
+    """Load config from file, with built-in defaults for missing values. A
+    value's `%` is written `%%`; the shows of [series] alone stand as typed."""
     config = configparser.ConfigParser(inline_comment_prefixes=("#",))
 
     # Set defaults for any values not specified in the file
     for section, values in DEFAULT_CONFIG.items():
         config[section] = values
 
+    why = ""
     try:
-        config.read(config_path)
+        config.read(config_path, encoding="utf-8")
+        for section in config.sections():
+            if section != "series":
+                config.items(section)   # what cannot be filled in stops the run here, not where it is used
+    except UnicodeDecodeError:
+        why = f"{config_path} is no UTF-8 text: save it in that encoding"
+    except configparser.InterpolationError as e:
+        why = f"[{e.section}] {e.option} in {config_path}: a `%` in a value is written `%%`"
     except configparser.Error as e:
-        err("258", f"the config cannot be read: {' '.join(str(e).split())}")   # its text names the file and the line
+        why = str(e)   # it names the file and the line
+    if why:
+        err("258", f"the config cannot be read: {' '.join(why.split())}")
     vrb(f"Config loaded from: {config_path}")
     in_scratch(config_path, "the config file")
     in_scratch(config.get("nimbie", "mount_point"), "mount_point")
@@ -3991,7 +4002,7 @@ def generate_example_config():
     min_minutes = 2             # default: 2
 
     # A recording's name for good; it begins with a letter. D-042.2 is disc 42, title 2.
-    # The first run fixes it for the folder of the copies.
+    # The first disc or answer fixes it for the folder of the copies.
     recording_tag = D-{{disc}}.{{title}}   # default: D-{{disc}}.{{title}}
 
 [series]
@@ -11357,7 +11368,7 @@ def config_series(config: configparser.ConfigParser) -> dict[str, Series]:
 
 def _min_minutes(config: configparser.ConfigParser) -> float:
     """How long a title runs that is a recording and no clip, by the config."""
-    value = config.get("catalog", "min_minutes", raw=True)
+    value = config.get("catalog", "min_minutes")
     with contextlib.suppress(ValueError):
         if 0 <= float(value) < math.inf:
             return float(value)
@@ -11466,15 +11477,19 @@ def _bring_up_to_date(config: configparser.ConfigParser, folder: Path, series: M
     """Read what is new among the copies in FOLDER, with the answers, and what
     the lookups say of SERIES, and write it down there: DISCS_FILE and the
     lists. No other run does so meanwhile; with --dry nothing is written."""
-    form = config.get("catalog", "recording_tag", raw=True).strip()
+    form = config.get("catalog", "recording_tag").strip()
     recording_tag(form, 1, 1)   # refuses a form that names no recording, before anything is read
-    command = config.get("commands", "get_episode_infos", raw=True).strip()
+    command = config.get("commands", "get_episode_infos").strip()
     with (contextlib.nullcontext() if dry_run
           else _held_alone(folder, "lock", "another `my-nimbie catalog` is at work")):
         kept = read_discs_file(folder)
-        if kept is not None and kept.recording_tag != form:
-            _say(f"The recordings here keep the names of the first run, by `{kept.recording_tag}`: your answers go by "
-                 f"them. The config's recording_tag = `{form}` is not used")
+        if kept is not None and kept.recording_tag != form and (
+                kept.discs or read_answers(answers_text(folder / ANSWERS_FILE, True), kept.recording_tag,
+                                           series).by_recording):
+            _say(f"The recordings here keep their names by `{kept.recording_tag}`, which {folder / DISCS_FILE} holds: "
+                 f"the config's recording_tag = `{form}` is not used. Deleting that file changes them: then each answer "
+                 f"has to name its recording anew, every disc is read again, and the rows of copies that are gone are "
+                 f"lost")
             form = kept.recording_tag
         discs = read_discs(folder, kept.discs if kept else {})
         text = answers_text(folder / ANSWERS_FILE, kept is not None)
@@ -19030,6 +19045,35 @@ class TestPoison(unittest.TestCase):
             self.assertIn(f"'{path}' [line{line}", said)
             self.assertNotIn("Traceback", said)
 
+    def test_a_config_in_another_encoding_or_with_a_lone_percent_sign_is_refused_with_the_place(self) -> None:
+        path = os.path.join(scratch(), "conf-percent")
+        for text, why in (
+                ("[commands]\n    on_load_x = echo K\u00fcche\n".encode("latin-1"),
+                 f"{path} is no UTF-8 text: save it in that encoding"),
+                (b"[target_dirs]\n    read_dvd = /50%\n", "[target_dirs] read_dvd in "),
+                (b"[commands]\n    get_episode_infos = guide %x\n", "[commands] get_episode_infos in "),
+                (b"[batch]\n    log_file = %(home)s/x.log\n", "[batch] log_file in ")):
+            with self.subTest(why=why):
+                with open(path, "wb") as f:
+                    f.write(text)
+                r = self._child("--config", path, "status")
+                said = " ".join(r.stderr.split())
+                self.assertEqual((r.returncode, "Traceback" in said), (1, False), said)
+                self.assertIn(f"ERROR 258 [1]: the config cannot be read: {why}", said)
+                self.assertEqual("a `%` in a value is written `%%`" in said, "UTF-8" not in why, said)
+
+    def test_a_percent_sign_written_twice_is_one_and_a_shows_name_is_taken_as_typed(self) -> None:
+        s = scratch()
+        with open(os.path.join(s, "conf"), encoding="utf-8") as f:
+            text = f.read()
+        path = os.path.join(s, "conf-percent-twice")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(re.sub(r"(?m)^(    get_episode_infos =).*$", r"\1 guide 5%% {{series}}", text)
+                    + "    quiz = 100% K\u00fcche\n")
+        config = load_config(path)
+        self.assertEqual(config.get("commands", "get_episode_infos"), "guide 5% {{series}}")
+        self.assertEqual(config_series(config), {"quiz": Series("100% K\u00fcche")})
+
 
 class TestUsbRelease(unittest.TestCase):
     """In test mode usb_release never reaches pyusb: a FakeDev's disconnect raised
@@ -26436,9 +26480,28 @@ class TestCatalog(_CopiesTest):
         self.set("recording_tag", "QN{{disc}}-{{title}}")
         rc, _, said = self.run_it()
         self.assertEqual((rc, list(self.cells("quiz-night.tsv"))), (0, ["D-243.1"]))
-        self.assertIn("The recordings here keep the names of the first run, by `D-{{disc}}.{{title}}`: your answers go by "
-                      "them. The config's recording_tag = `QN{{disc}}-{{title}}` is not used", said)
+        self.assertIn(f"The recordings here keep their names by `D-{{{{disc}}}}.{{{{title}}}}`, which "
+                      f"{self.folder}/.catalog/discs.json holds: the config's recording_tag = `QN{{{{disc}}}}-{{{{title}}}}` "
+                      "is not used. Deleting that file changes them: then each answer has to name its recording anew, "
+                      "every disc is read again, and the rows of copies that are gone are lost", said)
         self.assertEqual(self.run_it()[2].count("is not used"), 1)
+
+    def test_a_run_that_found_no_disc_fixes_no_names(self) -> None:
+        self.run_it()
+        self.set("recording_tag", "QN{{disc}}-{{title}}")
+        self.copy("243 - DVD")
+        self.answer("QN243-1 23.1.17\n")
+        rc, _, said = self.run_it()
+        self.assertEqual((rc, list(self.cells("quiz-night.tsv")), "is not used" in said), (0, ["QN243-1"], False), said)
+        self.assertEqual(self.run_it()[0], 0)
+
+    def test_answers_alone_keep_the_names_they_go_by(self) -> None:
+        self.run_it()
+        self.set("recording_tag", "QN{{disc}}-{{title}}")
+        self.copy("243 - DVD")
+        self.answer("D-243.1 23.1.17\n")
+        rc, _, said = self.run_it()
+        self.assertEqual((rc, list(self.cells("quiz-night.tsv")), "is not used" in said), (0, ["D-243.1"], True), said)
 
     def test_what_could_not_be_done_ends_with_1(self) -> None:
         self.copy("243 - DVD")
