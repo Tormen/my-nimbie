@@ -9811,8 +9811,12 @@ class Menu:
     disc_name: str
     cells: tuple[MenuCell, ...]
 
-    def disc(self) -> int | None:
-        """The disc's number, the digits its name ends with; None without any."""
+    def disc(self, folder: int) -> int | None:
+        """The disc's number by its menu, for the copy in FOLDER: FOLDER's own
+        number where the name holds it, whatever the owner wrote behind it;
+        else the digits the name ends with, None without any."""
+        if re.search(rf"(?<!\d)0*{folder}(?!\d)", self.disc_name):
+            return folder
         m = re.search(r"(\d+)\s*$", self.disc_name)
         return int(m.group(1)) if m else None
 
@@ -23045,14 +23049,25 @@ class TestReadMenu(_ReaderTest):
             lines += self.cell(n, f"Name {n}")
         menu = read_menu(lines)
         self.assertEqual(menu.disc_name, "0001 Quiz-243")
-        self.assertEqual(menu.disc(), 243, "the page number is no part of it")
+        self.assertEqual(menu.disc(243), 243, "the page number is no part of it")
         self.assertEqual([(c.number, c.text) for c in menu.cells], [(n, f"Name {n}") for n in range(1, 9)])
 
     def test_the_bars_number_is_told_whatever_the_folder_says(self) -> None:
         # the copy 218 holds the disc named 219
-        self.assertEqual(Menu("0001 Quiz-219", ()).disc(), 219)
-        self.assertIsNone(Menu("", ()).disc())
-        self.assertIsNone(Menu("Quiz 219 B", ()).disc())
+        self.assertEqual(Menu("0001 Quiz-219", ()).disc(218), 219)
+        self.assertEqual(Menu("0001 Quiz-468", ()).disc(469), 468)
+        self.assertIsNone(Menu("", ()).disc(218))
+        self.assertIsNone(Menu("Quiz 219 B", ()).disc(218))
+        self.assertEqual(Menu("0001 Quiz-5100", ()).disc(510), 5100, "part of a longer number")
+        self.assertEqual(Menu("0001 Quiz-1510", ()).disc(510), 1510, "part of a longer number")
+
+    def test_a_name_may_go_on_behind_the_discs_number(self) -> None:
+        # five discs of 2026-12-24, read as 1, None, 3, None and 4
+        for folder, name in ((510, "1167QZ-510 3-Mio-1"), (511, "1167 QZ-511 3Mio 2. Tag"),
+                             (512, "1167 QZ-512 3Mio Tag 3"), (513, "1167 QZ-513 4.Tag"),
+                             (514, "1167 QZ-514 Tag 4"), (5, "0001 Quiz-005 B")):
+            with self.subTest(name=name):
+                self.assertEqual(Menu(name, ()).disc(folder), folder)
 
     def test_a_number_read_alone_is_a_name_not_read(self) -> None:
         menu = read_menu([*self.cell(1, "Quiz Night"), *self.cell(2)])
