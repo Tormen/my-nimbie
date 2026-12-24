@@ -17713,7 +17713,7 @@ class TestNoStaleText(unittest.TestCase):
         self.assertEqual(hits, [])
 
     def test_no_message_names_an_older_release(self) -> None:
-        # macado, 2026-12-24: 2.15 answered "2.4 cannot clear this"; a text that names the
+        # 2026-12-24: 2.15 answered "2.4 cannot clear this"; a text that names the
         # release it was written for is wrong from the next one on
         import ast
         with open(os.path.realpath(__file__), encoding="utf-8") as f:
@@ -17910,7 +17910,7 @@ class TestNoPowerCycle(unittest.TestCase):
     OFF: Final = "the Nimbie is off or not connected (USB: no 1723:0945, no 04D8:000B)"
 
     def test_k_status_with_the_nimbie_switched_off_is_short_real_case(self) -> None:
-        # macado 2026-12-24 10:06, the Nimbie switched off by the owner, nothing running: 2.15 printed
+        # 2026-12-24 10:06, the Nimbie switched off by the owner, nothing running: 2.15 printed
         # these two inside a paragraph of 18 lines, and named an older release than the one that ran
         was = ("no Nimbie is enumerated (neither 1723:0945 nor 04D8:000B)",
                "2.4 cannot clear this: nothing else to send")
@@ -22985,25 +22985,26 @@ class TestReadText(_ReaderTest):
         self.assertRegex(self.quietly(lambda: read_text([bad])), r"(?s)ERROR 244 .*/bad: no picture")
 
     def test_apple_vision_reads_a_drawn_name(self) -> None:
-        """The real compiler and the real reader, on a picture drawn here."""
+        """The real compiler and the real reader, on a picture drawn here: letters
+        of straight strokes only, as a Q this coarse was read as D (2026-12-24)."""
         write_fake_tool(self.s, "xcode-select", 'exec /usr/bin/xcode-select "$@"\n')
         write_fake_tool(self.s, "swiftc", 'exec /usr/bin/swiftc "$@"\n')
         if run_tool("xcode-select", "-p").returncode != 0:
             self.skipTest("Apple's command line tools are not installed")
         picture = Path(self.s) / "drawn.png"
-        picture.write_bytes(_drawn("QUIZ243"))
+        picture.write_bytes(_drawn("TITEL243"))
         got: list[dict[Path, tuple[TextLine, ...]]] = []
         said = self.quietly(lambda: got.append(read_text([picture])))
         self.assertEqual(len(got), 1, said)
         line, = got[0][picture]
-        self.assertEqual(line.text, "QUIZ243")
+        self.assertEqual(line.text, "TITEL243")
         self.assertAlmostEqual(line.x, 80, delta=16)
         self.assertAlmostEqual(line.y, 80, delta=16)
         self.assertAlmostEqual(line.height, 56, delta=24)
 
 
 _GLYPHS: Final[dict[str, str]] = {   # 5 wide, 7 high, a row two hex digits
-    "Q": "0e11111115120d", "U": "1111111111110e", "I": "0e04040404040e", "Z": "1f01020408101f",
+    "T": "1f040404040404", "I": "0e04040404040e", "E": "1f10101e10101f", "L": "1010101010101f",
     "2": "0e11010204081f", "4": "02060a121f0202", "3": "1f02040201110e"}
 
 
