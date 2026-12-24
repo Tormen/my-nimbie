@@ -245,3 +245,4 @@ _Lookup	TestSettle.test_a_recording_without_a_number_is_there_with_any_file_of_i
 _Lookup	TestSettle.test_an_episode_typed_brings_its_day	a range on one day; an episode without a day in the guide
 _Lookup	TestSettle.test_an_answer_that_names_no_one_broadcast_counts_for_nothing	an episode the guide lacks, a range over two days, no show to look in
 _files_named	TestSettle.test_a_file_with_the_recordings_name_is_its_own_in_any_show	D-24.1, D-243.11, D-243 and a name without brackets
+_Lookup	TestSettle.test_what_a_guide_with_gaps_lacks_is_taken_as_typed	a partial and a missing guide; a range with one episode in it, and one over two of its days

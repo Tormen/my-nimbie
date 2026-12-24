@@ -10806,9 +10806,10 @@ def _season_episode(number: str) -> tuple[int, int]:
 
 @dataclasses.dataclass(frozen=True)
 class _Lookup:
-    """A whole reply about one show, by day and by number: the guide's NUMBERS
-    on each day, in order, the TITLE and the DAYS of each number, and the
-    library's files of each day, HELD."""
+    """A whole reply about one show, by day and by number: the guide's STATE,
+    its NUMBERS on each day, in order, the TITLE and the DAYS of each number,
+    and the library's files of each day, HELD."""
+    state: str
     numbers: dict[datetime.date, tuple[str, ...]]
     title: dict[str, str]
     days: dict[str, tuple[datetime.date, ...]]
@@ -10827,17 +10828,22 @@ class _Lookup:
         for file in reply.held:
             for day in file.days:
                 held.setdefault(day, []).append(file)
-        return _Lookup({day: tuple(sorted(there, key=_season_episode)) for day, there in numbers.items()},
+        return _Lookup(reply.state,
+                       {day: tuple(sorted(there, key=_season_episode)) for day, there in numbers.items()},
                        {entry.episode: entry.title for entry in reply.guide},
                        {number: tuple(sorted(on)) for number, on in days.items()},
                        {day: tuple(files) for day, files in held.items()})
 
+    def lacks(self, typed: Sequence[str]) -> list[str]:
+        """Those of the episodes TYPED that the guide does not have."""
+        return [number for number in typed if number not in self.title]
+
     def refuses(self, typed: Sequence[str]) -> str:
-        """Why the episodes TYPED are no one broadcast of the guide; "" when they are one."""
-        lacking = next((number for number in typed if number not in self.title), None)
-        if lacking is not None:
-            return f"the guide has no {lacking}"
-        on = sorted((day, number) for number in typed for day in self.days[number])
+        """Why the episodes TYPED are no one broadcast; "" when they can be
+        one. What a guide lacks speaks against them only when it is complete."""
+        if self.state == "complete" and self.lacks(typed):
+            return f"the guide has no {self.lacks(typed)[0]}"
+        on = sorted((day, number) for number in typed for day in self.days.get(number, ()))
         if on and on[0][0] != on[-1][0]:
             return f"the guide has {on[0][1]} on {on[0][0]} and {on[-1][1]} on {on[-1][0]}"
         return ""
@@ -10858,7 +10864,7 @@ class _Lookup:
 
     def folge(self, episodes: Sequence[str]) -> tuple[str, ...]:
         """The titles of EPISODES when each is a running number, else none."""
-        titles = tuple(self.title[number] for number in episodes)
+        titles = tuple(self.title.get(number, "") for number in episodes)
         return titles if all(re.match(r"folge\s+\S", title, re.IGNORECASE) for title in titles) else ()
 
     def library(self, day: datetime.date, episodes: Sequence[str]) -> tuple[tuple[HeldFile, ...], str]:
@@ -10905,6 +10911,7 @@ class _Said:
         show = by_menu.series if answer.series is None else series[answer.series].name
         lookup = lookups.get(show or "")
         day = answer.day or by_menu.day
+        unchecked: list[str] = []
         if answer.episodes:
             refused = f"the menu names no show for {answer.episodes[0]}" if show is None else ""
             refused = refused or (lookup.refuses(answer.episodes) if lookup is not None else "")
@@ -10913,11 +10920,17 @@ class _Said:
             if lookup is None:
                 day = None   # the menu's may be another
             else:
-                day = next((its for number in answer.episodes for its in lookup.days[number]), day)
+                day = next((its for number in answer.episodes for its in lookup.days.get(number, ())), day)
+                unchecked = lookup.lacks(answer.episodes)
         changed = [str(menus) for menus, now in ((by_menu.series, show), (by_menu.day, day))
                    if menus is not None and now is not None and menus != now]
-        notes = (f"the menu says {', '.join(changed)}",) if changed else ()
-        return _Said(show, day, answer.episodes, notes if day is not None else (*notes, *by_menu.notes), answer.omit)
+        notes = [f"the menu says {', '.join(changed)}"] if changed else []
+        if day is None:
+            notes += by_menu.notes
+        if lookup is not None and unchecked:
+            notes.append(f"the guide is {lookup.state}: {in_words(unchecked, 'and')} "
+                         f"{'is' if len(unchecked) == 1 else 'are'} not checked")
+        return _Said(show, day, answer.episodes, tuple(notes), answer.omit)
 
 
 def _proposal_note(proposal: Proposal) -> str:
@@ -25115,6 +25128,32 @@ class TestSettle(unittest.TestCase):
                 ("Evening 22.1.18", "quiz-night S03E99", "the guide has no S03E99")):
             with self.subTest(answer=answer):
                 self.assertEqual(self.one(menu, answer=answer), dataclasses.replace(self.one(menu), unreadable=why))
+
+    def test_what_a_guide_with_gaps_lacks_is_taken_as_typed(self) -> None:
+        def row(state: Literal["partial", "missing"], menu: str, answer: str, *held: tuple[str, str, str]) -> Row:
+            reply = dataclasses.replace(self.reply(*held), state=state, **({"guide": ()} if state == "missing" else {}))
+            return self.settle(menu, answers=f"D-243.1 {answer}\n", replies={"Quiz Night": reply})["D-243.1"]
+        partial, missing = "the guide is partial: ", "the guide is missing: "
+        for state, menu, answer, day, episodes, note in (
+                ("partial", "Quiz Night 23.1.18", "S07E99", "2018-01-23", "S07E99", f"{partial}S07E99 is not checked"),
+                ("partial", "Quiz Night", "S07E99", None, "S07E99", f"{partial}S07E99 is not checked"),
+                ("missing", "Quiz Night", "S07E04", None, "S07E04", f"{missing}S07E04 is not checked"),
+                ("missing", "Quiz Night 23.1.18", "S07E04-E05", "2018-01-23", "S07E04 S07E05",
+                 f"{missing}S07E04 and S07E05 are not checked"),
+                ("partial", "Quiz Night 23.1.18", "S07E08-E09", "2018-02-19", "S07E08 S07E09",
+                 f"the menu says 2018-01-23; {partial}S07E09 is not checked"),   # the guide has the first
+                ("partial", "Quiz Night", "S07E06-E07", "2018-02-12", "S07E06 S07E07", "")):
+            with self.subTest(state=state, menu=menu, answer=answer):
+                got = row(cast(Literal["partial", "missing"], state), menu, answer)
+                self.assertEqual((got.unreadable, got.day, got.episodes, got.proposed, got.note),
+                                 ("", self.day(day) if day else None, tuple(episodes.split()), None, note))
+        self.assertEqual(row("partial", "Quiz Night", "S07E07-E09").unreadable,
+                         "the guide has S07E07 on 2018-02-12 and S07E08 on 2018-02-19", "it shows two days")
+        for number, there in (("S07E99", 1), ("S07E98", 1), ("S07E03", 0)):   # a file of a day the guide lacks
+            day = "2018-01-22" if number == "S07E03" else "2018-01-23"
+            menu = f"Quiz Night 2{day[-1]}.1.18"
+            held = ("/library/a.mkv", day, number)
+            self.assertEqual(len(row("partial", menu, "S07E99", held).library), there, number)
 
     def test_a_menu_that_contradicts_itself_gives_no_day_and_says_so(self) -> None:
         for menu, written, note in (
