@@ -4125,22 +4125,27 @@ def read_dvd_title(mount_point: str):
 _dvd_title_cache: dict[str, str] = {}  # mount_point → title (lazy, read once per disc)
 
 
-def expand_naming_vars(template: str, variables: dict[str, str]) -> str:
+def expand_vars(template: str, variables: dict[str, str], what: str, source: str) -> str:
     """TEMPLATE with each {{NAME}} replaced by its value in VARIABLES, in upper
     or lower case; a value filled in is not searched again. Any other brace
-    stops the run (245): the first name is built before a disc is moved, and a
-    folder with an unfilled placeholder in its name would be found only after
-    the read."""
+    stops the run (245), naming WHAT it stands in and the SOURCE of that."""
     def fill(m: re.Match[str]) -> str:
         name = m[0].strip("{}$: ").upper()
         if m[0].upper() == "{{" + name + "}}" and name in variables:
             return variables[name]
         known = ", ".join("{{" + n + "}}" for n in variables)
         meant = f"write `{{{{{name}}}}}`" if name in variables else f"the placeholders are {known}"
-        err("245", f"`{m[0]}` in the folder name `{template.strip()}` is no placeholder: {meant}\n\n"
-            f"  It stands in the config's [naming] (name_prefix, name, name_postfix),\n"
-            f"  or was given with --prefix, --name or --postfix.")
+        err("245", f"`{m[0]}` in {what} is no placeholder: {meant}\n\n{source}")
     return re.sub(r"\{+[^{}]*\}*|\}+", fill, template)
+
+
+def expand_naming_vars(template: str, variables: dict[str, str]) -> str:
+    """`expand_vars` for a folder's name. The first name is built before a disc
+    is moved: a folder with an unfilled placeholder in its name would be found
+    only after the read."""
+    return expand_vars(template, variables, f"the folder name `{template.strip()}`",
+                       "  It stands in the config's [naming] (name_prefix, name, name_postfix),\n"
+                       "  or was given with --prefix, --name or --postfix.")
 
 
 class CliNaming(TypedDict, total=False):
@@ -10333,7 +10338,14 @@ class Answers:
 # What an answer may hold and no menu does: a day as `2017-01-23`, and the guide's own numbers, one episode or a
 # range in one season
 _ISO_DAY: Final = re.compile(r"(?<![\w-])(\d{4})-(\d{1,2})-(\d{1,2})(?![\w-])")
-_TYPED_EPISODES: Final = re.compile(r"(?<![\w-])S(\d{1,4})E(\d{1,4})(?:-E(\d{1,4}))?(?![\w-])", re.IGNORECASE)
+_EPISODE_SPAN: Final = re.compile(r"(?<![\w-])S(\d{1,4})E(\d{1,4})(?:-E(\d{1,4}))?(?![\w-])", re.IGNORECASE)
+
+
+def _episodes(season: str, first: str, last: str) -> tuple[str, ...]:
+    """The numbers of a span, one for each episode, from what `_EPISODE_SPAN`
+    finds: `S03E07-E08` holds `S03E07` and `S03E08`. LAST is "" for one alone;
+    a span that runs backwards holds none."""
+    return tuple(f"S{int(season):02d}E{n:02d}" for n in range(int(first), int(last or first) + 1))
 
 
 def _read_answer(line: int, text: str, shows: Mapping[str, str]) -> Answer:
@@ -10344,8 +10356,8 @@ def _read_answer(line: int, text: str, shows: Mapping[str, str]) -> Answer:
     text = _ISO_DAY.sub(r"\3.\2.\1", text)
     # the day's own text alone: in the show's (`Mo-Quiz`) a weekday says nothing about this day
     typed = parse_name(" ".join(m[0] for m in _TYPED_DAY.finditer(text)), (), None)
-    spans: list[tuple[str, str, str]] = _TYPED_EPISODES.findall(text)
-    show = " ".join(_TYPED_EPISODES.sub(" ", _TYPED_DAY.sub(" ", text)).split())
+    spans: list[tuple[str, str, str]] = _EPISODE_SPAN.findall(text)
+    show = " ".join(_EPISODE_SPAN.sub(" ", _TYPED_DAY.sub(" ", text)).split())
     series = shows.get(_folded(show))
     why = ""
     if show and series is None:
@@ -10356,12 +10368,9 @@ def _read_answer(line: int, text: str, shows: Mapping[str, str]) -> Answer:
         why = "a day needs its year, such as 23.1.17"
     elif len(spans) + bool(typed.day_month) > 1:
         why = "one day or one episode is an answer, not several"
-    episodes: tuple[str, ...] = ()
-    if spans and not why:
-        season, first, last = (int(n or spans[0][1]) for n in spans[0])
-        episodes = tuple(f"S{season:02d}E{n:02d}" for n in range(first, last + 1))
-        if not episodes:
-            why = f"E{first:02d}-E{last:02d} runs backwards"
+    episodes = _episodes(*spans[0]) if spans and not why else ()
+    if spans and not why and not episodes:
+        why = f"E{int(spans[0][1]):02d}-E{int(spans[0][2]):02d} runs backwards"
     return Answer(line, unreadable=why) if why else Answer(line, series, typed.date(), episodes)
 
 

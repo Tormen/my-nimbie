@@ -180,7 +180,7 @@ read_answers	TestReadAnswers.test_a_lists_header_copied_along_is_no_lost_line	co
 read_answers	TestReadAnswers.test_quotes_line_ends_and_a_byte_order_mark_change_nothing	a file saved by a spreadsheet
 _the_one	TestReadAnswers.test_two_lines_for_one_recording_leave_it_none	two lines about one recording
 _ISO_DAY	TestReadAnswers.test_every_form_of_an_answer	`2017-01-23`
-_TYPED_EPISODES	TestReadAnswers.test_every_form_of_an_answer	`S03E07-E08`
+_EPISODE_SPAN	TestReadAnswers.test_every_form_of_an_answer	`S03E07-E08`
 _typed_year	TestReadAnswers.test_every_form_of_an_answer	`3.9.99`, a show's first evening, is 1999
 ANSWERS_REST	TestAnswersText.test_a_file_changed_just_now_is_read_again_once_it_rests	a file caught half saved
 answers_text	TestAnswersText.test_none_there_is_empty_only_while_there_never_was_one	the answers file was deleted
