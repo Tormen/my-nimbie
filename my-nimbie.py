@@ -24741,14 +24741,12 @@ class TestDiscsFile(unittest.TestCase):
                       self.refused(lambda: write_discs_file(self.folder, self.KEPT)))
 
 
-class TestReadDiscs(_ReaderTest):
-    """read_discs: the copies there now, and what is still known of the others."""
+class _CopiesTest(_ReaderTest):
+    """A test with a folder of finished copies."""
 
     def setUp(self) -> None:
         super().setUp()
         self.folder = Path(self.s) / "out"
-        self.elsewhere = Path(self.s) / "another-disk"
-        self.elsewhere.mkdir()
 
     def copy(self, name: str, seconds: int = 2700, zeros: Iterable[int] = (), text: str = "Quiz Night") -> Path:
         """A copy in the folder NAME: one title, its files all of 2017-02-01; its VIDEO_TS, links resolved."""
@@ -24760,6 +24758,18 @@ class TestReadDiscs(_ReaderTest):
             os.utime(path, (1485950000, 1485950000))
         return Path(os.path.realpath(self.video_ts))
 
+    def menus_read(self) -> int:
+        return sum(c.startswith("ffmpeg ") for c in calls(self.s))
+
+
+class TestReadDiscs(_CopiesTest):
+    """read_discs: the copies there now, and what is still known of the others."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.elsewhere = Path(self.s) / "another-disk"
+        self.elsewhere.mkdir()
+
     def read(self, known: Mapping[int, Disc] | None = None) -> tuple[dict[int, Disc], list[str]]:
         """What read_discs gives, and the lines it says behind the first, which counts the copies it can use."""
         got: list[dict[int, Disc]] = []
@@ -24770,9 +24780,6 @@ class TestReadDiscs(_ReaderTest):
         first = "\n".join(wrap_kept(first, STOP_WIDTH, "", "  ")) + "\n"
         self.assertEqual(said[:len(first)], first)
         return got[0], [line for line in said[len(first):].splitlines() if "Building the menu reader" not in line]
-
-    def menus_read(self) -> int:
-        return sum(c.startswith("ffmpeg ") for c in calls(self.s))
 
     def test_a_copy_is_read_once_and_its_menu_with_it(self) -> None:
         path = self.copy("243 - DVD")
