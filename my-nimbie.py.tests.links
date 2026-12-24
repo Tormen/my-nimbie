@@ -240,7 +240,7 @@ settle	TestSettle.test_what_is_the_discs_stands_with_each_of_its_recordings	a me
 settle	TestSettle.test_the_rows_are_in_order_without_the_clips_and_always_the_same	a title one second under `min_minutes`; discs and replies in another order
 _Lookup	TestSettle.test_a_day_of_two_in_a_row_gives_both_to_eighty_minutes_and_none_to_less	4799 and 4800 seconds; one of the two typed
 _Lookup	TestSettle.test_a_day_with_any_other_entries_gives_no_number	a gap, the change of a season, three, none, S06E99 with S06E100
-_Lookup	TestSettle.test_the_library_has_a_double_only_with_both_halves	one half, both in two files, both in one
+_Lookup	TestSettle.test_the_library_has_a_double_already_with_one_half	the first half for the double, for itself and for the second; both in two files, both in one
 _Lookup	TestSettle.test_a_file_the_guide_does_not_number_so_stands_for_its_whole_day	another number, a special's, none
 _Lookup	TestSettle.test_a_recording_without_a_number_is_there_with_any_file_of_its_day	a short recording of a day with two; a day the guide lacks
 _Lookup	TestSettle.test_an_episode_typed_brings_its_day	a range on one day; an episode without a day in the guide

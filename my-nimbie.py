@@ -10907,7 +10907,8 @@ class _Lookup:
         """The files for which the library has the broadcast of DAY with the
         numbers EPISODES, none known being any of that day, and what the note
         says of them. A file stands for its own numbers; one whose numbers are
-        none of the guide's for that day, or not known, for all of them."""
+        none of the guide's for that day, or not known, for all of them. One of
+        two is enough, and noted: its file may well hold both."""
         that_day, listed = self.held.get(day, ()), {*self.numbers.get(day, ()), *episodes}
         whole = [file for file in that_day if not episodes or not listed.intersection(file.episodes)]
         part = [file for file in that_day if set(episodes).intersection(file.episodes)]
@@ -10916,7 +10917,7 @@ class _Lookup:
             return tuple(part), ""
         if whole:
             return tuple(file for file in that_day if file in part or file in whole), "the library has that day"
-        return (), f"the library has {in_words(there, 'and')} only" if there else ""
+        return tuple(part), f"the library has {in_words(there, 'and')} only" if there else ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -25365,9 +25366,10 @@ class TestSettle(unittest.TestCase):
                 self.assertEqual((row.episodes, row.folge, row.note), ((), (), note))
         self.assertEqual(self.one("Quiz Night 1.6.15", 5400).episodes, ("S06E99", "S06E100"), "in the show's order")
 
-    def test_the_library_has_a_double_only_with_both_halves(self) -> None:
+    def test_the_library_has_a_double_already_with_one_half(self) -> None:
+        # on most days of two episodes the one file, under the first number, holds both
         first = ("/library/s07/S07E06 - Quiz.mp4", "2018-02-12", "S07E06")
-        for seconds, answer, there, note in ((5093, "", 0, "the library has S07E06 only"), (2700, "S07E06", 1, ""),
+        for seconds, answer, there, note in ((5093, "", 1, "the library has S07E06 only"), (2700, "S07E06", 1, ""),
                                              (2700, "S07E07", 0, "")):
             with self.subTest(answer=answer):
                 row = self.one("Quiz Night 12.2.18", seconds, answer, [first])
