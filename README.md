@@ -1427,6 +1427,23 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
   status` still read No Media. 40 s later the same command ejected the disc.
 - **Next** (the owner): the front feet go back down, and rims are looked at before a disc goes in.
 
+#### 2026-12-24 02:00  #FROM:the progress lines of 116 reads (M1-392 to M1-507) in my-nimbie's log, one speed per 30 s; evidence in `,archive/hardware-runs-2026-12-23.local/read-speeds-392-507.txt`
+
+The drive (HL-DT-ST BD-RE WH16NS58) reads a DVD-R at one of four speeds, and keeps to the one it began with:
+
+| Speed | Reads | A disc of 3.7 GB | Discs |
+|---|---|---|---|
+| 9.5 MB/s, rising to 16-20 | 105 | 3-5 min | all others |
+| 7 to 8 MB/s, rising to 13 | 3 | 5-6 min | 467 472 476 |
+| 5.3 MB/s, steady (4x) | 3 | 12 min | 445 461 488 |
+| 2.6 MB/s, steady (2x) | 5 | 23 min | 402 418 457 505 506 |
+
+- Slow is not faulty: seven of the eight reads at a steady speed ended well. 457 did not: the
+  drive reported "No Media" before its end. 461 stood still for minutes and still ended well.
+- Fast is not safe either: 394 and 435 failed at full speed.
+- What makes the drive choose a slow speed is not known, nor whether loading the disc again
+  makes it choose another one.
+
 #### 2026-12-24 00:56  #FROM:the 141 unmounts in my-nimbie's log since 2026-12-22 with the time each took, and `tmutil listlocalsnapshots /` and `tmutil status`
 
 How long macOS takes to unmount a read disc, and the one time it took too long:
