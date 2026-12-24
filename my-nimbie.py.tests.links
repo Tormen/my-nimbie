@@ -187,12 +187,14 @@ read_answers	TestReadAnswers.test_a_shows_key_or_name_goes_before_another_shows_
 _read_answer	TestReadAnswers.test_a_day_yet_to_come_is_none_of_a_recording	`2071-01-23`
 ANSWERS_REST	TestAnswersText.test_a_file_changed_just_now_is_read_again_once_it_rests	a file caught half saved
 answers_text	TestAnswersText.test_none_there_is_empty_only_while_there_never_was_one	the answers file was deleted
+_refuse_dead_link	TestAnswersText.test_a_link_that_leads_nowhere_is_not_none	answers.tsv linked to a disk that is not mounted
 _discs_text	TestDiscsFile.test_what_is_kept_is_read_back	a disc without a copy, a day or a menu
 _disc_entry	TestDiscsFile.test_what_my_nimbie_does_not_write_is_not_taken_for_it	a value of another kind, a disc listed twice
 read_discs_file	TestDiscsFile.test_a_torn_file_stops_and_stays	a discs.json cut short
 DISCS_FILE	TestDiscsFile.test_what_is_kept_is_read_back	where a run looks for what the last one kept
 write_shared	TestDiscsFile.test_what_is_kept_is_read_back	discs.json replaced whole, no temporary file left
 read_discs_file	TestDiscsFile.test_a_whole_file_out_of_reach_is_not_to_be_deleted	a discs.json without the right to read it
+_refuse_dead_link	TestDiscsFile.test_a_link_that_leads_nowhere_is_not_none	discs.json linked to a disk that is not mounted
 _read_copy	TestReadDiscs.test_a_refused_copy_leaves_what_was_known	disc 469: the new copy ends in zeros
 _read_copy	TestReadDiscs.test_a_copy_moved_and_linked_is_the_same	disc 243 on another disk, with the Finder's files
 _read_copy	TestReadDiscs.test_an_unfinished_rescue_is_no_copy	disc 394: a MISSING.txt beside its files

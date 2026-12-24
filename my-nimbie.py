@@ -10421,6 +10421,14 @@ def read_answers(text: str, form: str, series: Mapping[str, Series]) -> Answers:
     return Answers({recording: _the_one(answers) for recording, answers in found.items()}, tuple(lost))
 
 
+def _refuse_dead_link(path: Path) -> None:
+    """ERROR 255 when PATH, where no file was found, is a link: its file is on
+    a disk that is away, or gone, and taking it for none would lose what it
+    holds."""
+    if path.is_symlink():
+        err("255", f"{path} is a link to {os.path.realpath(path)}, which is not there: is its disk mounted?")
+
+
 ANSWERS_REST: Final = 2.0   # seconds: a file changed since may be half saved
 
 
@@ -10435,6 +10443,7 @@ def answers_text(path: Path, had_one: bool) -> str:
                 data = f.read()
                 age = time.time() - os.fstat(f.fileno()).st_mtime
         except FileNotFoundError:
+            _refuse_dead_link(path)
             if had_one:
                 err("247", f"{path} is gone: put it back, or make an empty one, which takes every answer back")
             return ""
@@ -10508,6 +10517,7 @@ def read_discs_file(folder: Path) -> DiscsFile | None:
         if json.loads(_discs_text(kept)) != raw:   # one check for every value's kind, and for a disc listed twice
             raise ValueError("it holds what my-nimbie does not write")
     except FileNotFoundError:
+        _refuse_dead_link(path)
         return None
     except OSError as e:
         err("254", f"{path} cannot be read: {e.strerror}")
@@ -24245,6 +24255,12 @@ class TestAnswersText(unittest.TestCase):
         self.assertEqual(answers_text(self.path, False), "")
         self.assertIn(f"ERROR 247 [1]: {self.path} is gone: put it back, or make an empty one", self.refused())
 
+    def test_a_link_that_leads_nowhere_is_not_none(self) -> None:
+        self.path.symlink_to("/Volumes/no-such-disk/answers.tsv")
+        for had_one in (True, False):
+            self.assertIn(f"ERROR 255 [1]: {self.path} is a link to /Volumes/no-such-disk/answers.tsv, which is not "
+                          f"there", self.refused(had_one))
+
     def test_another_encoding_is_refused(self) -> None:
         for encoding in ("utf-16", "utf-16-le", "utf-16-be", "latin-1"):   # -le, -be: without a mark
             with self.subTest(encoding=encoding):
@@ -24297,6 +24313,12 @@ class TestDiscsFile(unittest.TestCase):
                               "things go with it: the rows of copies that are gone, and the form of the recordings' "
                               "names, which the next run takes anew from the config's recording_tag.", said)
                 self.assertEqual(self.path.read_bytes(), torn)
+
+    def test_a_link_that_leads_nowhere_is_not_none(self) -> None:
+        self.path.parent.mkdir()
+        self.path.symlink_to("/Volumes/no-such-disk/discs.json")
+        self.assertIn(f"ERROR 255 [1]: {self.path} is a link to /Volumes/no-such-disk/discs.json, which is not there",
+                      self.refused(lambda: read_discs_file(self.folder)))
 
     def test_a_whole_file_out_of_reach_is_not_to_be_deleted(self) -> None:
         write_discs_file(self.folder, self.KEPT)
