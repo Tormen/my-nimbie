@@ -317,3 +317,7 @@ _as_on_disk	TestCatalog.test_a_config_it_cannot_work_with_stops_it_at_the_start	
 _bring_up_to_date	TestCatalog.test_a_copy_that_is_gone_owes_no_menu	exit 1 at every run for a menu nobody can read any more
 settle	TestCatalog.test_the_config_says_how_long_a_recording_is	min_minutes not handed on
 _install_zsh_completions	TestZshCompletionInstall.test_a_test_run_leaves_the_users_shell_as_it_is	a test run of one copy put its completion over the installed one's
+to_encode	TestToEncode.test_a_file_of_its_name_and_copy_is_its_encoding_even_empty	an .UNFINISHED file and a log beside the films
+_held_by	TestToEncode.test_each_reason_holds_it_and_force_lifts_what_the_library_says	force lifting an omit
+_held_by	TestToEncode.test_of_two_reasons_the_first_is_said	a copy that is gone and omitted
+to_encode	TestToEncode.test_the_rows_keep_their_order	

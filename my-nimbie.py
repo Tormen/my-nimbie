@@ -11361,6 +11361,58 @@ def make_answers_file(folder: Path) -> None:
         err("257", f"{folder / ANSWERS_FILE} cannot be made: {e.strerror}")
 
 
+def _encoded_name(row: Row) -> str:
+    """The name of ROW's encoded file, without its suffix: the recording, and
+    the copy it was made of. By it the file is found again, here and in the
+    library."""
+    return f"[{row.recording}] {row.reference}"
+
+
+@dataclasses.dataclass(frozen=True)
+class Selection:
+    """Recordings by what an encoder is to do with them: TAKE, those that are
+    ENCODED already, and those HELD back, each with its reason."""
+    take: tuple[Row, ...]
+    encoded: tuple[Row, ...]
+    held: tuple[tuple[Row, str], ...]
+
+
+def to_encode(rows: Iterable[Row], there: Collection[str], force: bool) -> Selection:
+    """Which of ROWS, a show's, to encode. THERE are the names of the files in
+    the folder the encoder writes to: a film named by the recording and its copy
+    is its encoding, also an empty one, as whoever moved the film away leaves
+    behind. The rest is held for the first reason of `_held_by`."""
+    take: list[Row] = []
+    encoded: list[Row] = []
+    held: list[tuple[Row, str]] = []
+    for row in rows:
+        if any(f"{_encoded_name(row)}.{suffix}" in there for suffix in ("mkv", "mp4", "m4v", "avi")):
+            encoded.append(row)
+        elif why := _held_by(row, force):
+            held.append((row, why))
+        else:
+            take.append(row)
+    return Selection(tuple(take), tuple(encoded), tuple(held))
+
+
+def _held_by(row: Row, force: bool) -> str:
+    """Why ROW is not to be encoded; "" when it is. FORCE lets those pass that
+    the library has, or may have while it could not be asked."""
+    if row.video_ts is None:
+        return "copy not there"
+    if said := _answer_said(row):
+        return said
+    if force:
+        return ""
+    if not row.asked:
+        return "library not asked"
+    if not row.library:
+        return ""
+    first = row.library[0]
+    what = _spans(set(row.episodes).intersection(first.episodes)) or ("that day" if row.day in first.days else "it")
+    return f"the library has {what}: {_first_named(row.library)}"
+
+
 def _as_on_disk(name: str) -> str:
     """The file NAME as a Mac's disk compares it: `STRASSE` and `straße` are one
     file, as are an accent and its letter stored as one character or as two."""
@@ -26314,6 +26366,61 @@ class TestWriteLists(unittest.TestCase):
                 self.folder.chmod(0o755)
             self.assertIn(f"ERROR {code} [1]: {self.folder / name} cannot be ", said.getvalue())
             self.assertIn(": Permission denied", said.getvalue())
+
+
+class TestToEncode(unittest.TestCase):
+    """to_encode: which recordings get an encoding, and the first reason of each that does not."""
+
+    ROW: Final = TestWriteLists.ROW
+    FILE: Final = HeldFile("/library/quiz/S18E41 - 2017-01-23.mkv", (datetime.date(2017, 1, 23),), ("S18E41",))
+
+    def reason(self, row: Row, force: bool = False, encoded: Collection[str] = ()) -> str:
+        """Why ROW is held; "encoded" or "taken" when it is not."""
+        got = to_encode([row], encoded, force)
+        self.assertEqual(len(got.take) + len(got.encoded) + len(got.held), 1)
+        return got.held[0][1] if got.held else "encoded" if got.encoded else "taken"
+
+    def test_each_reason_holds_it_and_force_lifts_what_the_library_says(self) -> None:
+        day, file = datetime.date(2017, 1, 23), self.FILE
+        for change, reason, forced in (
+                ({}, "taken", "taken"), ({"day": None, "episodes": ()}, "taken", "taken"),
+                ({"video_ts": None}, "copy not there", ""), ({"omit": True}, "you said omit", ""),
+                ({"unreadable": "2027-01-01 is yet to come"},
+                 "your answer does not count: 2027-01-01 is yet to come", ""),
+                ({"asked": False}, "library not asked", "taken"),
+                ({"library": (file,)}, "the library has S18E41: S18E41 - 2017-01-23.mkv", "taken"),
+                ({"library": (HeldFile("/l/a.mkv", (day,), ()), file)}, "the library has that day: a.mkv, and 1 file more",
+                 "taken"),
+                ({"library": (HeldFile("/l/[D-243.2] x.mkv", (), ()),)}, "the library has it: [D-243.2] x.mkv", "taken")):
+            row = dataclasses.replace(self.ROW, **cast("dict[str, Any]", change))
+            with self.subTest(change=change):
+                self.assertEqual((self.reason(row), self.reason(row, force=True)), (reason, forced or reason))
+
+    def test_of_two_reasons_the_first_is_said(self) -> None:
+        changes: tuple[dict[str, Any], ...] = ({"video_ts": None}, {"omit": True}, {"unreadable": "why"},
+                                               {"asked": False}, {"library": (self.FILE,)})
+        reasons = [self.reason(dataclasses.replace(self.ROW, **change)) for change in changes]
+        for i, first in enumerate(changes):
+            for second in changes[i + 1:]:
+                with self.subTest(first=first, second=second):
+                    self.assertEqual(self.reason(dataclasses.replace(self.ROW, **{**first, **second})), reasons[i])
+
+    def test_a_file_of_its_name_and_copy_is_its_encoding_even_empty(self) -> None:
+        for name, state in (("[D-243.2] 3f9a21.mkv", "encoded"), ("[D-243.2] 3f9a21.mp4", "encoded"),
+                            ("[D-243.2] 3f9a21.m4v", "encoded"), ("[D-243.2] 3f9a21.avi", "encoded"),
+                            ("[D-243.2] 3f9a21.mkv.UNFINISHED", "taken"), ("[D-243.2] 3f9a21.log", "taken"),
+                            ("[D-243.2] 3f9a21", "taken"), ("[D-243.2] 3f9a22.mkv", "taken"),   # another copy of the disc
+                            ("[D-243.1] 3f9a21.mkv", "taken"), ("x [D-243.2] 3f9a21.mkv", "taken")):
+            with self.subTest(name=name):
+                self.assertEqual(self.reason(self.ROW, encoded={name}), state)
+        gone = dataclasses.replace(self.ROW, video_ts=None, asked=False)
+        self.assertEqual(self.reason(gone, encoded={"[D-243.2] 3f9a21.mkv"}), "encoded", "it is done, whatever else")
+
+    def test_the_rows_keep_their_order(self) -> None:
+        rows = [dataclasses.replace(self.ROW, recording=f"D-243.{n}", title=n, omit=n in (2, 4)) for n in range(1, 6)]
+        got = to_encode(iter(rows), {"[D-243.3] 3f9a21.mkv"}, force=False)
+        self.assertEqual(got, Selection((rows[0], rows[4]), (rows[2],),
+                                        ((rows[1], "you said omit"), (rows[3], "you said omit"))))
 
 
 class TestCatalog(_CopiesTest):
