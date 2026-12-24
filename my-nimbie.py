@@ -10768,6 +10768,246 @@ def known_episodes(command: str, series: str, ask_next: bool = False) -> SeriesR
         return SeriesReply(f"{name} gave no whole reply: {e}" + (f"; it said: {said}" if said else ""))
 
 
+@dataclasses.dataclass(frozen=True)
+class Row:
+    """What is known of one recording, TITLE of DISC, named RECORDING for good.
+    REFERENCE and VIDEO_TS are its copy's, VIDEO_TS None while the copy is not
+    there. SERIES is its show's name, DAY its broadcast day; without one
+    PROPOSED is the only day that fits. EPISODES are the guide's numbers for it,
+    FOLGE their titles where these are its running numbers (`Folge 788`).
+    LIBRARY are the files for which the library has it; ASKED is whether its
+    show's lookup answered at all. MENU is the menu's text, NOTE what else there
+    is to know, OMIT and UNREADABLE the user's answer: leave it out, or why the
+    answer does not count."""
+    recording: str
+    disc: int
+    title: int
+    seconds: int
+    reference: str
+    video_ts: Path | None
+    series: str | None
+    day: datetime.date | None
+    proposed: datetime.date | None
+    episodes: tuple[str, ...]
+    folge: tuple[str, ...]
+    library: tuple[HeldFile, ...]
+    asked: bool
+    menu: str
+    note: str
+    omit: bool
+    unreadable: str
+
+
+def _season_episode(number: str) -> tuple[int, int]:
+    """(18, 100) for `S18E100`: its place in the show, which the text's own order is not."""
+    season, episode = number[1:].split("E")
+    return int(season), int(episode)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Lookup:
+    """A whole reply about one show, by day and by number: the guide's NUMBERS
+    on each day, in order, the TITLE and the DAYS of each number, and the
+    library's files of each day, HELD."""
+    numbers: dict[datetime.date, tuple[str, ...]]
+    title: dict[str, str]
+    days: dict[str, tuple[datetime.date, ...]]
+    held: dict[datetime.date, tuple[HeldFile, ...]]
+
+    @staticmethod
+    def of(reply: SeriesReply) -> _Lookup:
+        numbers: dict[datetime.date, set[str]] = {}
+        days: dict[str, set[datetime.date]] = {}
+        held: dict[datetime.date, list[HeldFile]] = {}
+        for entry in reply.guide:
+            on = days.setdefault(entry.episode, set())
+            if entry.day is not None:
+                on.add(entry.day)
+                numbers.setdefault(entry.day, set()).add(entry.episode)
+        for file in reply.held:
+            for day in file.days:
+                held.setdefault(day, []).append(file)
+        return _Lookup({day: tuple(sorted(there, key=_season_episode)) for day, there in numbers.items()},
+                       {entry.episode: entry.title for entry in reply.guide},
+                       {number: tuple(sorted(on)) for number, on in days.items()},
+                       {day: tuple(files) for day, files in held.items()})
+
+    def refuses(self, typed: Sequence[str]) -> str:
+        """Why the episodes TYPED are no one broadcast of the guide; "" when they are one."""
+        lacking = next((number for number in typed if number not in self.title), None)
+        if lacking is not None:
+            return f"the guide has no {lacking}"
+        on = sorted((day, number) for number in typed for day in self.days[number])
+        if on and on[0][0] != on[-1][0]:
+            return f"the guide has {on[0][1]} on {on[0][0]} and {on[-1][1]} on {on[-1][0]}"
+        return ""
+
+    def episodes(self, day: datetime.date, seconds: int) -> tuple[tuple[str, ...], str]:
+        """The numbers of a recording of DAY that runs SECONDS, or none and
+        why. A day with two that follow each other gives both to one long
+        enough for both; a shorter one can be either."""
+        there = self.numbers.get(day, ())
+        if not there:
+            return (), "the guide has no such day"
+        if len(there) == 1:
+            return there, ""
+        (season, first), second = map(_season_episode, there[:2])
+        if len(there) == 2 and second == (season, first + 1) and seconds >= _LONG_SECONDS:
+            return there, ""
+        return (), f"the guide has {in_words(there, 'and')} that day"
+
+    def folge(self, episodes: Sequence[str]) -> tuple[str, ...]:
+        """The titles of EPISODES when each is a running number, else none."""
+        titles = tuple(self.title[number] for number in episodes)
+        return titles if all(re.match(r"folge\s+\S", title, re.IGNORECASE) for title in titles) else ()
+
+    def library(self, day: datetime.date, episodes: Sequence[str]) -> tuple[tuple[HeldFile, ...], str]:
+        """The files for which the library has the broadcast of DAY with the
+        numbers EPISODES, none known being any of that day, and what the note
+        says of them. A file stands for its own numbers; one whose numbers are
+        none of the guide's for that day, or not known, for all of them."""
+        that_day, listed = self.held.get(day, ()), {*self.numbers.get(day, ()), *episodes}
+        whole = [file for file in that_day if not episodes or not listed.intersection(file.episodes)]
+        part = [file for file in that_day if set(episodes).intersection(file.episodes)]
+        there = [number for number in episodes if any(number in file.episodes for file in part)]
+        if episodes and len(there) == len(episodes):
+            return tuple(part), ""
+        if whole:
+            return tuple(file for file in that_day if file in part or file in whole), "the library has that day"
+        return (), f"the library has {in_words(there, 'and')} only" if there else ""
+
+
+@dataclasses.dataclass(frozen=True)
+class _Said:
+    """What a menu and the user's answer say together of a recording: its show
+    SERIES, its DAY and the EPISODES as typed, with NOTES on what does not
+    agree. UNREADABLE is why the answer counts for nothing."""
+    series: str | None
+    day: datetime.date | None
+    episodes: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+    omit: bool = False
+    unreadable: str = ""
+
+    @staticmethod
+    def of(name: Name, written: datetime.date | None, answer: Answer | None, series: Mapping[str, Series],
+           lookups: Mapping[str, _Lookup]) -> _Said:
+        """NAME is the menu's, on a disc WRITTEN that day, None when it does
+        not tell; ANSWER the user's, whose show is a key of SERIES. LOOKUPS
+        are the shows' by their names."""
+        day, wrong = name.date(), name.conflict
+        if day is None and name.day_month is not None and written is not None and not wrong:
+            day = _nearest(*name.day_month, written)
+            wrong = _wrong_weekday(name.weekday, day) if day is not None else ""
+        by_menu = _Said(name.series, None if wrong else day, notes=(wrong,) if wrong else ())
+        if answer is None or answer.unreadable:
+            return dataclasses.replace(by_menu, unreadable=answer.unreadable if answer is not None else "")
+        show = by_menu.series if answer.series is None else series[answer.series].name
+        lookup = lookups.get(show or "")
+        day = answer.day or by_menu.day
+        if answer.episodes:
+            refused = f"the menu names no show for {answer.episodes[0]}" if show is None else ""
+            refused = refused or (lookup.refuses(answer.episodes) if lookup is not None else "")
+            if refused:
+                return dataclasses.replace(by_menu, unreadable=refused)
+            if lookup is None:
+                day = None   # the menu's may be another
+            else:
+                day = next((its for number in answer.episodes for its in lookup.days[number]), day)
+        changed = [str(menus) for menus, now in ((by_menu.series, show), (by_menu.day, day))
+                   if menus is not None and now is not None and menus != now]
+        notes = (f"the menu says {', '.join(changed)}",) if changed else ()
+        return _Said(show, day, answer.episodes, notes if day is not None else (*notes, *by_menu.notes), answer.omit)
+
+
+def _proposal_note(proposal: Proposal) -> str:
+    """What PROPOSAL says beside its one day, or instead of it."""
+    if proposal.day() is not None:
+        return f"proposed: {proposal.evidence}"
+    lacking = ["a day the guide lacks"] if proposal.or_none else []
+    return in_words([*proposal.days, *lacking], "or") if proposal.days else proposal.evidence
+
+
+def _files_named(files: Iterable[HeldFile], form: str) -> dict[str, tuple[HeldFile, ...]]:
+    """By recording, those of FILES whose path holds its name by FORM, in brackets: `[D-209.2]`."""
+    named: dict[str, tuple[HeldFile, ...]] = {}
+    for file in files:
+        for recording in {recording_named(form, word) for word in re.findall(r"\[([^][]+)\]", file.path)}:
+            if recording is not None:
+                named[recording] = (*named.get(recording, ()), file)
+    return named
+
+
+def settle(discs: Mapping[int, Disc], answers: Answers, replies: Mapping[str, SeriesReply],
+           series: Mapping[str, Series], form: str, min_minutes: float) -> tuple[Row, ...]:
+    """What each recording on DISCS is that runs MIN_MINUTES or longer, by disc
+    and title, named by FORM: its menu's word, changed by the user's ANSWERS,
+    with the numbers, the library's files and the proposed days that the
+    lookups' REPLIES give, by the shows' names. SERIES are the shows by their
+    keys, as in ANSWERS. The same sources give the same rows."""
+    lookups = {show: _Lookup.of(reply) for show, reply in replies.items() if not reply.failed}
+    named = _files_named((file for reply in replies.values() for file in reply.held), form)
+    rows: list[Row] = []
+    of_show: dict[str, list[Recording]] = {}
+    of_day: dict[tuple[str, datetime.date], list[str]] = {}
+    for disc in sorted(discs.values(), key=lambda disc: disc.number):
+        menu = disc.menu or Menu("", ())
+        about: list[str] = []
+        if disc.path is None:
+            about.append("copy not there")
+        if disc.menu is None:
+            about.append("its menu could not be read")
+        if menu.disc(disc.number) not in (None, disc.number):
+            about.append(f"the menu says disc {menu.disc(disc.number)}")
+        for title, seconds in sorted(disc.titles):
+            if seconds < min_minutes * 60:
+                continue
+            recording = recording_tag(form, disc.number, title)
+            name = parse_name(menu.name(title), series.values(), disc.written)
+            said = _Said.of(name, disc.written, answers.by_recording.get(recording), series, lookups)
+            notes = [*about, *said.notes]
+            episodes: tuple[str, ...] = ()
+            folge: tuple[str, ...] = ()
+            library = named.get(recording, ())
+            lookup = lookups.get(said.series or "")
+            if lookup is not None:
+                episodes = said.episodes
+                if said.day is not None and not episodes:
+                    episodes, note = lookup.episodes(said.day, seconds)
+                    notes.append(note)
+                folge = lookup.folge(episodes)
+                if said.day is not None and not library:
+                    library, note = lookup.library(said.day, episodes)
+                    notes.append(note)
+            elif said.series is not None:
+                library = ()
+                notes.append("library not asked")
+            if said.series is not None:
+                of_show.setdefault(said.series, []).append(
+                    Recording(disc.number, title, seconds, name, disc.written, said.day))
+                if said.day is not None:
+                    of_day.setdefault((said.series, said.day), []).append(recording)
+            rows.append(Row(recording, disc.number, title, seconds, disc.reference, disc.path, said.series, said.day,
+                            None, episodes, folge, library, lookup is not None, name.text,
+                            "; ".join(filter(None, notes)), said.omit, said.unreadable))
+    proposals = {(p.disc, p.title): p for show, recorded in of_show.items() if show in lookups for p in align(
+        recorded, [(entry.day, entry.title) for entry in replies[show].guide if entry.day is not None])}
+
+    def finished(row: Row) -> Row:
+        """ROW with what the others tell of it."""
+        notes, proposed = [row.note], None
+        if row.series is not None and row.day is not None:
+            others = [other for other in of_day[row.series, row.day] if other != row.recording]
+            notes += [f"same day: {', '.join(others)}"] if others else []
+        proposal = proposals.get((row.disc, row.title))
+        if proposal is not None and not (row.episodes or row.omit or row.unreadable):
+            proposed = proposal.day()
+            notes.append(_proposal_note(proposal))
+        return dataclasses.replace(row, proposed=proposed, note="; ".join(filter(None, notes)))
+
+    return tuple(map(finished, rows))
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -24715,6 +24955,238 @@ class TestKnownEpisodes(unittest.TestCase):
                 with self.assertRaises(Stopped), contextlib.redirect_stderr(said):
                     known_episodes(command, "Quiz Night")
                 self.assertIn(why, " ".join(said.getvalue().split()))
+
+
+class TestSettle(unittest.TestCase):
+    """settle: what each recording is, from its menu, the user's answers, and the shows' guides and library files."""
+
+    FORM: Final = "D-{{disc}}.{{title}}"
+    SERIES: Final = {"quiz-night": Series("Quiz Night", ("Mo-Quiz",)), "cooking": Series("Cooking Duel")}
+    # an episode every Monday from 2018-01-08; 2018-02-12 has two in a row; older days of every other kind
+    GUIDE: Final = """
+        2012-06-04 S03E20 Folge 20 | 2012-06-04 S03E22 Folge 22 | 2013-09-02 S03E40 Folge 40 | 2013-09-02 S04E01 Folge 41
+        2014-04-21 S05E53 Folge 53 | 2014-04-21 S05E54 Folge 54 | 2014-04-21 S05E55 Folge 55
+        2015-06-01 S06E100 Folge 100 | 2015-06-01 S06E99 Folge 99
+        2018-01-08 S07E01 Folge 701 | 2018-01-15 S07E02 Folge 702 | 2018-01-22 S07E03 Folge 703
+        2018-01-29 S07E04 Folge 704 | 2018-02-05 S07E05 The Winter Special
+        2018-02-12 S07E06 Folge 706a | 2018-02-12 S07E07 Folge 706b | 2018-02-19 S07E08 Folge 708
+        - S00E01 The Pilot"""
+
+    @staticmethod
+    def day(iso: str) -> datetime.date:
+        return datetime.date.fromisoformat(iso)
+
+    def reply(self, *held: tuple[str, str, str]) -> SeriesReply:
+        """The guide above, and the library's files HELD: path, day and episodes, "" for unknown."""
+        entries = [entry.split(None, 2) for line in self.GUIDE.splitlines() for entry in line.split("|") if entry.strip()]
+        return SeriesReply("", "complete", tuple(Entry(None if day == "-" else self.day(day), number, title.strip())
+                                                 for day, number, title in entries),
+                           tuple(HeldFile(path, (self.day(day),) if day else (), tuple(numbers.split()))
+                                 for path, day, numbers in held))
+
+    def settle(self, *menu: str | tuple[str, int], answers: str = "", held: Sequence[tuple[str, str, str]] = (),
+               written: str = "", bar: str = "0001 Quiz-243", replies: Mapping[str, SeriesReply] | None = None,
+               ) -> dict[str, Row]:
+        """The rows of a disc 243 whose menu has the names MENU, each a title of 45 minutes or of its own seconds."""
+        titles = [entry if isinstance(entry, tuple) else (entry, 2700) for entry in menu]
+        disc = Disc(243, Path("/copies/243/VIDEO_TS"), "3f9a21", self.day(written) if written else None,
+                    tuple((i, seconds) for i, (_, seconds) in enumerate(titles, 1)),
+                    Menu(bar, tuple(MenuCell(i, text) for i, (text, _) in enumerate(titles, 1))))
+        return self.rows({243: disc}, answers, {"Quiz Night": self.reply(*held)} if replies is None else replies)
+
+    def rows(self, discs: Mapping[int, Disc], answers: str, replies: Mapping[str, SeriesReply]) -> dict[str, Row]:
+        got = settle(discs, read_answers(answers, self.FORM, self.SERIES), replies, self.SERIES, self.FORM, 2)
+        return {row.recording: row for row in got}
+
+    def one(self, menu: str, seconds: int = 2700, answer: str = "", held: Sequence[tuple[str, str, str]] = ()) -> Row:
+        """The row of a recording alone on its disc."""
+        return self.settle((menu, seconds), answers=f"D-243.1 {answer}\n", held=held)["D-243.1"]
+
+    def test_a_dated_recording_has_its_day_and_its_number(self) -> None:
+        self.assertEqual(self.one("Mo-Quiz 22.1.18", 2567), Row(
+            "D-243.1", 243, 1, 2567, "3f9a21", Path("/copies/243/VIDEO_TS"), "Quiz Night", self.day("2018-01-22"), None,
+            ("S07E03",), ("Folge 703",), (), True, "Mo-Quiz 22.1.18", "", False, ""))
+        special = self.one("Quiz Night 5.2.18")
+        self.assertEqual((special.episodes, special.folge), (("S07E05",), ()), "a title that is no running number")
+
+    def test_a_day_of_two_in_a_row_gives_both_to_eighty_minutes_and_none_to_less(self) -> None:
+        both, neither = ("S07E06", "S07E07"), "the guide has S07E06 and S07E07 that day"
+        for seconds, answer, episodes, note in ((5093, "", both, ""), (4800, "", both, ""), (4799, "", (), neither),
+                                                (4799, "S07E07", ("S07E07",), ""), (5093, "S07E07", ("S07E07",), "")):
+            with self.subTest(seconds=seconds, answer=answer):
+                row = self.one("Quiz Night 12.2.18", seconds, answer)
+                self.assertEqual((row.day, row.episodes, row.note), (self.day("2018-02-12"), episodes, note))
+        self.assertEqual(self.one("Quiz Night 12.2.18", 5093).folge, ("Folge 706a", "Folge 706b"))
+
+    def test_a_day_with_any_other_entries_gives_no_number(self) -> None:
+        for menu, note in (("4.6.12", "the guide has S03E20 and S03E22 that day"),
+                           ("2.9.13", "the guide has S03E40 and S04E01 that day"),
+                           ("21.4.14", "the guide has S05E53, S05E54 and S05E55 that day"),
+                           ("23.1.18", "the guide has no such day"), ("4.1.71", "the guide has no such day")):
+            with self.subTest(menu=menu):
+                row = self.one(f"Quiz Night {menu}", 5400)
+                self.assertIsNotNone(row.day)
+                self.assertEqual((row.episodes, row.folge, row.note), ((), (), note))
+        self.assertEqual(self.one("Quiz Night 1.6.15", 5400).episodes, ("S06E99", "S06E100"), "in the show's order")
+
+    def test_the_library_has_a_double_only_with_both_halves(self) -> None:
+        first = ("/library/s07/S07E06 - Quiz.mp4", "2018-02-12", "S07E06")
+        for seconds, answer, there, note in ((5093, "", 0, "the library has S07E06 only"), (2700, "S07E06", 1, ""),
+                                             (2700, "S07E07", 0, "")):
+            with self.subTest(answer=answer):
+                row = self.one("Quiz Night 12.2.18", seconds, answer, [first])
+                self.assertEqual((len(row.library), row.note), (there, note))
+        second = ("/library/s07/S07E07 - Quiz.mp4", "2018-02-12", "S07E07")
+        other = ("/library/s07/S07E08 - Quiz.mp4", "2018-02-19", "S07E08")
+        for held in ([first, second, other], [("/library/both.mp4", "2018-02-12", "S07E06 S07E07"), other]):
+            self.assertEqual([file.path for file in self.one("Quiz Night 12.2.18", 5093, held=held).library],
+                             [path for path, day, _ in held if day == "2018-02-12"])
+
+    def test_a_file_the_guide_does_not_number_so_stands_for_its_whole_day(self) -> None:
+        for numbers in ("S26E466", "S00E41", ""):
+            for seconds, answer in ((5093, ""), (2700, "S07E07")):
+                with self.subTest(numbers=numbers, seconds=seconds):
+                    row = self.one("Quiz Night 12.2.18", seconds, answer, [("/library/x.mkv", "2018-02-12", numbers)])
+                    self.assertEqual((len(row.library), row.note), (1, "the library has that day"))
+        self.assertEqual(self.one("Quiz Night 12.2.18", held=[("/library/x.mkv", "2018-02-19", "S26E466")]).library, ())
+
+    def test_a_recording_without_a_number_is_there_with_any_file_of_its_day(self) -> None:
+        row = self.one("Quiz Night 12.2.18", 2700, held=[("/library/a.mkv", "2018-02-12", "S07E06")])
+        self.assertEqual((row.episodes, len(row.library), row.note),
+                         ((), 1, "the guide has S07E06 and S07E07 that day; the library has that day"))
+        row = self.one("Quiz Night 23.1.18", 2700, held=[("/library/a.mkv", "2018-01-23", "S00E09")])
+        self.assertEqual((len(row.library), row.note), (1, "the guide has no such day; the library has that day"))
+
+    def test_a_file_with_the_recordings_name_is_its_own_in_any_show(self) -> None:
+        mine = ("/library/cooking/S26E552 - [D-243.1] Folge 9 [vu@2026-06-08].mkv", "", "S26E552")
+        others = [("/library/a [D-24.1].mkv", "", ""), ("/library/b [D-243.11].mkv", "", ""),
+                  ("/library/c [D-243].mkv", "", ""), ("/library/D-243.1.mkv", "", "")]
+        replies = {"Quiz Night": self.reply(*others), "Cooking Duel": self.reply(mine)}
+        for menu, asked in (("Quiz Night 22.1.18", True), ("Quiz Night", True), ("Evening News", False)):
+            with self.subTest(menu=menu):
+                row = self.settle(menu, replies=replies)["D-243.1"]
+                self.assertEqual(([file.path for file in row.library], row.asked), ([mine[0]], asked))
+        self.assertEqual(self.settle("Quiz Night", replies={"Quiz Night": self.reply(*others)})["D-243.1"].library, ())
+
+    def test_two_recordings_of_one_day_name_each_other(self) -> None:
+        rows = self.settle("Quiz Night 29.1.18", "Quiz Night 29.1.18", "Quiz Night 22.1.18", "News 29.1.18",
+                           "News 29.1.18", "Quiz Night", "Quiz Night", answers="D-243.6 omit\nD-243.7 omit\n")
+        self.assertEqual([row.note for row in rows.values()], ["same day: D-243.2", "same day: D-243.1", *[""] * 5])
+        discs = {n: Disc(n, Path(f"/copies/{n}"), "3f9a21", None, ((1, 2700),),
+                         Menu("", (MenuCell(1, "Quiz Night 29.1.18"),))) for n in (268, 269, 270)}
+        rows = self.rows(discs, "", {"Quiz Night": self.reply()})
+        self.assertEqual([row.note for row in rows.values()], [
+            "same day: D-269.1, D-270.1", "same day: D-268.1, D-270.1", "same day: D-268.1, D-269.1"])
+
+    def test_an_answered_show_goes_with_the_menus_day(self) -> None:
+        for answer, series, episodes in (("", None, ()), ("quiz-night", "Quiz Night", ("S07E03",)),
+                                         ("omit", None, ())):
+            with self.subTest(answer=answer):
+                row = self.one("Evening 22.1.18", answer=answer)
+                self.assertEqual((row.series, row.day, row.episodes, row.asked, row.omit, row.note),
+                                 (series, self.day("2018-01-22"), episodes, series is not None, answer == "omit", ""))
+
+    def test_a_note_says_what_an_answer_changed_and_only_that(self) -> None:
+        for menu, answer, note in (
+                ("Quiz Night 22.1.18", "29.1.18", "the menu says 2018-01-22"), ("Quiz Night 22.1.18", "22.1.18", ""),
+                ("Quiz Night 22.1.18", "S07E04", "the menu says 2018-01-22"), ("Quiz Night 22.1.18", "S07E03", ""),
+                ("Cooking Duel 22.1.18", "quiz-night", "the menu says Cooking Duel"),
+                ("Cooking Duel 22.1.18", "quiz-night 29.1.18", "the menu says Cooking Duel, 2018-01-22"),
+                ("Evening", "quiz-night 29.1.18", ""), ("Di Quiz Night 22.1.18", "29.1.18", "")):
+            with self.subTest(menu=menu, answer=answer):
+                row = self.one(menu, answer=answer)
+                self.assertEqual((row.series, row.note), ("Quiz Night", note))
+
+    def test_an_episode_typed_brings_its_day(self) -> None:
+        row = self.one("Quiz Night", answer="S07E06-E07")
+        self.assertEqual((row.day, row.episodes, row.note), (self.day("2018-02-12"), ("S07E06", "S07E07"), ""))
+        row = self.one("Quiz Night 23.1.18", answer="S00E01")   # the guide has no day for it
+        self.assertEqual((row.day, row.episodes, row.note), (self.day("2018-01-23"), ("S00E01",), ""))
+        row = self.one("Quiz Night", answer="S00E01")
+        self.assertEqual((row.day, row.episodes, row.proposed, row.note), (None, ("S00E01",), None, ""))
+
+    def test_an_answer_that_names_no_one_broadcast_counts_for_nothing(self) -> None:
+        for menu, answer, why in (
+                ("Quiz Night 22.1.18", "S03E99", "the guide has no S03E99"),
+                ("Quiz Night 22.1.18", "S07E07-E99", "the guide has no S07E09"),
+                ("Quiz Night 22.1.18", "S07E04-E06", "the guide has S07E04 on 2018-01-29 and S07E06 on 2018-02-12"),
+                ("Quiz Night 22.1.18", "23.1.", "a day needs its year, such as 23.1.17"),
+                ("Evening 22.1.18", "S07E04", "the menu names no show for S07E04"),
+                ("Evening 22.1.18", "quiz-night S03E99", "the guide has no S03E99")):
+            with self.subTest(answer=answer):
+                self.assertEqual(self.one(menu, answer=answer), dataclasses.replace(self.one(menu), unreadable=why))
+
+    def test_a_menu_that_contradicts_itself_gives_no_day_and_says_so(self) -> None:
+        for menu, written, note in (
+                ("Di Quiz Night 22.1.18", "", "Di is written, 2018-01-22 was a Mo; no day of the guide fits"),
+                ("Di Quiz Night 22.1.", "2018-02-01", "Di is written, 2018-01-22 was a Mo; no day of the guide fits"),
+                ("Quiz Night 22.1.17", "2018-02-01", "2017-01-22 is written, the disc is of 2018-02-01; no day of the "
+                                                     "guide fits")):
+            with self.subTest(menu=menu):
+                for answer in ("", "D-243.1 quiz-night\n"):   # the show alone settles no day
+                    row = self.settle(menu, written=written, answers=answer)["D-243.1"]
+                    self.assertEqual((row.day, row.proposed, row.episodes, row.note), (None, None, (), note))
+
+    def test_a_day_without_its_year_is_the_one_nearest_to_the_discs(self) -> None:
+        for written, day in (("2018-02-01", "2018-01-22"), ("2017-12-20", "2018-01-22"), ("2019-01-03", "2019-01-22")):
+            with self.subTest(written=written):
+                self.assertEqual(self.settle("Quiz Night 22.1.", written=written)["D-243.1"].day, self.day(day))
+        row = self.settle("Quiz Night 22.1.")["D-243.1"]
+        self.assertEqual((row.day, row.proposed), (None, self.day("2018-01-22")), "the only one of the guide")
+
+    def test_what_the_order_leaves_is_proposed_or_noted(self) -> None:
+        dated = ("Quiz Night 8.1.18", "Quiz Night", "Quiz Night 22.1.18")
+        row = self.settle(*dated)["D-243.2"]
+        self.assertEqual((row.day, row.proposed, row.episodes, row.note), (
+            None, self.day("2018-01-15"), (), "proposed: after 2018-01-08 (243/01), before 2018-01-22 (243/03), 45 min"))
+        rows = self.settle("Quiz Night 8.1.18", "Quiz Night", "Quiz Night 29.1.18", "Quiz Night")
+        self.assertEqual((rows["D-243.2"].proposed, rows["D-243.2"].note), (None, "2018-01-15 or 2018-01-22"))
+        row = self.settle(("Quiz Night", 5400), written="2014-05-01")["D-243.1"]
+        self.assertEqual((row.proposed, row.note), (self.day("2014-04-21"), "proposed: disc of 2014-05-01, 90 min"))
+        self.assertTrue(rows["D-243.4"].note.startswith("only the order speaks for "), rows["D-243.4"].note)
+        rows = self.settle("Quiz Night 15.1.18", "Quiz Night", "Quiz Night 18.1.18")
+        self.assertEqual((rows["D-243.2"].proposed, rows["D-243.2"].note),
+                         (None, "2018-01-15 or a day the guide lacks"))
+
+    def test_an_answer_that_settles_or_cannot_be_read_leaves_nothing_to_propose(self) -> None:
+        menu = ("Quiz Night 8.1.18", "Quiz Night", "Quiz Night 22.1.18")
+        for answer, day, note in (("omit", None, ""), ("16.1.", None, ""), ("S00E01", None, ""),
+                                  ("16.1.18", "2018-01-16", "the guide has no such day")):
+            with self.subTest(answer=answer):
+                row = self.settle(*menu, answers=f"D-243.2 {answer}\n")["D-243.2"]
+                self.assertEqual((row.day, row.proposed, row.note), (self.day(day) if day else None, None, note))
+        self.assertIsNotNone(self.settle(*menu, answers="D-243.2 quiz-night\n")["D-243.2"].proposed, "the show alone")
+
+    def test_an_answered_day_orders_its_neighbours(self) -> None:
+        rows = self.settle("Quiz Night", "Quiz Night", "Quiz Night 22.1.18", answers="D-243.1 8.1.18\n")
+        self.assertEqual(rows["D-243.2"].proposed, self.day("2018-01-15"))
+
+    def test_a_show_that_could_not_be_looked_up(self) -> None:
+        held = ("/library/a [D-243.1].mkv", "", "")
+        replies = {"Quiz Night": SeriesReply("lookup ended with 1"), "Cooking Duel": self.reply(held)}
+        for given in (replies, {"Cooking Duel": self.reply(held)}):
+            rows = self.settle("Quiz Night 22.1.18", "Quiz Night", ("Quiz Night 12.2.18", 2700), replies=given,
+                               answers="D-243.3 S07E07\n")
+            self.assertEqual([(row.day, row.proposed, row.episodes, row.folge, row.library, row.asked, row.note)
+                              for row in rows.values()],
+                             [(day, None, (), (), (), False, "library not asked")
+                              for day in (self.day("2018-01-22"), None, None)])
+
+    def test_what_is_the_discs_stands_with_each_of_its_recordings(self) -> None:
+        rows = self.settle("Quiz Night 22.1.18", "Evening", bar="0001 Quiz-244")
+        self.assertEqual([row.note for row in rows.values()], ["the menu says disc 244"] * 2)
+        gone = Disc(244, None, "00ab12", None, ((1, 2700),), None)
+        row = self.rows({244: gone}, "D-244.1 quiz-night 22.1.18\n", {"Quiz Night": self.reply()})["D-244.1"]
+        self.assertEqual((row.video_ts, row.reference, row.menu, row.episodes, row.note),
+                         (None, "00ab12", "", ("S07E03",), "copy not there; its menu could not be read"))
+
+    def test_the_rows_are_in_order_without_the_clips_and_always_the_same(self) -> None:
+        discs = {n: Disc(n, Path(f"/copies/{n}"), "3f9a21", None, ((10, 120), (2, 119), (1, 7200)), Menu("", ()))
+                 for n in (1000, 9, 243)}
+        replies = {"Quiz Night": self.reply(), "Cooking Duel": self.reply()}
+        got = self.rows(discs, "D-9999.1 omit\n", replies)
+        self.assertEqual(list(got), ["D-009.1", "D-009.10", "D-243.1", "D-243.10", "D-1000.1", "D-1000.10"])
+        self.assertEqual(self.rows(dict(sorted(discs.items())), "", dict(reversed(replies.items()))), got)
 
 
 class TestErrCodes(unittest.TestCase):

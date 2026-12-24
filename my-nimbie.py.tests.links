@@ -225,3 +225,23 @@ known_episodes	TestKnownEpisodes.test_the_show_is_one_argument_and_no_shell_read
 known_episodes	TestKnownEpisodes.test_a_command_that_cannot_be_one_stops_naming_its_key	a quote not closed, `{{show}}`
 _LOOKUP_SECONDS	TestKnownEpisodes.test_no_command_and_one_that_does_not_run_or_end_are_failed	a lookup that hangs
 expand_vars	TestKnownEpisodes.test_a_command_that_cannot_be_one_stops_naming_its_key	`{{show}}` in a command, not in a folder's name
+settle	TestSettle.test_a_dated_recording_has_its_day_and_its_number	a menu with its day; a title that is no running number
+settle	TestSettle.test_a_day_without_its_year_is_the_one_nearest_to_the_discs	`22.1.` on discs of three years, and on one without a date
+settle	TestSettle.test_a_menu_that_contradicts_itself_gives_no_day_and_says_so	the wrong weekday, with and without the year; a year far from the disc's
+settle	TestSettle.test_an_answered_show_goes_with_the_menus_day	a menu with the day alone
+settle	TestSettle.test_a_note_says_what_an_answer_changed_and_only_that	an answer that says what the menu says
+settle	TestSettle.test_two_recordings_of_one_day_name_each_other	on one disc and on three; the same day of another show, and no day
+settle	TestSettle.test_an_answer_that_settles_or_cannot_be_read_leaves_nothing_to_propose	`omit`, `16.1.`, an episode without a day, a day the guide lacks
+settle	TestSettle.test_what_the_order_leaves_is_proposed_or_noted	one day, two, one or none, and nothing but the order
+settle	TestSettle.test_an_answered_day_orders_its_neighbours	a day typed for the recording before
+settle	TestSettle.test_a_show_that_could_not_be_looked_up	a failed reply and none, with a file of the recording's name elsewhere
+settle	TestSettle.test_what_is_the_discs_stands_with_each_of_its_recordings	a menu with another disc's number; a copy that is gone, its menu never read
+settle	TestSettle.test_the_rows_are_in_order_without_the_clips_and_always_the_same	a title one second under `min_minutes`; discs and replies in another order
+_Lookup	TestSettle.test_a_day_of_two_in_a_row_gives_both_to_eighty_minutes_and_none_to_less	4799 and 4800 seconds; one of the two typed
+_Lookup	TestSettle.test_a_day_with_any_other_entries_gives_no_number	a gap, the change of a season, three, none, S06E99 with S06E100
+_Lookup	TestSettle.test_the_library_has_a_double_only_with_both_halves	one half, both in two files, both in one
+_Lookup	TestSettle.test_a_file_the_guide_does_not_number_so_stands_for_its_whole_day	another number, a special's, none
+_Lookup	TestSettle.test_a_recording_without_a_number_is_there_with_any_file_of_its_day	a short recording of a day with two; a day the guide lacks
+_Lookup	TestSettle.test_an_episode_typed_brings_its_day	a range on one day; an episode without a day in the guide
+_Lookup	TestSettle.test_an_answer_that_names_no_one_broadcast_counts_for_nothing	an episode the guide lacks, a range over two days, no show to look in
+_files_named	TestSettle.test_a_file_with_the_recordings_name_is_its_own_in_any_show	D-24.1, D-243.11, D-243 and a name without brackets
