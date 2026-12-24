@@ -522,9 +522,11 @@ answers.
 `--dry` reads and says the same and writes nothing. `-V` also names each recording on the
 screen. Two runs at once are refused.
 
-**Exit status.** 0: done, also when there was nothing to do; copies that are not usable are
-only named. 1: an answer or a menu could not be read, a show could not be looked up, or
-something could not be written; the rest was done. 2: usage. 130: interrupted.
+**Exit status.** 0: done; copies that are not usable are only named. 1 with an `ERROR`:
+it stopped there. When the config is refused, `answers.tsv` is gone or cannot be read, or
+another run is active, the lists stay as they were. 1 without one: an answer, a menu or a
+show's guide could not be read, or a list is not `catalog`'s to write; the rest was done.
+2: usage. 130: interrupted.
 
 ---
 
