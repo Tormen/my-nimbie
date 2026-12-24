@@ -488,7 +488,7 @@ and no run writes into it again. A line is a recording, by its name, and what is
     D-042.3  Quiz Night              the show
     D-042.4  Quiz Night 23.1.17      both
     D-042.5  S03E07-E08              the episode, when a day has several
-    D-042.6  omit                    never encode it
+    D-042.6  omit                    never encode it, such as a second copy of another one
 
 A proposal is a guess, and `note` says what speaks for it: of 25 days proposed for
 recordings whose day was known, 1 was wrong. Compare it with what you know of the
@@ -506,9 +506,9 @@ that follow each other in one season gives a double, `S03E07-E08`, when the reco
 80 minutes or more. A shorter one, or a day with other entries, gets no number until you
 type its episode. A recording without a day, or with a day the guide does not have, has no
 number either. While a show's guide has gaps, no day is proposed, as any day may be one it
-lacks, and the note names the days it has; an episode you type is taken as typed, and the
-note says that it is not checked. Without `get_episode_infos` the lists are made without
-numbers.
+lacks, and the note names the days it has; an episode you type that it lacks is taken as
+typed, and the note says that it is not checked. Without `get_episode_infos` the lists are
+made without numbers.
 
 **Shows.** A show is known when it has a line in `[series]`: the name of its list, in small
 letters, then its name as the library has it, then the other words menus use for it; the
@@ -534,8 +534,9 @@ the same what the library has or may have. A recording without a day can only be
 there by its name, and a file of the library that has neither a day nor a number of the
 guide can be any recording: how many there are of both is said. A film in the library goes
 by its file's name: what is wrong there is corrected there, not in `answers.tsv`. While a
-line of `answers.tsv` names no recording of the lists, nothing is encoded: a mistyped
-number may have been your `omit`.
+line of `answers.tsv` that says `omit`, or cannot be read, names no recording of the lists,
+nothing is encoded: it may be meant for one that would be. A `#` in front keeps such a line
+for later.
 
 **Encoder interface.** `--ready` prints, and `--encode` passes on standard input, a table in
 UTF-8 with a tab between the columns and a header: `disc title length dir output`. `dir` is
@@ -554,7 +555,8 @@ your answers go by them: a form that begins with a letter and holds `{{disc}}` a
 answers.
 
 `--dry` reads and says the same, writes no list and starts no encoder. `-V` also names each
-recording on the screen. Two runs at once are refused.
+recording on the screen. While one run brings the lists up to date, another is refused;
+while an encoder is at work, so is a second one, but the lists can be made and `--ready` asked.
 
 **Exit status.** 0: done; copies that are not usable are only named. 1 with an `ERROR`:
 it stopped there. When the config is refused, `answers.tsv` is gone or cannot be read, or

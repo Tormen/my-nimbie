@@ -10774,9 +10774,11 @@ def read_discs(folder: Path, known: Mapping[int, Disc]) -> dict[int, Disc]:
         if before is not None and before.reference != disc.reference:
             gone = sorted({title for title, _ in before.titles}.difference(title for title, _ in disc.titles))
             about.append(f"{number} is another copy than before" + (f", without title {in_words(gone, 'and')}" if gone else ""))
-        moved = [old for old, its in known.items() if before is None and old not in copies and its.reference == disc.reference]
+        moved = [old for old, its in known.items() if its.reference == disc.reference and old not in copies
+                 and (before is None or before.reference != disc.reference)]
         if moved:
-            about.append(f"{number} is the copy that was {moved[0]}: an answer for {moved[0]} does not count for {number}")
+            about.append(f"{number} is the copy that was {moved[0]}: neither an answer for {moved[0]} nor its encoded "
+                         f"film counts for {number}")
     finished = sum(disc.path is not None for disc in discs.values())
     for line in (f"Reading {finished} finished {'copy' if finished == 1 else 'copies'} in {folder}", *about):
         _say(line)
@@ -11126,6 +11128,7 @@ class _Said:
         show = by_menu.series if answer.series is None else series[answer.series].name
         lookup = lookups.get(show or "")
         day = answer.day or by_menu.day
+        by_guide: datetime.date | None = None
         unchecked: list[str] = []
         if answer.episodes:
             refused = f"the menu names no show for {answer.episodes[0]}" if show is None else ""
@@ -11135,12 +11138,13 @@ class _Said:
             if lookup is None:
                 day = answer.day   # the menu's may be another
             else:
-                day = next((its for number in answer.episodes for its in lookup.days.get(number, ())), day)
+                by_guide = next((its for number in answer.episodes for its in lookup.days.get(number, ())), None)
+                day = by_guide or day
                 unchecked = lookup.lacks(answer.episodes)
         changed = [str(menus) for menus, now in ((by_menu.series, show), (by_menu.day, day))
                    if menus is not None and now is not None and menus != now]
         notes = [f"the menu says {', '.join(changed)}"] if changed else []
-        if day is None or not (answer.day or answer.episodes):
+        if day is None or not (answer.day or by_guide):   # else the menu's day counts no more, nor what is said of it
             notes += by_menu.notes
         if lookup is not None and unchecked:
             notes.append(f"the guide is {lookup.state}: {in_words(unchecked, 'and')} "
@@ -11515,11 +11519,12 @@ def _tell(what: str, why: str, way_on: str = "") -> None:
                      *wrap_kept(way_on, STOP_WIDTH, "  way on: ", " " * 10)]), file=sys.stderr)
 
 
-def _look_up(command: str, shows: Collection[Series], needed: str) -> dict[str, SeriesReply]:
+def _look_up(command: str, shows: Collection[Series], needed: str, form: str) -> dict[str, SeriesReply]:
     """What COMMAND says of each of SHOWS, by their names; it can take seconds
     for each, so that it is asked is said before. A show it says nothing of,
     and a guide with gaps, is said once. Without its reply nothing can be
-    encoded of the show NEEDED, "" for none."""
+    encoded of the show NEEDED, "" for none. FORM is how a file names its
+    recording."""
     if shows:
         _say(f"Asking for the {'guide' if len(shows) == 1 else 'guides'} of {len(shows)} "
              f"{'show' if len(shows) == 1 else 'shows'}")
@@ -11530,27 +11535,28 @@ def _look_up(command: str, shows: Collection[Series], needed: str) -> dict[str, 
         entries = len(reply.guide)
         if reply.failed and show.name == needed:
             _tell(f"{show.name}: nothing of it can be encoded now", reply.failed,
-                  "put that right and run the same command again; -F encodes without asking the library")
+                  "put that right and run the same command again; with -F it encodes all the same")
         elif reply.failed:
             failed.setdefault(reply.failed.replace(show.name, "<show>"), []).append(show.name)
         elif reply.state == "partial":
             _say(f"{show.name}: the guide is partial, with {entries} {'entry' if entries == 1 else 'entries'}: no day "
-                 f"is proposed, only a day it has gets a number, and an episode you type is not checked")
+                 f"is proposed, only a day it has gets a number, and an episode you type that it lacks is not checked")
         elif reply.state == "missing":
             _say(f"{show.name}: the guide is missing: no day gets a number, and an episode you type is not checked")
-        _tell_undated(show.name, reply)
+        _tell_undated(show.name, reply, form)
     for why, names in failed.items():
         _tell(f"{in_words(names, 'and')}: the lookup failed, so no numbers, and nothing is known of the library",
               why.replace("<show>", names[0]) if len(names) == 1 else why)
     return replies
 
 
-def _tell_undated(show: str, reply: SeriesReply) -> None:
+def _tell_undated(show: str, reply: SeriesReply, form: str) -> None:
     """Say how many of the library's files of SHOW no recording can be compared
-    with, as REPLY gives them neither a day nor a number of the guide; with -V
-    each by its name."""
+    with, as REPLY gives them neither a day nor a number of the guide, and their
+    names no recording by FORM; with -V each by its name."""
     numbers = {entry.episode for entry in reply.guide}
-    names = sorted(Path(file.path).name for file in reply.held if not file.days and numbers.isdisjoint(file.episodes))
+    names = sorted(Path(file.path).name for file in reply.held if not file.days and numbers.isdisjoint(file.episodes)
+                   and not _files_named([file], form))
     if names:
         one = len(names) == 1
         _say(f"{show}: {len(names)} {'file' if one else 'files'} of the library {'has' if one else 'have'} neither a day "
@@ -11563,8 +11569,9 @@ def _tell_undated(show: str, reply: SeriesReply) -> None:
 def _tell_answers(answers: Answers, rows: Iterable[Row], form: str) -> bool:
     """Name each of ANSWERS that does not count, by its line; whether there is one."""
     listed = {row.recording: row.unreadable for row in rows}
+    unlisted = "no list has such a recording: put the number right, or a # in front of the line to keep it for later"
     wrong = {recording: (answer.line, why) for recording, answer in answers.by_recording.items()
-             if (why := listed.get(recording, "no list has such a recording: correct the line, or delete it"))}
+             if (why := listed.get(recording, "; ".join(filter(None, (answer.unreadable, unlisted)))))}
     if answers.lost:
         lines = f"line {answers.lost[0]} does" if len(answers.lost) == 1 else f"lines {in_words(answers.lost, 'and')} do"
         _tell(f"{ANSWERS_FILE} {lines} not count",
@@ -11597,9 +11604,9 @@ def _tell_row(row: Row) -> None:
 class _Brought:
     """What a run brought up to date: the ROWS of all recordings, named by FORM,
     the LISTS that hold them, by name, and what each show's lookup said (REPLIES,
-    by the show's name). LOST are the lines of the answers file that name no
-    recording of the lists; WRONG is whether there is one, or another answer or
-    a menu could not be read, or a list not be written."""
+    by the show's name). LOST are the lines of the answers file that may say
+    omit of one of ROWS and name none; WRONG is whether an answer does not
+    count, a menu could not be read, or a list not be written."""
     form: str
     rows: tuple[Row, ...]
     lists: Mapping[str, Sequence[Row]]
@@ -11620,25 +11627,25 @@ def _bring_up_to_date(config: configparser.ConfigParser, folder: Path, series: M
     with (contextlib.nullcontext() if dry_run
           else _held_alone(folder, "lock", "another `my-nimbie catalog` is at work")):
         kept = read_discs_file(folder)
+        text = answers_text(folder / ANSWERS_FILE, kept is not None)
         if kept is not None and kept.recording_tag != form and (
-                kept.discs or read_answers(answers_text(folder / ANSWERS_FILE, True), kept.recording_tag,
-                                           series).by_recording):
+                kept.discs or read_answers(text, kept.recording_tag, series).by_recording):
             _say(f"The recordings here keep their names by `{kept.recording_tag}`, which {folder / DISCS_FILE} holds: "
                  f"the config's recording_tag = `{form}` is not used. Deleting that file changes them: then each answer "
                  f"has to name its recording anew, every disc is read again, and the rows of copies that are gone are "
                  f"lost")
             form = kept.recording_tag
-        text = answers_text(folder / ANSWERS_FILE, kept is not None)
         discs = read_discs(folder, kept.discs if kept else {})
         now = DiscsFile(form, discs)
         answers = read_answers(text, form, series)
-        replies = _look_up(command, series.values(), needed) if command else {}
+        replies = _look_up(command, series.values(), needed, form) if command else {}
         if series and not command:
             _say("No episode numbers and nothing of the library: [commands] get_episode_infos is not set")
         rows = settle(discs, answers, replies, series, form, min_minutes)
         wrong = _tell_answers(answers, rows, form)
         there = {row.recording for row in rows}
-        lost = (*answers.lost, *(its.line for name, its in answers.by_recording.items() if name not in there))
+        lost = sorted((*answers.lost, *(its.line for name, its in answers.by_recording.items()
+                                        if name not in there and (its.omit or its.unreadable))))
         if not dry_run:
             make_answers_file(folder)   # before DISCS_FILE, which says to the next run that there is one
             if now != kept:
@@ -11647,7 +11654,7 @@ def _bring_up_to_date(config: configparser.ConfigParser, folder: Path, series: M
         left = write_lists(folder, lists)
     unread = any(disc.path is not None and disc.menu is None for disc in discs.values())
     return _Brought(form, rows, {name: its for name, its in lists.items() if name not in left}, replies,
-                    lost, wrong or unread or bool(left))
+                    tuple(lost), wrong or unread or bool(left))
 
 
 def _show_named(series: Mapping[str, Series], word: str) -> Series:
@@ -11747,8 +11754,8 @@ def _to_encode_now(config: configparser.ConfigParser, folder: Path, series: Mapp
     brought = _bring_up_to_date(config, folder, series, min_minutes, "" if force else name)
     rows = _rows_named(brought, order.show, order.words)
     if brought.lost:
-        _say(f"Nothing is encoded while a line of {ANSWERS_FILE} names no recording of the lists: it may say omit of "
-             f"one that would be encoded")
+        lines = f"line {brought.lost[0]}" if len(brought.lost) == 1 else f"lines {in_words(brought.lost, 'and')}"
+        _say(f"Nothing is encoded, as {lines} of {ANSWERS_FILE} may say omit of a recording that would be")
         return "", 0, 1
     try:
         there = os.listdir(order.encoded)
@@ -25725,9 +25732,13 @@ class TestReadDiscs(_CopiesTest):
         before, _ = self.read()
         (self.folder / "469 - DVD").rename(self.folder / "468 - DVD")
         discs, said = self.read(before)
-        self.assertEqual(said, ["468 is the copy that was 469: an answer for 469 does not count for 468"])
+        stay = "468 is the copy that was 469: neither an answer for 469 nor its encoded film counts for 468"
+        self.assertEqual(" ".join(said).split(), stay.split())
         self.assertEqual((discs[468].reference, discs[469].path), (before[469].reference, None))
         self.assertEqual(self.read(discs)[1], [], "said once")
+        # and where an older copy 468 was read before
+        known = {**before, 468: dataclasses.replace(before[469], number=468, reference="0a1b2c", path=None)}
+        self.assertEqual(" ".join(self.read(known)[1]).split(), ["468", "is", "another", "copy", "than", "before", *stay.split()])
 
     def test_a_refused_copy_leaves_what_was_known(self) -> None:
         self.copy("469 - DVD")
@@ -26289,6 +26300,13 @@ class TestSettle(unittest.TestCase):
                 got = row(cast(Literal["partial", "missing"], state), menu, answer)
                 self.assertEqual((got.unreadable, got.day, got.episodes, got.proposed, got.note),
                                  ("", self.day(day) if day else None, tuple(episodes.split()), None, note))
+        # an episode the guide lacks does not bear out the year that the menu's day was given
+        reply = {"Quiz Night": dataclasses.replace(self.reply(), state="partial")}
+        for answer, day, note in (
+                ("S07E99", "2018-01-23", f"the menu gives no year: 2018 is nearest to the disc's 2018-02-01; {partial}S07E99 "
+                                         f"is not checked"), ("S07E03", "2018-01-22", "the menu says 2018-01-23")):
+            got = self.settle("Quiz Night 23.1.", written="2018-02-01", answers=f"D-243.1 {answer}\n", replies=reply)["D-243.1"]
+            self.assertEqual((got.day, got.note), (self.day(day), note))
         self.assertEqual(row("partial", "Quiz Night", "S07E07-E09").unreadable,
                          "the guide has S07E07 on 2018-02-12 and S07E08 on 2018-02-19", "it shows two days")
         for number, there in (("S07E99", 1), ("S07E98", 1), ("S07E03", 0)):   # a file of a day the guide lacks
@@ -26843,8 +26861,8 @@ class TestCatalog(_CatalogTest):
             f"Reading 3 finished copies in {self.folder}", "Asking for the guide of 1 show",
             "answers.tsv lines 4 and 8 do not count why: an answer begins with its recording, such as D-042.2",
             "answers.tsv line 2 does not count, for D-244.1 why: the guide has no S99E01",
-            "answers.tsv line 3 does not count, for D-900.1 why: no list has such a recording: correct the line, or "
-            "delete it",
+            "answers.tsv line 3 does not count, for D-900.1 why: no list has such a recording: put the number right, or a # "
+            "in front of the line to keep it for later",
             "answers.tsv line 5 does not count, for D-245.1 why: lines 5 and 6 contradict each other")))
         self.assertEqual(self.cells("quiz-night.tsv")["D-243.1"]["episode"], "S07E03")
         self.answer("D-243.1 23.1.17\nx\n")
@@ -26899,7 +26917,7 @@ class TestCatalog(_CatalogTest):
         self.assertEqual(said, " ".join((
             f"Reading 2 finished copies in {self.folder}", "Asking for the guides of 4 shows",
             "Cooking Duel: the guide is partial, with 1 entry: no day is proposed, only a day it has gets a number, and "
-            "an episode you type is not checked",
+            "an episode you type that it lacks is not checked",
             "Garden Hour: the guide is missing: no day gets a number, and an episode you type is not checked",
             f"Chess TV: the lookup failed, so no numbers, and nothing is known of the library why: {self.s}/bin/guide "
             "ended with 1: no show is called 'Chess TV'")))
@@ -26927,6 +26945,10 @@ class TestCatalog(_CatalogTest):
         self.assertTrue(self.run_it()[2].endswith(f"{said}; the first is {year}"))
         with mock.patch(f"{__name__}.verbose", True):
             self.assertTrue(self.run_it()[2].endswith(f"{said} {year} {in_words_}"))
+        # a film that carries a recording's name is that recording, not one to be compared by hand
+        self.reply("Quiz Night", guide + "-\t-\t-\t/library/[D-243.1] 3fb47f.mkv\n" + end.format(3))
+        self.assertNotIn("counts as new", self.run_it()[2])
+        self.assertEqual(self.cells("quiz-night.tsv")["D-243.1"]["library"], "[D-243.1] 3fb47f.mkv")
 
     def test_without_a_lookup_the_lists_have_no_numbers(self) -> None:
         self.copy("243 - DVD", text="Quiz Night 23.1.17")
@@ -27190,12 +27212,12 @@ class TestCatalogEncode(_CatalogTest):
         self.assertEqual(self.run_it("--ready", "quiz-night")[1],
                          ["1 to encode, 2 held:", "  2 recordings  you said omit", undated])
         self.assertEqual(self.run_it("--ready", "quiz-night", "-F")[1],
-                         ["1 to encode, 2 held:", "  2 recordings  you said omit"], "with -F the library does not matter")
+                         ["1 to encode, 2 held:", "  2 recordings  you said omit"], "with -F the library is not needed")
         with mock.patch(f"{__name__}.verbose", True):
             out = self.run_it("--ready", "quiz-night")[1]
         self.assertEqual([line for line in out if not line.startswith("Config loaded")],
                          ["1 to encode, 2 held:", "  2 recordings  you said omit", "      D-243.1, D-244.1",
-                          "  D-245.1  0:45:00  no day  Quiz Night  2017-01-23 or a day the guide lacks", undated])
+                          "  D-245.1  0:45:00  no day  Quiz Night  2017-01-16 or 2017-01-23", undated])
 
     def test_a_recording_is_encoded_once(self) -> None:
         for disc in (243, 244):
@@ -27236,8 +27258,8 @@ class TestCatalogEncode(_CatalogTest):
             rc, out, said = self.run_it(form, "cooking")
             self.assertEqual((rc, out), (1, ["Nothing to encode, 1 held:", "  D-243.1  library not asked"]))
             self.assertIn(f"Cooking Duel: nothing of it can be encoded now why: {self.s}/bin/guide ended with 1: no show is "
-                          "called 'Cooking Duel' way on: put that right and run the same command again; -F encodes without "
-                          "asking the library", said)
+                          "called 'Cooking Duel' way on: put that right and run the same command again; with -F it encodes "
+                          "all the same", said)
         self.assertEqual(self.encodings(), [])
         rc, out, said = self.run_it("--ready", "cooking", "-F")
         self.assertEqual((rc, out[0]), (0, "1 to encode"))
@@ -27248,18 +27270,37 @@ class TestCatalogEncode(_CatalogTest):
         self.assertEqual(self.run_it("--ready", "cooking")[:2],
                          (1, ["Nothing to encode, 1 held:", "  D-243.1  library not asked"]))
 
-    def test_a_line_that_names_no_recording_holds_everything(self) -> None:
+    def test_a_line_that_may_be_the_omit_of_another_holds_everything(self) -> None:
         self.copy("243 - DVD", text="Quiz Night 23.1.17")
-        for typed in ("D-243,1 omit", "D-234.1 omit", "D-243.11 omit"):   # each was meant for D-243.1
+        for typed in ("D-243,1 omit", "D-234.1 omit", "D-243.11 omit", "D-234.1 omti"):   # each was meant for D-243.1
             self.answer(f"{typed}\n")
             for argv in (("--ready", "quiz-night"), ("--encode", "quiz-night", "-F")):
                 with self.subTest(typed=typed, argv=argv):
                     rc, out, said = self.run_it(*argv)
                     self.assertEqual((rc, out), (1, []))
                     self.assertIn("answers.tsv line 1 does not count", said)
-                    self.assertTrue(said.endswith("Nothing is encoded while a line of answers.tsv names no recording of "
-                                                  "the lists: it may say omit of one that would be encoded"), said)
+                    self.assertTrue(said.endswith("Nothing is encoded, as line 1 of answers.tsv may say omit of a recording "
+                                                  "that would be"), said)
                     self.assertEqual((self.table.getvalue(), self.encodings()), ("", []))
+        self.answer("D-234.1 omit\nmy notes\nD-243.11 23.1.17\n")
+        self.assertTrue(self.run_it("--ready", "quiz-night")[2].endswith("as lines 1 and 2 of answers.tsv may say omit of a "
+                                                                         "recording that would be"))
+
+    def test_a_day_for_a_copy_that_could_not_be_read_holds_nothing(self) -> None:
+        # disc 351's copy was unfinished when its day was typed: the line is kept for the day it is read
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        (self.folder / "351 - DVD").mkdir()
+        self.answer("D-351.2 14.5.18\n")
+        rc, out, said = self.run_it("--ready", "quiz-night")
+        self.assertEqual((rc, out), (1, ["1 to encode"]))
+        self.assertIn("Skipped 351", said)
+        self.assertTrue(said.endswith("answers.tsv line 1 does not count, for D-351.2 why: no list has such a recording: put "
+                                      "the number right, or a # in front of the line to keep it for later"), said)
+        # two lines for it that contradict each other may hold its omit: both are named
+        self.answer("D-351.2 14.5.18\nD-351.2 omit\n")
+        rc, out, said = self.run_it("--ready", "quiz-night")
+        self.assertEqual((rc, out), (1, []))
+        self.assertIn("for D-351.2 why: lines 1 and 2 contradict each other; no list has such a recording", said)
 
     def test_what_it_needs_is_checked_before_anything_is_read(self) -> None:
         self.copy("243 - DVD")
