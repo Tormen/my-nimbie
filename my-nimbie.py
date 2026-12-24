@@ -10276,8 +10276,9 @@ def align(rows: Iterable[Recording], days: Iterable[tuple[datetime.date, str]]) 
 
 
 # A form by which a recording is one word in a file, on a command line and in a file name: `{{disc}}` and
-# `{{title}}`, each once, something other than a digit between them; a dash in front would make it an option.
-_TAG_FORM: Final = re.compile(r"(?!-)[\w.-]*\{\{(disc|title)\}\}[\w.-]*[A-Z_.-][\w.-]*"
+# `{{title}}`, each once, something other than a digit between them. The letter in front keeps it a word in a
+# spreadsheet too, which takes 209.10 for a number and saves it as 209.1, another recording.
+_TAG_FORM: Final = re.compile(r"[A-Z][\w.-]*\{\{(disc|title)\}\}[\w.-]*[A-Z_.-][\w.-]*"
                               r"\{\{(?!\1)(?:disc|title)\}\}[\w.-]*", re.ASCII | re.IGNORECASE)
 
 
@@ -10286,9 +10287,10 @@ def _tag_reader(form: str) -> re.Pattern[str]:
     their numbers as the groups `disc` and `title`. A form that makes no one
     word of a recording is ERROR 246."""
     if not _TAG_FORM.fullmatch(form):
-        err("246", f"recording_tag = `{form}` cannot name a recording: it needs `{{{{disc}}}}` and `{{{{title}}}}`, "
-                   f"each once, with something other than a digit between them; besides them it may hold "
-                   f"letters without accents, digits, `-`, `_` and `.`, and it does not begin with `-`")
+        err("246", f"recording_tag = `{form}` cannot name a recording: it must begin with a letter, as a "
+                   f"spreadsheet takes `209.10` for a number, and hold `{{{{disc}}}}` and `{{{{title}}}}`, each once, "
+                   f"with something other than a digit between them; besides them it may hold letters without "
+                   f"accents, digits, `-`, `_` and `.`")
     return re.compile(expand_naming_vars(form.replace(".", "[.]"), {"DISC": "(?P<disc>[0-9]+)",
                                                                     "TITLE": "(?P<title>[0-9]+)"}),
                       re.ASCII | re.IGNORECASE)
@@ -24052,16 +24054,17 @@ class TestRecordingTag(unittest.TestCase):
                 self.assertEqual(recording_tag("D-{{disc}}.{{title}}", disc, title), tag)
 
     def test_any_form_that_keeps_the_numbers_apart(self) -> None:
-        for form, tag in (("{{disc}}-{{title}}", "009-2"), ("{{title}}of{{disc}}", "2of009"),
+        for form, tag in (("D{{disc}}-{{title}}", "D009-2"), ("t{{title}}of{{disc}}", "t2of009"),
                           ("QN2.{{DISC}}_1{{Title}}.x", "QN2.009_12.x")):
             with self.subTest(form=form):
                 self.assertEqual(recording_tag(form, 9, 2), tag)
 
     def test_a_form_that_makes_no_one_word_is_refused(self) -> None:
-        for form in ("{{disc}}{{title}}", "DVD {{disc}}.{{title}}", "{{disc}}0{{title}}", "D-{{disc}}", "",
-                     "{{disc}}.{{disc}}", "{{disc}}.{{title}}.{{disc}}", "D/{{disc}}.{{title}}", "{disc}.{title}",
-                     "{{disc}}.{{title}}{{show}}", "-{{disc}}.{{title}}", "\u00dc-{{disc}}.{{title}}",
-                     "D-{{disc}}.{{title}}\n"):
+        for form in ("D{{disc}}{{title}}", "DVD {{disc}}.{{title}}", "D{{disc}}0{{title}}", "D-{{disc}}", "",
+                     "D{{disc}}.{{disc}}", "D{{disc}}.{{title}}.{{disc}}", "D/{{disc}}.{{title}}", "D{disc}.{title}",
+                     "D{{disc}}.{{title}}{{show}}", "\u00dc-{{disc}}.{{title}}", "D-{{disc}}.{{title}}\n",
+                     # a number to a spreadsheet, which saves 209.10 as 209.1; an option on a command line
+                     "{{disc}}.{{title}}", "2{{disc}}.{{title}}", ".{{disc}}-{{title}}", "-{{disc}}.{{title}}"):
             with self.subTest(form=form):
                 said = io.StringIO()
                 with self.assertRaises(Stopped), contextlib.redirect_stderr(said):
@@ -24260,7 +24263,7 @@ class TestDiscsFile(unittest.TestCase):
 
     def test_what_is_kept_is_read_back(self) -> None:
         self.assertIsNone(read_discs_file(self.folder), "before the first run")
-        for kept in (self.KEPT, DiscsFile("{{disc}}-{{title}}", False, {})):
+        for kept in (self.KEPT, DiscsFile("QN{{disc}}-{{title}}", False, {})):
             write_discs_file(self.folder, kept)
             self.assertEqual(read_discs_file(self.folder), kept)
         self.assertEqual(os.listdir(self.path.parent), ["discs.json"], "no temporary file is left")
