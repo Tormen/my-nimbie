@@ -24340,6 +24340,19 @@ class TestDiscsFile(unittest.TestCase):
                 self.path.write_text(whole.replace(old, new, 1))
                 self.assertIn("ERROR 250 [1]: ", self.refused(lambda: read_discs_file(self.folder)))
 
+    def test_a_write_cut_short_leaves_the_old_file_whole(self) -> None:
+        import resource
+        write_discs_file(self.folder, self.KEPT)
+        whole = self.path.read_bytes()
+        soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (len(whole) // 2, hard))   # as a full disk ends it
+        try:
+            said = self.refused(lambda: write_discs_file(self.folder, dataclasses.replace(self.KEPT, had_answers=False)))
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        self.assertIn(f"ERROR 251 [1]: {self.path} cannot be written: File too large", said)
+        self.assertEqual((self.path.read_bytes(), os.listdir(self.path.parent)), (whole, ["discs.json"]))
+
     def test_one_that_cannot_be_written_says_why(self) -> None:
         self.path.parent.write_text("a file, no folder")
         self.assertIn(f"ERROR 251 [1]: {self.path} cannot be written: File exists",
@@ -24465,6 +24478,16 @@ class TestReadDiscs(_ReaderTest):
         discs, said = self.read(before)
         self.assertEqual(said, ["Skipped 243  no VIDEO_TS in /Volumes/no-such-disk/243"])
         self.assertEqual(discs, {243: dataclasses.replace(before[243], path=None)})
+
+    def test_a_file_that_is_no_film_and_cannot_be_read_costs_its_copy_alone(self) -> None:
+        # the titles tell nothing of it: only the reference takes every file's length
+        path = self.copy("243 - DVD")
+        self.copy("244 - DVD")
+        (path / "VTS_01_0.BUP").symlink_to("/Volumes/no-such-disk/VTS_01_0.BUP")
+        discs, said = self.read()
+        self.assertEqual(list(discs), [244])
+        self.assertEqual(" ".join(" ".join(said).split()),
+                         f"Skipped 243 [Errno 2] No such file or directory: '{path}/VTS_01_0.BUP'")
 
     def test_a_menu_that_could_not_be_read_is_tried_again(self) -> None:
         film = self.copy("243 - DVD") / "menu"

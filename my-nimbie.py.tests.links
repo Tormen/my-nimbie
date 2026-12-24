@@ -195,6 +195,7 @@ DISCS_FILE	TestDiscsFile.test_what_is_kept_is_read_back	where a run looks for wh
 write_shared	TestDiscsFile.test_what_is_kept_is_read_back	discs.json replaced whole, no temporary file left
 read_discs_file	TestDiscsFile.test_a_whole_file_out_of_reach_is_not_to_be_deleted	a discs.json without the right to read it
 _refuse_dead_link	TestDiscsFile.test_a_link_that_leads_nowhere_is_not_none	discs.json linked to a disk that is not mounted
+write_discs_file	TestDiscsFile.test_a_write_cut_short_leaves_the_old_file_whole	the disk is full halfway through discs.json
 _read_copy	TestReadDiscs.test_a_refused_copy_leaves_what_was_known	disc 469: the new copy ends in zeros
 _read_copy	TestReadDiscs.test_a_copy_moved_and_linked_is_the_same	disc 243 on another disk, with the Finder's files
 _read_copy	TestReadDiscs.test_an_unfinished_rescue_is_no_copy	disc 394: a MISSING.txt beside its files
@@ -212,6 +213,7 @@ _read_copy	TestReadDiscs.test_a_copy_moved_without_its_files_times_keeps_its_day
 read_discs	TestReadDiscs.test_the_copies_are_counted_before_their_menus_are_read	nothing said while 295 copies are read
 _read_copy	TestReadDiscs.test_a_day_the_files_correct_is_corrected	a copy first read with wrong file times
 _COPY_FOLDER	TestReadDiscs.test_a_folders_letters_count_without_their_case	`243 - dvd`
+_read_copy	TestReadDiscs.test_a_file_that_is_no_film_and_cannot_be_read_costs_its_copy_alone	a VTS_01_0.BUP that is a link to nothing
 _dvd_files	TestDiscDate.test_the_finders_files_have_no_say	a `.DS_Store` and a `._VTS_01_0.IFO` beside the DVD's own files
 _series_reply	TestKnownEpisodes.test_the_guide_and_what_the_library_holds	an entry and files without a day, a file without a number, one of two spans
 _series_reply	TestKnownEpisodes.test_a_guide_that_is_not_whole_and_files_of_one_number_on_many_days	a guide of one entry, 400 files numbered S01E01
