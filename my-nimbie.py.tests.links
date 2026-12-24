@@ -261,7 +261,7 @@ settle	TestSettle.test_a_broadcast_yet_to_come_is_proposed_to_none	the last broa
 _Lookup	TestSettle.test_a_number_the_library_has_under_another_day_is_noted_and_no_more	another day, none, one number on many days, half and whole of a double
 settle	TestSettle.test_each_show_has_its_proposals_from_its_own_guide	two shows in turn on one disc
 settle	TestSettle.test_a_name_that_is_in_an_episodes_title_speaks_for_its_day	a word that one title of the guide has
-settle	TestSettle.test_a_recording_that_the_menu_does_not_name_says_so	an empty cell, with an answer
+settle	TestSettle.test_a_recording_that_the_menu_does_not_name_says_so	an empty cell, with an answer; a text of no known show
 settle	TestSettle.test_a_disc_that_is_not_there_parts_its_neighbours	two copied discs, 32 missing between them
 write_lists	TestWriteLists.test_a_list_for_each_show_and_one_for_the_rest	the columns, their order, the modes, the lists' order
 _COLUMNS	TestWriteLists.test_what_a_cell_shows	each column's text; tabs and line ends of a menu

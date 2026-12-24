@@ -11078,6 +11078,8 @@ def settle(discs: Mapping[int, Disc], answers: Answers, replies: Mapping[str, Se
             notes = [*about, *said.notes]
             if disc.menu is not None and not name.text:
                 notes.append("the menu has no name for it")
+            elif name.text and said.series is None:
+                notes.append("no show of [series] is in its menu")
             episodes: tuple[str, ...] = ()
             folge: tuple[str, ...] = ()
             library = named.get(recording, ())
@@ -25620,7 +25622,8 @@ class TestSettle(unittest.TestCase):
     def test_two_recordings_of_one_day_name_each_other(self) -> None:
         rows = self.settle("Quiz Night 29.1.18", "Quiz Night 29.1.18", "Quiz Night 22.1.18", "News 29.1.18",
                            "News 29.1.18", "Quiz Night", "Quiz Night", answers="D-243.6 omit\nD-243.7 omit\n")
-        self.assertEqual([row.note for row in rows.values()], ["same day: D-243.2", "same day: D-243.1", *[""] * 5])
+        self.assertEqual([row.note for row in rows.values()], [
+            "same day: D-243.2", "same day: D-243.1", "", *["no show of [series] is in its menu"] * 2, "", ""])
         discs = {n: Disc(n, Path(f"/copies/{n}"), "3f9a21", None, ((1, 2700),),
                          Menu("", (MenuCell(1, "Quiz Night 29.1.18"),))) for n in (268, 269, 270)}
         rows = self.rows(discs, "", {"Quiz Night": self.reply()})
@@ -25631,12 +25634,13 @@ class TestSettle(unittest.TestCase):
                          "one the user leaves out is of that day all the same")
 
     def test_an_answered_show_goes_with_the_menus_day(self) -> None:
-        for answer, series, episodes in (("", None, ()), ("quiz-night", "Quiz Night", ("S07E03",)),
-                                         ("omit", None, ())):
+        no_show = "no show of [series] is in its menu"
+        for answer, series, episodes, note in (("", None, (), no_show), ("quiz-night", "Quiz Night", ("S07E03",), ""),
+                                               ("omit", None, (), no_show)):
             with self.subTest(answer=answer):
                 row = self.one("Evening 22.1.18", answer=answer)
                 self.assertEqual((row.series, row.day, row.episodes, row.asked, row.omit, row.note),
-                                 (series, self.day("2018-01-22"), episodes, series is not None, answer == "omit", ""))
+                                 (series, self.day("2018-01-22"), episodes, series is not None, answer == "omit", note))
 
     def test_a_note_says_what_an_answer_changed_and_only_that(self) -> None:
         for menu, answer, note in (
@@ -25794,15 +25798,19 @@ class TestSettle(unittest.TestCase):
 
     def test_what_is_the_discs_stands_with_each_of_its_recordings(self) -> None:
         rows = self.settle("Quiz Night 22.1.18", "Evening", bar="0001 Quiz-244")
-        self.assertEqual([row.note for row in rows.values()], ["the menu says disc 244"] * 2)
+        self.assertEqual([row.note for row in rows.values()],
+                         ["the menu says disc 244", "the menu says disc 244; no show of [series] is in its menu"])
         gone = Disc(244, None, "00ab12", None, ((1, 2700),), None)
         row = self.rows({244: gone}, "D-244.1 quiz-night 22.1.18\n", {"Quiz Night": self.reply()})["D-244.1"]
         self.assertEqual((row.video_ts, row.reference, row.menu, row.episodes, row.note),
                          (None, "00ab12", "", ("S07E03",), "copy not there; its menu could not be read"))
+        self.assertEqual(self.rows({244: gone}, "", {})["D-244.1"].note, row.note, "nothing on a show it cannot name")
 
     def test_a_recording_that_the_menu_does_not_name_says_so(self) -> None:
-        rows = self.settle("Quiz Night 22.1.18", "", answers="D-243.2 quiz-night 29.1.18\n")
-        self.assertEqual([row.note for row in rows.values()], ["", "the menu has no name for it"])
+        rows = self.settle("Quiz Night 22.1.18", "", "Evening", "Evening 5.1.18", "Evening",
+                           answers="D-243.2 quiz-night 29.1.18\nD-243.5 quiz-night 5.2.18\n")
+        no_show = "no show of [series] is in its menu"
+        self.assertEqual([row.note for row in rows.values()], ["", "the menu has no name for it", no_show, no_show, ""])
 
     def test_the_rows_are_in_order_without_the_clips_and_always_the_same(self) -> None:
         discs = {n: Disc(n, Path(f"/copies/{n}"), "3f9a21", None, ((10, 120), (2, 119), (1, 7200)), Menu("", ()))
