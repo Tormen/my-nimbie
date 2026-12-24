@@ -217,6 +217,7 @@ read_discs	TestReadDiscs.test_the_copies_are_counted_before_their_menus_are_read
 _read_copy	TestReadDiscs.test_a_day_the_files_correct_is_corrected	a copy first read with wrong file times
 _COPY_FOLDER	TestReadDiscs.test_a_folders_letters_count_without_their_case	`243 - dvd`
 _read_copy	TestReadDiscs.test_a_file_that_is_no_film_and_cannot_be_read_costs_its_copy_alone	a VTS_01_0.BUP that is a link to nothing
+_dvd_files	TestReadDiscs.test_a_copy_whose_files_names_are_in_small_letters_is_the_same	all its files but one, on a disk that takes either case
 _dvd_files	TestDiscDate.test_the_finders_files_have_no_say	a `.DS_Store` and a `._VTS_01_0.IFO` beside the DVD's own files
 _series_reply	TestKnownEpisodes.test_the_guide_and_what_the_library_holds	an entry and files without a day, a file without a number, one of two spans
 _series_reply	TestKnownEpisodes.test_a_guide_that_is_not_whole_and_files_of_one_number_on_many_days	a guide of one entry, 400 files numbered S01E01

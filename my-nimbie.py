@@ -9603,9 +9603,10 @@ class _Film:
     @staticmethod
     def of(video_ts: Path, title_set: int) -> _Film:
         files: list[tuple[Path, int]] = []
-        there = sorted(video_ts.glob(f"VTS_{title_set:02d}_[1-9].VOB"))
+        there = [path for path in _dvd_files(video_ts)
+                 if re.fullmatch(rf"VTS_{title_set:02d}_[1-9]\.VOB", path.name.upper())]
         for nr, path in enumerate(there, 1):
-            if path.name != f"VTS_{title_set:02d}_{nr}.VOB":
+            if path.name.upper() != f"VTS_{title_set:02d}_{nr}.VOB":
                 raise UnusableCopy(f"VTS_{title_set:02d}_{nr}.VOB is missing")
             sectors, rest = divmod(path.stat().st_size, SECTOR)
             if rest:
@@ -9718,10 +9719,12 @@ def recordings(titles: Iterable[Title], min_minutes: float) -> tuple[Title, ...]
 
 
 def _dvd_files(video_ts: Path) -> list[Path]:
-    """The DVD's own files in the copy VIDEO_TS, in the order of their names:
-    whatever the Finder adds is none of them."""
+    """The DVD's own files in the copy VIDEO_TS, in the order of their names,
+    whose case some disks change: whatever the Finder adds is none of them."""
     # `._VTS_01_0.IFO` is the Finder's, on a disk of another system
-    return sorted(p for p in video_ts.iterdir() if p.suffix in (".IFO", ".BUP", ".VOB") and not p.name.startswith("."))
+    return sorted((p for p in video_ts.iterdir()
+                   if p.suffix.upper() in (".IFO", ".BUP", ".VOB") and not p.name.startswith(".")),
+                  key=lambda p: p.name.upper())
 
 
 # The older recorder starts its film with a copy of the disc's own file-system records: a UDF file set
@@ -10600,8 +10603,8 @@ def copy_reference(video_ts: Path) -> str:
     differ in their bytes alone share it: only reading them whole would tell."""
     digest = hashlib.sha256()
     for path in _dvd_files(video_ts):
-        digest.update(f"{path.name}\0{path.stat().st_size}\0".encode())
-        if path.suffix == ".IFO":
+        digest.update(f"{path.name.upper()}\0{path.stat().st_size}\0".encode())
+        if path.suffix.upper() == ".IFO":
             digest.update(path.read_bytes())
     return digest.hexdigest()[:6]
 
@@ -25085,6 +25088,16 @@ class TestReadDiscs(_CopiesTest):
         self.assertEqual(said, ["Skipped 469  title 1 ends in zeros"])
         self.assertEqual(discs, {469: dataclasses.replace(before[469], path=None)})
         self.assertEqual(self.read()[0], {}, "a disc never known has no entry")
+
+    def test_a_copy_whose_files_names_are_in_small_letters_is_the_same(self) -> None:
+        path = self.copy("243 - DVD")
+        before, _ = self.read()
+        for file in path.iterdir():
+            if file.name != "VTS_01_0.IFO":   # the order of the files is the same all the same
+                file.rename(file.with_name(file.name.lower()))
+        self.assertIn("vts_01_1.vob", os.listdir(path))
+        self.assertEqual(self.read(before), (before, []))
+        self.assertEqual(self.menus_read(), 1)
 
     def test_a_copy_moved_and_linked_is_the_same(self) -> None:
         self.copy("243 - DVD")
