@@ -476,7 +476,7 @@ damaged copies are named on the screen.
 | `dir`, `copy` | The DVD folder, empty when the copy is gone, and six characters naming its content |
 
 The lists are made anew by every run and are read-only. Write into `answers.tsv`
-instead.
+instead. A list saved under another name is yours: no run touches it.
 
 **Answer in `answers.tsv`**, beside the lists. The file is yours: the first run makes it,
 and no run writes into it again. One line for each recording, its name and what is right:

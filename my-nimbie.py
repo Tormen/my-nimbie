@@ -11212,9 +11212,13 @@ _ANSWERS_START: Final = """\
 # a day such as 23.1.17, a show, both, an episode such as S03E07, or omit.
 # my-nimbie reads this file and never writes into it. Lines that start with # are yours to use.
 """
-# How each list starts: by this the next run knows it for one of its own. Only what stands behind it may change.
-_LIST_MARK: Final = "# my-nimbie catalog made this list"
 _NO_SHOW: Final = "unknown"   # the list of the recordings of no known show
+
+
+def _list_mark(name: str) -> str:
+    """How the list NAME starts: by this the next run knows it for its own,
+    under that name alone. Only what stands behind it may change."""
+    return f"# {name}: my-nimbie catalog makes this list"
 
 
 def lists_of(rows: Iterable[Row], series: Mapping[str, Series]) -> dict[str, tuple[Row, ...]]:
@@ -11227,19 +11231,21 @@ def lists_of(rows: Iterable[Row], series: Mapping[str, Series]) -> dict[str, tup
     return {f"{key}.tsv": tuple(its) for key, its in lists.items() if its}
 
 
-def _list_text(rows: Iterable[Row]) -> str:
-    """The list of ROWS: a line on the file, a header, a line for each."""
+def _list_text(name: str, rows: Iterable[Row]) -> str:
+    """The list NAME of ROWS: a line on the file, a header, a line for each."""
     cells = [[" ".join(cell(row).replace("\t", " ").splitlines()) for cell in _COLUMNS.values()] for row in rows]
     return "".join(line + "\n" for line in (
-        f"{_LIST_MARK} and makes it anew at every run. Your answers go into {ANSWERS_FILE} beside it.",
+        f"{_list_mark(name)} anew at every run. Your answers go into {ANSWERS_FILE} beside it.",
         *map("\t".join, [list(_COLUMNS), *cells])))
 
 
 def _made_here(path: Path) -> bool:
-    """Whether PATH is a list that a run wrote."""
+    """Whether PATH is a list that a run wrote, and no copy of one that the user
+    saved under another name."""
+    mark = _list_mark(unicodedata.normalize("NFC", path.name)).encode()   # as written; some disks give it decomposed
     try:
         with open(path, "rb") as f:
-            return f.read(len(_LIST_MARK)) == _LIST_MARK.encode()
+            return f.read(len(mark)) == mark
     except OSError:
         return False
 
@@ -11254,7 +11260,7 @@ def write_lists(folder: Path, rows: Iterable[Row], series: Mapping[str, Series])
     stay = [folder / name for name in (*lists, ANSWERS_FILE)]
     left: list[str] = []
     for name, its in lists.items():
-        path, text = folder / name, _list_text(its)
+        path, text = folder / name, _list_text(name, its)
         if os.path.lexists(path) and not _made_here(path):
             left.append(name)
             _say(f"{path} is not my-nimbie's and stays as it is: move it away, and the next run writes this list")
@@ -25905,7 +25911,7 @@ class TestWriteLists(unittest.TestCase):
     COOKING: Final = dataclasses.replace(ROW, recording="D-244.1", disc=244, title=1, series="Cooking Duel")
     UNKNOWN: Final = dataclasses.replace(ROW, recording="D-245.1", disc=245, title=1, series=None, day=None,
                                          episodes=(), folge=(), menu="Home video")
-    HEAD: Final = ("# my-nimbie catalog made this list and makes it anew at every run. "
+    HEAD: Final = ("# quiz-night.tsv: my-nimbie catalog makes this list anew at every run. "
                    "Your answers go into answers.tsv beside it.")
 
     def setUp(self) -> None:
@@ -26019,6 +26025,38 @@ class TestWriteLists(unittest.TestCase):
         self.assertEqual((left, said), (("quiz.tsv",), f"{self.folder / 'quiz.tsv'} is an old list and could not go to "
                                         "the trash: trash [1]: trash: cannot move it"))
         self.assertEqual(own.read_text(), "mine\n")
+
+    def test_a_list_saved_under_another_name_is_the_users(self) -> None:
+        s = scratch()
+        write_fake_tool(s, "trash", "echo \"trash $*\" >> '{S}/calls'\nmv \"$1\" '{S}/tests/'\n")
+        self.write(self.ROW)
+        checked = self.folder / "quiz-checked.tsv"
+        checked.write_text((self.folder / "quiz-night.tsv").read_text() + "D-243.2\tmy own remark\n")
+        before = checked.stat()
+        self.assertEqual(self.write(self.ROW), ((), ""))
+        taken = {"quiz-checked": self.SERIES["quiz-night"]}   # its name is a show's now: it is named, not replaced
+        left, said = self.write(self.ROW, series=taken)
+        self.assertEqual(left, ("quiz-checked.tsv",))
+        self.assertIn(f"{checked} is not my-nimbie's and stays as it is", said)
+        self.assertEqual((checked.stat().st_ino, checked.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        self.assertEqual(calls(s), [f"trash {self.folder / 'quiz-night.tsv'}"])
+
+    def test_answers_in_an_old_list_that_answers_tsv_links_to_stay(self) -> None:
+        s = scratch()
+        write_fake_tool(s, "trash", "echo \"trash $*\" >> '{S}/calls'\n")
+        self.write(self.ROW)
+        (self.folder / "answers.tsv").unlink()
+        (self.folder / "answers.tsv").symlink_to("quiz-night.tsv")
+        self.assertEqual(self.write(self.COOKING), ((), ""))
+        self.assertEqual(calls(s), [])
+
+    def test_without_a_trash_an_old_list_stays_and_is_named(self) -> None:
+        os.unlink(tool_path("trash"))
+        self.write(self.ROW)
+        old = self.folder / "quiz-night.tsv"
+        self.assertEqual(self.write(self.COOKING), (("quiz-night.tsv",), f"{old} is an old list and could not go to the "
+                                                    "trash: trash: No such file or directory"))
+        self.assertTrue(old.exists())
 
     def test_the_answers_file_is_made_once_and_never_opened_for_writing_again(self) -> None:
         from unittest import mock
