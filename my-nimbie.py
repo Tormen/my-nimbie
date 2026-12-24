@@ -10571,10 +10571,8 @@ class Disc:
 @dataclasses.dataclass(frozen=True)
 class DiscsFile:
     """What a run keeps for the next one, beside the copies: the DISCS by their
-    numbers; RECORDING_TAG, the form their recordings are named by; and
-    HAD_ANSWERS, whether there was an answers file."""
+    numbers, and RECORDING_TAG, the form their recordings are named by."""
     recording_tag: str
-    had_answers: bool
     discs: dict[int, Disc]
 
 
@@ -10583,7 +10581,7 @@ DISCS_FILE: Final = Path(".catalog", "discs.json")   # below the folder of the c
 
 def _discs_text(kept: DiscsFile) -> str:
     """KEPT as DISCS_FILE holds it."""
-    return json.dumps({"recording_tag": kept.recording_tag, "had_answers": kept.had_answers,
+    return json.dumps({"recording_tag": kept.recording_tag,
                        "discs": [dataclasses.asdict(disc) for disc in kept.discs.values()]},
                       default=str, indent=1) + "\n"   # str: a path, and a day as 2017-01-23
 
@@ -10607,7 +10605,7 @@ def read_discs_file(folder: Path) -> DiscsFile | None:
     try:
         raw: Any = json.loads(path.read_text(encoding="utf-8"))
         discs = [_disc_entry(entry) for entry in raw["discs"]]
-        kept = DiscsFile(str(raw["recording_tag"]), bool(raw["had_answers"]), {disc.number: disc for disc in discs})
+        kept = DiscsFile(str(raw["recording_tag"]), {disc.number: disc for disc in discs})
         if json.loads(_discs_text(kept)) != raw:   # one check for every value's kind, and for a disc listed twice
             raise ValueError("it holds what my-nimbie does not write")
     except FileNotFoundError:
@@ -11268,10 +11266,10 @@ def _made_here(path: Path) -> bool:
 
 def write_lists(folder: Path, rows: Iterable[Row], series: Mapping[str, Series]) -> tuple[str, ...]:
     """Bring the lists in FOLDER up to date with ROWS, read-only files that
-    `lists_of` names, and make the answers file when there is none. A list that
-    is no longer one goes to the trash. Gives the names of the files that could
-    not be brought up to date, each said with its reason: only what a run wrote
-    is ever replaced or removed. With --dry the same is said, nothing done."""
+    `lists_of` names. A list that is no longer one goes to the trash. Gives the
+    names of the files that could not be brought up to date, each said with its
+    reason: only what a run wrote is ever replaced or removed. With --dry the
+    same is said, nothing done."""
     lists = lists_of(rows, series)
     stay = [folder / name for name in (*lists, ANSWERS_FILE)]
     left: list[str] = []
@@ -11302,13 +11300,17 @@ def write_lists(folder: Path, rows: Iterable[Row], series: Mapping[str, Series])
             _say(f"{path} is an old list and could not go to the trash: {why}")
         else:
             _say(f"{path.name} is in the trash: no recording belongs in it any more")
+    return tuple(left)
+
+
+def make_answers_file(folder: Path) -> None:
+    """Make the user's answers file in FOLDER when there is none. One that is
+    there is never opened for writing."""
     try:
-        if not dry_run:
-            with contextlib.suppress(FileExistsError), open(folder / ANSWERS_FILE, "x", encoding="utf-8") as f:
-                f.write(_ANSWERS_START)
+        with contextlib.suppress(FileExistsError), open(folder / ANSWERS_FILE, "x", encoding="utf-8") as f:
+            f.write(_ANSWERS_START)
     except OSError as e:
         err("257", f"{folder / ANSWERS_FILE} cannot be made: {e.strerror}")
-    return tuple(left)
 
 
 def config_series(config: configparser.ConfigParser) -> dict[str, Series]:
@@ -11448,7 +11450,6 @@ def _bring_up_to_date(config: configparser.ConfigParser, folder: Path, series: M
     form = config.get("catalog", "recording_tag", raw=True).strip()
     recording_tag(form, 1, 1)   # refuses a form that names no recording, before anything is read
     command = config.get("commands", "get_episode_infos", raw=True).strip()
-    answers_file = folder / ANSWERS_FILE
     with (contextlib.nullcontext() if dry_run
           else _held_alone(folder, "lock", "another `my-nimbie catalog` is at work")):
         kept = read_discs_file(folder)
@@ -11457,16 +11458,18 @@ def _bring_up_to_date(config: configparser.ConfigParser, folder: Path, series: M
                  f"them. The config's recording_tag = `{form}` is not used")
             form = kept.recording_tag
         discs = read_discs(folder, kept.discs if kept else {})
-        text = answers_text(answers_file, kept is not None and kept.had_answers)
-        now = DiscsFile(form, answers_file.exists(), discs)
+        text = answers_text(folder / ANSWERS_FILE, kept is not None)
+        now = DiscsFile(form, discs)
         answers = read_answers(text, form, series)
         replies = _look_up(command, series.values()) if command else {}
         if series and not command:
             _say("No episode numbers and nothing of the library: [commands] get_episode_infos is not set")
         rows = settle(discs, answers, replies, series, form, min_minutes)
         wrong = _tell_answers(answers, rows, form)
-        if now != kept and not dry_run:
-            write_discs_file(folder, now)
+        if not dry_run:
+            make_answers_file(folder)   # before DISCS_FILE, which says to the next run that there is one
+            if now != kept:
+                write_discs_file(folder, now)
         left = write_lists(folder, rows, series)
     unread = any(disc.path is not None and disc.menu is None for disc in discs.values())
     return _Brought(rows, {name: its for name, its in lists_of(rows, series).items() if name not in left}, replies,
@@ -25116,7 +25119,7 @@ class TestAnswersText(unittest.TestCase):
 class TestDiscsFile(unittest.TestCase):
     """read_discs_file and write_discs_file: what one run keeps for the next."""
 
-    KEPT: Final = DiscsFile("D-{{disc}}.{{title}}", True, {
+    KEPT: Final = DiscsFile("D-{{disc}}.{{title}}", {
         9: Disc(9, None, "3f9a21", None, ((1, 2700), (4, 15)), None),
         243: Disc(243, Path("/copies/243 - DVD/VIDEO_TS"), "00ab12", datetime.date(2017, 2, 1), ((2, 2567),),
                   Menu("0001 Quiz-243", (MenuCell(1, ""), MenuCell(2, "K\u00fcche \"23.1.17\""))))})
@@ -25133,7 +25136,7 @@ class TestDiscsFile(unittest.TestCase):
 
     def test_what_is_kept_is_read_back(self) -> None:
         self.assertIsNone(read_discs_file(self.folder), "before the first run")
-        for kept in (self.KEPT, DiscsFile("QN{{disc}}-{{title}}", False, {})):
+        for kept in (self.KEPT, DiscsFile("QN{{disc}}-{{title}}", {})):
             write_discs_file(self.folder, kept)
             self.assertEqual(read_discs_file(self.folder), kept)
         self.assertEqual(os.listdir(self.path.parent), ["discs.json"], "no temporary file is left")
@@ -25169,7 +25172,7 @@ class TestDiscsFile(unittest.TestCase):
         whole = self.path.read_text()
         for old, new in (('"number": 243', '"number": "243"'), ('"number": 243', '"number": 9'),
                          ('"number": 243', '"number": Infinity'),
-                         ('"reference": "3f9a21"', '"reference": null'), ('"had_answers": true', '"had_answers": "no"'),
+                         ('"reference": "3f9a21"', '"reference": null'),
                          ('"written": "2017-02-01"', '"written": "1.2.17"'), ('"titles"', '"title"'),
                          ('"disc_name"', '"more": 1, "disc_name"'), (whole, "[]"), (whole, "null")):
             with self.subTest(new=new):
@@ -25184,7 +25187,7 @@ class TestDiscsFile(unittest.TestCase):
         soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
         resource.setrlimit(resource.RLIMIT_FSIZE, (len(whole) // 2, hard))   # as a full disk ends it
         try:
-            said = self.refused(lambda: write_discs_file(self.folder, dataclasses.replace(self.KEPT, had_answers=False)))
+            said = self.refused(lambda: write_discs_file(self.folder, dataclasses.replace(self.KEPT, recording_tag="x")))
         finally:
             resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
         self.assertIn(f"ERROR 251 [1]: {self.path} cannot be written: File too large", said)
@@ -25978,14 +25981,12 @@ class TestWriteLists(unittest.TestCase):
 
     def test_a_list_for_each_show_and_one_for_the_rest(self) -> None:
         self.assertEqual(self.write(self.UNKNOWN, self.COOKING, self.ROW), ((), ""))
-        self.assertEqual(self.names(), ["answers.tsv", "cooking.tsv", "quiz-night.tsv", "unknown.tsv"])
+        self.assertEqual(self.names(), ["cooking.tsv", "quiz-night.tsv", "unknown.tsv"])
         self.assertEqual((self.folder / "quiz-night.tsv").read_text(), (
             f"{self.HEAD}\n"
             "recording\tproposed\tlength\tdate\tepisode\tfolge\tlibrary\tmenu\tnote\tdir\tcopy\n"
             "D-243.2\t\t0:42:47\t2017-01-23\tS18E41\tFolge 1251\t\tQuiz Night 23.1.17\t\t/copies/243 - DVD\t3f9a21\n"))
-        modes = {name: (self.folder / name).stat().st_mode & 0o777 for name in self.names()}
-        self.assertEqual(modes.pop("answers.tsv") & 0o600, 0o600, "the rest is the umask's")
-        self.assertEqual(set(modes.values()), {0o444})
+        self.assertEqual({(self.folder / name).stat().st_mode & 0o777 for name in self.names()}, {0o444})
         self.assertEqual(list(lists_of((self.UNKNOWN, self.COOKING, self.ROW), self.SERIES)),
                          ["quiz-night.tsv", "cooking.tsv", "unknown.tsv"], "in the order of [series], the rest last")
 
@@ -26033,7 +26034,7 @@ class TestWriteLists(unittest.TestCase):
         changed = [dataclasses.replace(row, note="new") for row in (self.ROW, self.COOKING, self.UNKNOWN)]
         with mock.patch(f"{__name__}.write_shared", cut), self.assertRaises(KeyboardInterrupt):
             self.write(*changed)
-        self.assertEqual(self.names(), ["answers.tsv", "cooking.tsv", "quiz-night.tsv"])
+        self.assertEqual(self.names(), ["cooking.tsv", "quiz-night.tsv"])
         self.write(*changed)
         for name in ("quiz-night", "cooking", "unknown"):
             self.assertIn("\tnew\t", (self.folder / f"{name}.tsv").read_text())
@@ -26087,7 +26088,6 @@ class TestWriteLists(unittest.TestCase):
         s = scratch()
         write_fake_tool(s, "trash", "echo \"trash $*\" >> '{S}/calls'\n")
         self.write(self.ROW)
-        (self.folder / "answers.tsv").unlink()
         (self.folder / "answers.tsv").symlink_to("quiz-night.tsv")
         self.assertEqual(self.write(self.COOKING), ((), ""))
         self.assertEqual(calls(s), [])
@@ -26109,9 +26109,11 @@ class TestWriteLists(unittest.TestCase):
             opened.append((str(file), mode))
             return real(file, mode, *args, **more)
         path = self.folder / "answers.tsv"
+        self.write(self.ROW)
         with mock.patch.object(builtins, "open", seen):
-            self.write(self.ROW)
+            make_answers_file(self.folder)
         self.assertEqual([mode for name, mode in opened if name == str(path)], ["x"])
+        self.assertEqual(path.stat().st_mode & 0o600, 0o600, "the rest is the umask's")
         self.assertEqual(len(path.read_text().splitlines()), 3)
         self.assertEqual(read_answers(path.read_text(), "D-{{disc}}.{{title}}", self.SERIES), Answers({}, ()))
         head = (self.folder / "quiz-night.tsv").read_text()
@@ -26120,6 +26122,7 @@ class TestWriteLists(unittest.TestCase):
             before = path.stat()
             opened.clear()
             with mock.patch.object(builtins, "open", seen):
+                make_answers_file(self.folder)
                 self.assertEqual(self.write(self.COOKING, self.ROW), ((), ""))
             self.assertEqual((path.read_text(), path.stat().st_ino, path.stat().st_mtime_ns),
                              (typed, before.st_ino, before.st_mtime_ns))
@@ -26127,12 +26130,13 @@ class TestWriteLists(unittest.TestCase):
                              "`x` never opens a file that is there")
 
     def test_a_folder_that_takes_no_file_says_why(self) -> None:
-        for name, rows, code in (("quiz-night.tsv", (self.ROW,), "256"), ("answers.tsv", (), "257")):
+        for name, write, code in (("quiz-night.tsv", lambda: write_lists(self.folder, (self.ROW,), self.SERIES), "256"),
+                                  ("answers.tsv", lambda: make_answers_file(self.folder), "257")):
             said = io.StringIO()
             self.folder.chmod(0o555)
             try:
                 with self.assertRaises(Stopped), contextlib.redirect_stderr(said):
-                    write_lists(self.folder, rows, self.SERIES)
+                    write()
             finally:
                 self.folder.chmod(0o755)
             self.assertIn(f"ERROR {code} [1]: {self.folder / name} cannot be ", said.getvalue())
@@ -26263,14 +26267,28 @@ class TestCatalog(_CopiesTest):
     def test_answers_that_counted_are_not_lost_with_their_file(self) -> None:
         self.copy("243 - DVD")
         self.run_it()
-        self.answer("D-243.1 23.1.17\n")
-        self.run_it()
-        before = self.files()
-        self.answers.unlink()
-        said = io.StringIO()
-        with self.assertRaises(Stopped), contextlib.redirect_stderr(said):
+        for answer in ("", "D-243.1 23.1.17\n"):   # typed after the first run, and gone before the second or the third
+            if answer:
+                self.answer(answer)
+                self.run_it()
+            before = self.files()
+            self.answers.rename(self.answers.with_suffix(".away"))
+            said = io.StringIO()
+            with self.assertRaises(Stopped), contextlib.redirect_stderr(said):
+                cmd_catalog(load_config(str(self.conf)), argparse.Namespace())
+            self.assertIn("ERROR 247 [1]", said.getvalue())
+            self.assertEqual({**self.files(), "answers.tsv": before["answers.tsv"]}, before)
+            self.answers.with_suffix(".away").rename(self.answers)
+
+    def test_what_was_read_is_kept_when_a_run_ends_before_its_lists(self) -> None:
+        from unittest import mock
+        self.copy("243 - DVD")
+        with mock.patch(f"{__name__}.write_lists", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt), \
+                contextlib.redirect_stderr(io.StringIO()):
             self.run_it()
-        self.assertEqual({**self.files(), "answers.tsv": before["answers.tsv"]}, before)
+        self.assertEqual(sorted(self.files()), [".catalog/discs.json", ".catalog/lock", "answers.tsv"])
+        self.assertEqual(self.run_it()[0], 0)
+        self.assertEqual(self.menus_read(), 1)
 
     def test_what_is_typed_during_a_run_stays_and_counts_in_the_next(self) -> None:
         self.copy("243 - DVD")

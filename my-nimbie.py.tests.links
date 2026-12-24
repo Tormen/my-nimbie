@@ -272,11 +272,12 @@ write_lists	TestWriteLists.test_a_second_run_writes_nothing	an unchanged list is
 write_lists	TestWriteLists.test_a_run_cut_short_between_two_lists_is_made_good_by_the_next	interrupted between two lists
 write_lists	TestWriteLists.test_what_no_run_wrote_is_left_and_named	a file of the owner's, an empty one, a folder, a dangling link
 write_lists	TestWriteLists.test_a_list_no_recording_belongs_in_goes_to_the_trash	a renamed key, and a trash that fails
-write_lists	TestWriteLists.test_the_answers_file_is_made_once_and_never_opened_for_writing_again	also with a whole list pasted at its top
+make_answers_file	TestWriteLists.test_the_answers_file_is_made_once_and_never_opened_for_writing_again	also with a whole list pasted at its top
 write_lists	TestWriteLists.test_a_folder_that_takes_no_file_says_why	a read-only folder
 _made_here	TestWriteLists.test_a_list_saved_under_another_name_is_the_users	a list with the user's remarks, saved beside it, went to the trash
 write_lists	TestWriteLists.test_answers_in_an_old_list_that_answers_tsv_links_to_stay	the answers file is a link
 write_lists	TestWriteLists.test_without_a_trash_an_old_list_stays_and_is_named	no trash program
+make_answers_file	TestWriteLists.test_a_folder_that_takes_no_file_says_why	a read-only folder
 cmd_catalog	TestCatalog.test_a_run_writes_the_lists_and_says_what_they_hold	two lists, and a copy that is damaged
 _bring_up_to_date	TestCatalog.test_what_nothing_changed_is_not_written_again	a third run writes no file
 _bring_up_to_date	TestCatalog.test_a_recording_keeps_its_row_when_its_copy_goes	its row, its menu read once
@@ -298,4 +299,5 @@ config_series	TestCatalog.test_the_shows_of_the_config	a % and an umlaut in a na
 _held_alone	TestCatalog.test_a_second_run_is_refused_and_an_interrupted_one_is_made_good	two runs at once, a Ctrl-C
 _needs_usb	TestCatalog.test_it_needs_no_usb_and_so_no_environment_of_its_own	behind global options, and a file called catalog
 _ask	TestCatalog.test_a_second_run_is_refused_and_an_interrupted_one_is_made_good	a Ctrl-C while it runs
+_bring_up_to_date	TestCatalog.test_what_was_read_is_kept_when_a_run_ends_before_its_lists	a Ctrl-C while the lists are written
 _install_zsh_completions	TestZshCompletionInstall.test_a_test_run_leaves_the_users_shell_as_it_is	a test run of one copy put its completion over the installed one's
