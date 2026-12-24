@@ -10537,7 +10537,7 @@ def copy_reference(video_ts: Path) -> str:
 
 
 # A copy's folder; what may stand behind it is `set_aside`'s, for a read that failed
-_COPY_FOLDER: Final = re.compile(r"([0-9]+) - DVD(\.FAILED(?:-[0-9]+)?)?")
+_COPY_FOLDER: Final = re.compile(r"([0-9]+) - DVD(\.FAILED(?:-[0-9]+)?)?", re.IGNORECASE)
 
 
 def _read_copy(number: int, folders: Sequence[Path], before: Disc | None) -> Disc:
@@ -24465,12 +24465,18 @@ class TestReadDiscs(_ReaderTest):
                                              ["Skipped 9  2 folders for one disc: 009 - DVD, 9 - DVD"]))
 
     def test_a_failed_read_is_named_until_there_is_a_copy(self) -> None:
-        for name in ("391 - DVD.FAILED", "392 - DVD.FAILED", "392 - DVD.FAILED-2", "393 - DVD.RESCUE",
-                     "394 - DVD copy", "Quiz - DVD", ".catalog"):
+        for name in ("390 - dvd.failed", "391 - DVD.FAILED", "392 - DVD.FAILED", "392 - DVD.FAILED-2",
+                     "393 - DVD.RESCUE", "394 - DVD copy", "Quiz - DVD", ".catalog"):
             (self.folder / name).mkdir()
         self.copy("392 - DVD")
         discs, said = self.read()
-        self.assertEqual((list(discs), said), ([392], ["Skipped 391  failed copy"]))
+        self.assertEqual((list(discs), said), ([392], ["Skipped 390  failed copy", "Skipped 391  failed copy"]))
+
+    def test_a_folders_letters_count_without_their_case(self) -> None:
+        # to macOS `243 - dvd` is the folder `243 - DVD`
+        path = self.copy("243 - dvd")
+        discs, said = self.read()
+        self.assertEqual((discs[243].path, said), (path, []))
 
     def test_two_links_to_one_copy_are_two_discs(self) -> None:
         self.copy("200 - DVD")
