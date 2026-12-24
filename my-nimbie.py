@@ -9487,8 +9487,8 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
 
 # ---------------------------------------------------------------------------
 # Catalog, the reading half: what the copied DVDs hold, from their files alone
-# (no USB, no drive): titles, menu, names, proposed broadcast days, and the
-# name a recording has for good
+# (no USB, no drive): titles, menu, names, proposed broadcast days, the name a
+# recording has for good, and what the user answers about it
 # ---------------------------------------------------------------------------
 SECTOR: Final = 2048
 # A failed read leaves a hole of 512 sectors and more; the older recorder's own tables are padded
@@ -10271,6 +10271,139 @@ def recording_tag(form: str, disc: int, title: int) -> str:
     `D-{{disc}}.{{title}}` it is `D-009.2`, the disc in three digits or more."""
     _tag_reader(form)   # refuses a form that cannot be read back
     return expand_naming_vars(form, {"DISC": f"{disc:03d}", "TITLE": str(title)})
+
+
+def recording_named(form: str, word: str) -> str | None:
+    """The recording a typed WORD names, as `recording_tag` writes it by FORM:
+    `d-9.2` is `D-009.2`. None when it names none."""
+    m = _tag_reader(form).fullmatch(word)
+    return recording_tag(form, int(m["disc"]), int(m["title"])) if m else None
+
+
+@dataclasses.dataclass(frozen=True)
+class Answer:
+    """What the user says of one recording, on LINE of the answers file: OMIT
+    it, or its show SERIES (a key of the config's shows), its DAY, or its
+    EPISODES (`S03E07`, one or a range); a show may stand with one of the other
+    two. UNREADABLE is why the line says none of this, else ""."""
+    line: int
+    series: str | None = None
+    day: datetime.date | None = None
+    episodes: tuple[str, ...] = ()
+    omit: bool = False
+    unreadable: str = ""
+
+    def __post_init__(self) -> None:
+        said = (self.unreadable, self.omit, self.series or self.day or self.episodes)
+        if sum(map(bool, said)) != 1 or (self.day and self.episodes):
+            raise ValueError(f"Answer: {self}")
+
+
+@dataclasses.dataclass(frozen=True)
+class Answers:
+    """The answers BY_RECORDING, its name as `recording_tag` writes it, and the
+    LOST lines, which do not tell their recording: any could be meant."""
+    by_recording: dict[str, Answer]
+    lost: tuple[int, ...]
+
+
+# What an answer may hold and no menu does: a day as `2017-01-23`, and the guide's own numbers, one episode or a
+# range in one season
+_ISO_DAY: Final = re.compile(r"(?<![\w-])(\d{4})-(\d{1,2})-(\d{1,2})(?![\w-])")
+_TYPED_EPISODES: Final = re.compile(r"(?<![\w-])S(\d{1,4})E(\d{1,4})(?:-E(\d{1,4}))?(?![\w-])", re.IGNORECASE)
+
+
+def _read_answer(line: int, text: str, shows: Mapping[str, str]) -> Answer:
+    """TEXT, what LINE says behind its recording. SHOWS gives a show's key by
+    each word for it, `_folded`."""
+    if text.casefold() == "omit":
+        return Answer(line, omit=True)
+    text = _ISO_DAY.sub(r"\3.\2.\1", text)
+    # the day's own text alone: in the show's (`Mo-Quiz`) a weekday says nothing about this day
+    typed = parse_name(" ".join(m[0] for m in _TYPED_DAY.finditer(text)), (), None)
+    spans: list[tuple[str, str, str]] = _TYPED_EPISODES.findall(text)
+    show = " ".join(_TYPED_EPISODES.sub(" ", _TYPED_DAY.sub(" ", text)).split())
+    series = shows.get(_folded(show))
+    why = ""
+    if show and series is None:
+        why = f"`{show}` is no show, no day such as 23.1.17, and no episode such as S03E07 or S03E07-E08"
+    elif typed.conflict:
+        why = typed.conflict
+    elif typed.day_month and typed.year is None:
+        why = "a day needs its year, such as 23.1.17"
+    elif len(spans) + bool(typed.day_month) > 1:
+        why = "one day or one episode is an answer, not several"
+    episodes: tuple[str, ...] = ()
+    if spans and not why:
+        season, first, last = (int(n or spans[0][1]) for n in spans[0])
+        episodes = tuple(f"S{season:02d}E{n:02d}" for n in range(first, last + 1))
+        if not episodes:
+            why = f"E{first:02d}-E{last:02d} runs backwards"
+    return Answer(line, unreadable=why) if why else Answer(line, series, typed.date(), episodes)
+
+
+def _the_one(answers: Sequence[Answer]) -> Answer:
+    """The answer for one recording out of its lines: of two or more none counts."""
+    if len(answers) == 1:
+        return answers[0]
+    *most, last = [str(a.line) for a in answers]
+    return Answer(answers[0].line, unreadable=f"lines {', '.join(most)} and {last} are about it; "
+                                              f"a recording has one line")
+
+
+def read_answers(text: str, form: str, series: Mapping[str, Series]) -> Answers:
+    """The answers in TEXT, the user's file: a line is a recording, named by
+    FORM, and behind blanks or tabs what is right of it (`Answer`). A show of
+    SERIES is its key, its name or one of its words, whole. Empty lines, those
+    that start with `#` and a recording with nothing behind it say nothing. A
+    recording with two lines or more has no readable answer."""
+    shows: dict[str, str] = {}
+    for key, show in series.items():
+        for word in (key, show.name, *show.aliases):
+            shows.setdefault(_folded(word), key)   # of equal words the first, as in a menu
+    shows.pop("", None)   # no word at all, or signs alone: it would be in every answer without a show
+    found: dict[str, list[Answer]] = {}
+    lost: list[int] = []
+    # newline=None: a line may end in CR, LF or both; a spreadsheet puts quotes around a field
+    for line, typed in enumerate(io.StringIO(text.lstrip("\ufeff"), newline=None), 1):
+        words = typed.replace('"', " ").split(maxsplit=1)
+        if not words or words[0].startswith("#"):
+            continue
+        recording = recording_named(form, words[0])
+        if recording is None:
+            lost.append(line)
+        elif len(words) > 1:
+            found.setdefault(recording, []).append(_read_answer(line, words[1].strip(), shows))
+    return Answers({recording: _the_one(answers) for recording, answers in found.items()}, tuple(lost))
+
+
+ANSWERS_REST: Final = 2.0   # seconds: a file changed since may be half saved
+
+
+def answers_text(path: Path, had_one: bool) -> str:
+    """The text of the answers file PATH, read once its last change is
+    ANSWERS_REST ago. "" when there is none and never was; one that is gone
+    though there was one (HAD_ONE) is ERROR 247: its answers would count as
+    taken back. One that cannot be read is ERROR 248, no UTF-8 text 249."""
+    while True:
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+                age = time.time() - os.fstat(f.fileno()).st_mtime
+        except FileNotFoundError:
+            if had_one:
+                err("247", f"{path} is gone: put it back, or make an empty one, which takes every answer back")
+            return ""
+        except OSError as e:
+            err("248", f"{path} cannot be read: {e.strerror}")
+        if not 0 <= age < ANSWERS_REST:   # below 0: stamped by a clock that ran ahead, no save going on
+            break
+        dbg(f"answers_text: {path} changed {age:.1f} s ago: read again")
+        time.sleep(ANSWERS_REST - age)
+    with contextlib.suppress(UnicodeDecodeError):
+        if b"\0" not in data:   # UTF-16 without its mark decodes, with a NUL beside each letter
+            return data.decode("utf-8")
+    err("249", f"{path} is no UTF-8 text: save it in that encoding")
 
 
 # ---------------------------------------------------------------------------
@@ -23561,6 +23694,164 @@ class TestRecordingTag(unittest.TestCase):
                 with self.assertRaises(Stopped), contextlib.redirect_stderr(said):
                     recording_tag(form, 9, 2)
                 self.assertIn("ERROR 246 [1]: recording_tag = ", said.getvalue())
+
+
+class TestReadAnswers(unittest.TestCase):
+    """read_answers: what the user typed about the recordings, line by line."""
+
+    FORM: Final = "D-{{disc}}.{{title}}"
+    SERIES: Final = {"quiz-night": Series("Quiz Night", ("Mo-Quiz", "QN")),
+                     "cooking": Series("Cooking Duel", ("QN", ""))}   # a list of words that ends with a comma
+
+    def read(self, text: str) -> Answers:
+        return read_answers(text, self.FORM, self.SERIES)
+
+    def one(self, answer: str) -> Answer:
+        """What the one line `D-042.2 ANSWER` says."""
+        got = self.read(f"D-042.2  {answer}\n")
+        self.assertEqual((list(got.by_recording), got.lost), (["D-042.2"], ()), answer)
+        return got.by_recording["D-042.2"]
+
+    def test_every_form_of_an_answer(self) -> None:
+        day = datetime.date(2017, 1, 23)
+        for text, want in (
+                ("2017-01-23", Answer(1, day=day)), ("23.1.17", Answer(1, day=day)), ("23.1.2017", Answer(1, day=day)),
+                ("23.01.17", Answer(1, day=day)), ("23.01.2017", Answer(1, day=day)),   # as a spreadsheet writes it
+                ("Quiz Night", Answer(1, "quiz-night")), ("Quiz Night 23.1.17", Answer(1, "quiz-night", day)),
+                ("Quiz Night\t2017-01-23", Answer(1, "quiz-night", day)),
+                ("S03E07", Answer(1, episodes=("S03E07",))), ("s3e7", Answer(1, episodes=("S03E07",))),
+                ("S03E07-E08", Answer(1, episodes=("S03E07", "S03E08"))),
+                ("S26E466", Answer(1, episodes=("S26E466",))),
+                ("S18E41-E44", Answer(1, episodes=("S18E41", "S18E42", "S18E43", "S18E44"))),
+                ("Quiz Night S03E07", Answer(1, "quiz-night", episodes=("S03E07",))),
+                ("omit", Answer(1, omit=True)), ("OMIT", Answer(1, omit=True))):
+            with self.subTest(text=text):
+                self.assertEqual(self.one(text), want)
+
+    def test_a_show_is_its_key_its_name_or_one_of_its_words_whole(self) -> None:
+        for text, key in (("quiz-night", "quiz-night"), ("QUIZ NIGHT", "quiz-night"), ("mo quiz", "quiz-night"),
+                          ("cooking", "cooking"), ("Cooking Duel", "cooking"), ("QN", "quiz-night")):
+            with self.subTest(text=text):
+                self.assertEqual(self.one(text).series, key)
+        for text in ("Quiz", "Quiz Night Kids", "the Quiz Night 23.1.17", "Mo 23.1.17", "?", "23.1.17 ?"):
+            with self.subTest(text=text):
+                self.assertIn("is no show, no day such as 23.1.17", self.one(text).unreadable)
+
+    def test_the_weekday_in_a_shows_name_is_not_the_days(self) -> None:
+        # 2017-01-24 was a Tuesday
+        self.assertEqual(self.one("Mo-Quiz 24.1.17"), Answer(1, "quiz-night", datetime.date(2017, 1, 24)))
+
+    def test_what_is_no_answer_says_why(self) -> None:
+        for text, why in (
+                ("23.1.", "a day needs its year, such as 23.1.17"),
+                ("Quiz Night 23.1.", "a day needs its year, such as 23.1.17"),
+                ("23.1.17 30.1.17", "several dates: 23.1.17, 30.1.17"),
+                ("2017-01-23 2017-01-30", "several dates: 23.01.2017, 30.01.2017"),
+                ("31.2.17", "31.2.17 is no date"),
+                ("Quiz Night 23.1.17 S03E07", "one day or one episode is an answer, not several"),
+                ("S03E07 S03E08", "one day or one episode is an answer, not several"),
+                ("S03E08-E07", "E08-E07 runs backwards"),
+                ("S03E07-S04E01", "`S03E07-S04E01` is no show, no day such as 23.1.17, and no episode such as "
+                                  "S03E07 or S03E07-E08"),
+                ("Quiz Night omit", "`Quiz Night omit` is no show, no day such as 23.1.17, and no episode such as "
+                                    "S03E07 or S03E07-E08")):
+            with self.subTest(text=text):
+                self.assertEqual(self.one(text), Answer(1, unreadable=why))
+
+    def test_a_line_that_does_not_tell_its_recording_is_lost(self) -> None:
+        got = self.read("# what the sleeves say\n\nD-236,3 omit\nD-236.4 omit\nD 236.5 omit\nrecording proposed\n")
+        self.assertEqual(got, Answers({"D-236.4": Answer(4, omit=True)}, (3, 5, 6)))
+
+    def test_two_lines_for_one_recording_leave_it_none(self) -> None:
+        got = self.read("D-209.3 23.1.17\nD-209.4 omit\nD-9.1 omit\nd-209.03 23.1.17\nD-009.1 omit\nD-9.1 omit\n")
+        self.assertEqual(got.by_recording, {
+            "D-209.3": Answer(1, unreadable="lines 1 and 4 are about it; a recording has one line"),
+            "D-209.4": Answer(2, omit=True),
+            "D-009.1": Answer(3, unreadable="lines 3, 5 and 6 are about it; a recording has one line")})
+
+    def test_a_recording_with_nothing_behind_it_counts_for_nothing(self) -> None:
+        got = self.read('D-209.3\t\nD-209.4 \t ""\nD-209.3 omit\n#D-209.3 23.1.17\n')
+        self.assertEqual(got, Answers({"D-209.3": Answer(3, omit=True)}, ()))
+
+    def test_quotes_line_ends_and_a_byte_order_mark_change_nothing(self) -> None:
+        plain = "# mine\nD-042.2\t2017-01-23\n\nD-042.3\tQuiz Night\t23.1.17\nD-042,4\tomit\n"
+        want = self.read(plain)
+        self.assertEqual((len(want.by_recording), want.lost), (2, (5,)))
+        for text in ("\ufeff" + plain, plain.replace("\n", "\r\n"), plain.replace("\n", "\r"),
+                     '"# mine"\n"D-042.2"\t"2017-01-23"\n""\t""\n'
+                     '"D-042.3"\t"Quiz Night"\t"23.1.17"\n"D-042,4"\t"omit"\n',
+                     plain.rstrip("\n")):
+            with self.subTest(text=text):
+                self.assertEqual(self.read(text), want)
+
+    def test_a_recording_no_disc_has_is_an_answer_like_any_other(self) -> None:
+        got = self.read("D-9999.9 omit\nD-042.2 omit\n")
+        self.assertEqual(got, Answers({"D-9999.9": Answer(1, omit=True), "D-042.2": Answer(2, omit=True)}, ()))
+
+    def test_an_answer_says_one_thing(self) -> None:
+        day = datetime.date(2017, 1, 23)
+        for wrong in (lambda: Answer(1), lambda: Answer(1, day=day, episodes=("S03E07",)),
+                      lambda: Answer(1, "quiz-night", omit=True), lambda: Answer(1, day=day, unreadable="why")):
+            self.assertRaises(ValueError, wrong)
+
+
+class TestAnswersText(unittest.TestCase):
+    """answers_text: the user's file, which an editor may be saving at this moment."""
+
+    def setUp(self) -> None:
+        self.path = Path(new_scratch()) / "answers.tsv"
+        self.clock = FakeClock()
+
+    def save(self, text: str, at: float) -> None:
+        self.path.write_text(text, encoding="utf-8")
+        os.utime(self.path, (at, at))
+
+    def refused(self, had_one: bool = True) -> str:
+        said = io.StringIO()
+        with self.assertRaises(Stopped), contextlib.redirect_stderr(said):
+            answers_text(self.path, had_one)
+        return " ".join(said.getvalue().split())
+
+    def test_a_file_changed_just_now_is_read_again_once_it_rests(self) -> None:
+        from unittest import mock
+        slept: list[float] = []
+
+        def sleep(secs: float) -> None:
+            slept.append(secs)
+            self.clock.advance(secs)
+            if len(slept) == 1:   # the editor ends its save meanwhile
+                self.save("D-042.2 23.1.17\nD-042.3 omit\n", self.clock.now)
+
+        self.save("D-042.2 23.1.17\nD-04", self.clock.now - 1.5)
+        with self.clock, mock.patch.object(time, "sleep", sleep):
+            self.assertEqual(answers_text(self.path, True), "D-042.2 23.1.17\nD-042.3 omit\n")
+        self.assertEqual(slept, [0.5, 2.0])
+
+    def test_a_file_at_rest_is_read_at_once(self) -> None:
+        for age in (2.0, 86400.0, -3600.0):   # the last was stamped by a clock that ran ahead
+            with self.subTest(age=age), self.clock:
+                self.save("D-042.2 omit\n", self.clock.now - age)
+                before = self.clock.now
+                self.assertEqual(answers_text(self.path, False), "D-042.2 omit\n")
+                self.assertEqual(self.clock.now, before)
+
+    def test_none_there_is_empty_only_while_there_never_was_one(self) -> None:
+        self.assertEqual(answers_text(self.path, False), "")
+        self.assertIn(f"ERROR 247 [1]: {self.path} is gone: put it back, or make an empty one", self.refused())
+
+    def test_another_encoding_is_refused(self) -> None:
+        for encoding in ("utf-16", "utf-16-le", "utf-16-be", "latin-1"):   # -le, -be: without a mark
+            with self.subTest(encoding=encoding):
+                self.path.write_bytes("D-042.2 K\u00fcche\n".encode(encoding))
+                os.utime(self.path, (0, 0))
+                self.assertIn(f"ERROR 249 [1]: {self.path} is no UTF-8 text", self.refused())
+        self.path.write_bytes("D-042.2 omit\n".encode("utf-16-le"))   # plain letters: it would decode
+        os.utime(self.path, (0, 0))
+        self.assertIn("ERROR 249 [1]", self.refused())
+
+    def test_one_that_cannot_be_read_says_why(self) -> None:
+        self.path.mkdir()
+        self.assertIn(f"ERROR 248 [1]: {self.path} cannot be read: Is a directory", self.refused(had_one=False))
 
 
 class TestErrCodes(unittest.TestCase):

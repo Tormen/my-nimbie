@@ -167,3 +167,16 @@ _place	TestAlign.test_a_long_recording_goes_to_the_day_with_two_episodes	88 minu
 align	TestAlign.test_each_hidden_date_of_a_full_row_is_found_again	one date hidden at a time
 _tag_reader	TestRecordingTag.test_a_form_that_makes_no_one_word_is_refused	`{{disc}}{{title}}`, `DVD {{disc}}.{{title}}`
 _TAG_FORM	TestRecordingTag.test_a_form_that_makes_no_one_word_is_refused	`{{disc}}{{title}}`, `DVD {{disc}}.{{title}}`
+recording_named	TestReadAnswers.test_two_lines_for_one_recording_leave_it_none	`d-209.03` is `D-209.3`
+_tag_reader	TestReadAnswers.test_a_line_that_does_not_tell_its_recording_is_lost	`D-236,3 omit`
+_read_answer	TestReadAnswers.test_every_form_of_an_answer	a show, a day, an episode, a show with one of the two, `omit`
+_read_answer	TestReadAnswers.test_what_is_no_answer_says_why	two days in one line; `23.1.`; a day with an episode
+_read_answer	TestReadAnswers.test_the_weekday_in_a_shows_name_is_not_the_days	`Mo-Quiz` and a Tuesday
+read_answers	TestReadAnswers.test_a_show_is_its_key_its_name_or_one_of_its_words_whole	`Quiz Night Kids` is not `Quiz Night`
+read_answers	TestReadAnswers.test_a_line_that_does_not_tell_its_recording_is_lost	`D-236,3 omit`
+read_answers	TestReadAnswers.test_quotes_line_ends_and_a_byte_order_mark_change_nothing	a file saved by a spreadsheet
+_the_one	TestReadAnswers.test_two_lines_for_one_recording_leave_it_none	two lines about one recording
+_ISO_DAY	TestReadAnswers.test_every_form_of_an_answer	`2017-01-23`
+_TYPED_EPISODES	TestReadAnswers.test_every_form_of_an_answer	`S03E07-E08`
+ANSWERS_REST	TestAnswersText.test_a_file_changed_just_now_is_read_again_once_it_rests	a file caught half saved
+answers_text	TestAnswersText.test_none_there_is_empty_only_while_there_never_was_one	the answers file was deleted
