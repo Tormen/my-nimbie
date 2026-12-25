@@ -1696,6 +1696,19 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
   PAL DVD) sets it right: 718x574 is then shown as 1021x574.
 - Nothing in the files tells such a disc from a real 4:3 one: look at a picture.
 
+#### 2026-12-25 19:47  #FROM:the DVD-R of the next entry, asked in the same drive: `drutil trackinfo`, `readcd` 3.02a09 and SCSI read commands through IOKit's SCSITaskLib
+
+- **The drive itself ends that disc early, at a track nobody wrote:** of its 18 tracks 11 end at
+  sector 1,240,064, track 12 (240 sectors) has no last recorded address, and 13 to 18 are recorded
+  again, up to 1,702,048; the fourth film lies in 16 to 18. The disc is closed, one session. Its
+  READ CAPACITY gives the end of track 11.
+- **No read command gets past that end:** READ(10), with and without the cache, READ(12) and its
+  streaming form all read sector 1,240,063 and answer `5/21/00` (address out of range) at
+  1,240,336, 1,292,992 and 1,500,000. `readcd` ends its range at the capacity by itself.
+  Another drive, or the recorder that wrote the disc, may do it; not tried.
+- **`drutil tray eject` hung for 15 s** right after a program had given back its exclusive access
+  to the drive, and macOS was mounting the disc again; half a minute later it worked.
+
 #### 2026-12-25 19:20  #FROM:a DVD-R (CMC MAG. AM3) of a DVD recorder with four recordings, in the HL-DT-ST BD-RE WH16NS58 through my-nimbie; `diskutil info -plist`, `drutil status` and `diskutil list` of macOS 26.6
 
 - **macOS can end a disc behind its third film though it holds a fourth:** `Size` is 1,240,064
