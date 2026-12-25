@@ -551,6 +551,10 @@ an encoder has to read on behind them, as HandBrake does with `--no-dvdnav`. One
 all this is [my-handbrake](https://github.com/Tormen/my-handbrake), with its settings by
 name: `encode = my-handbrake table encode tvDVD`.
 
+Look at the first film before you encode a whole show. A DVD recorder may mark 16:9
+broadcasts as 4:3, and everybody in the film is then too slim: use settings that say 16:9,
+with HandBrake `--custom-anamorphic --pixel-aspect 64:45` for PAL.
+
 **Into the library.** `--import SERIES` gives each encoded film of the series its name,
 moves it into the show's folder for new recordings and runs your sort command, which puts
 it into its season:
@@ -1672,6 +1676,15 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
 - **`eject go` 6 s after `close-tray`** said the drive shows no disc (ERROR 136): `drutil
   status` still read No Media. 40 s later the same command ejected the disc.
 - **Next** (the owner): the front feet go back down, and rims are looked at before a disc goes in.
+
+#### 2026-12-25 11:21  #FROM:the `VTS_*_0.IFO` and `.VOB` files and one picture each of 48 copies, every seventh of 362, of TV recordings made with one DVD recorder between 2015 and 2025; `HandBrakeCLI` 1.12.0
+
+- **All 48 are marked 4:3, in the IFO and in the video, and all 48 pictures are 16:9:** round
+  things in them are ovals, 3 wide to 4 high. The recorder writes the picture at its full height
+  and the wrong mark, so a film encoded from it is shown squeezed.
+- HandBrake takes the mark over. `--custom-anamorphic --pixel-aspect 64:45` (the pixel of a 16:9
+  PAL DVD) sets it right: 718x574 is then shown as 1021x574.
+- Nothing in the files tells such a disc from a real 4:3 one: look at a picture.
 
 #### 2026-12-25 05:14  #FROM:`HandBrakeCLI` 1.12.0 on rescued copies with holes, on a damaged copy of a disc, and on seven intact ones
 
