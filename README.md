@@ -1703,6 +1703,17 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
   status` still read No Media. 40 s later the same command ejected the disc.
 - **Next** (the owner): the front feet go back down, and rims are looked at before a disc goes in.
 
+#### 2026-12-25 04:55  #FROM:`dvdbackup` 0.4.2 and `ddrescue` 1.30 on an image of a whole DVD-Video disc (3.8 GB, made with `mkisofs -dvd-video` of a good copy), chosen sectors made unreadable, the files compared with the originals
+
+- **`dvdbackup` reads an image with holes to its end** (it takes the zeros as they are), and its
+  copy lacks exactly what ddrescue's list says: 200 and 3,000 sectors in two films, or the 40 of a
+  spot that loses the drive at every start (6 starts, every second one from the end).
+- **It wrote the `.IFO`'s bytes into both files,** the `.IFO` and its spare, the `.BUP`. So a
+  hole in the `.IFO` is in both files of the copy though the disc's `.BUP` is whole, and a hole in
+  the `.BUP` alone is in neither, though `MISSING.txt` names it.
+- An image made by macOS (`hdiutil makehybrid -udf`) is no stand-in for a DVD-Video disc: it has no
+  ISO 9660 directory, and `dvdbackup` ends in the fourth `.VOB`.
+
 #### 2026-12-24 02:00  #FROM:the progress lines of 116 reads (M1-392 to M1-507) in my-nimbie's log, one speed per 30 s; evidence in `,archive/hardware-runs-2026-12-23.local/read-speeds-392-507.txt`
 
 The drive (HL-DT-ST BD-RE WH16NS58) reads a DVD-R at one of four speeds, and keeps to the one it began with:
