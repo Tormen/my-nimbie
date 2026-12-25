@@ -11688,12 +11688,21 @@ def _tell(what: str, why: str, way_on: str = "") -> None:
                      *wrap_kept(way_on, STOP_WIDTH, "  way on: ", " " * 10)]), file=sys.stderr)
 
 
-def _look_up(command: str, shows: Collection[Series], needed: str, form: str) -> dict[str, SeriesReply]:
+@dataclasses.dataclass(frozen=True)
+class _Needed:
+    """The one SHOW whose lookup a run cannot do without: what is DONE with its
+    recordings, `encoded` or the like, and the WAY_ON for a person when it is
+    not, as the lookup failed."""
+    show: str
+    done: str
+    way_on: str
+
+
+def _look_up(command: str, shows: Collection[Series], needed: _Needed | None, form: str) -> dict[str, SeriesReply]:
     """What COMMAND says of each of SHOWS, by their names; it can take seconds
     for each, so that it is asked is said before. A show it says nothing of,
-    and a guide with gaps, is said once. Without its reply nothing can be
-    encoded of the show NEEDED, "" for none. FORM is how a file names its
-    recording."""
+    the one NEEDED above all, and a guide with gaps, is said once. FORM is how a
+    file names its recording."""
     if shows:
         _say(f"Asking for the {'guide' if len(shows) == 1 else 'guides'} of {len(shows)} "
              f"{'show' if len(shows) == 1 else 'shows'}")
@@ -11702,9 +11711,8 @@ def _look_up(command: str, shows: Collection[Series], needed: str, form: str) ->
     for show in shows:
         reply = replies[show.name] = known_episodes(command, show.name)
         entries = len(reply.guide)
-        if reply.failed and show.name == needed:
-            _tell(f"{show.name}: nothing of it can be encoded now", reply.failed,
-                  "put that right and run the same command again; with -F it encodes all the same")
+        if reply.failed and needed is not None and show.name == needed.show:
+            _tell(f"{show.name}: nothing of it can be {needed.done} now", reply.failed, needed.way_on)
         elif reply.failed:
             failed.setdefault(reply.failed.replace(show.name, "<show>"), []).append(show.name)
         elif reply.state == "partial":
@@ -11785,7 +11793,7 @@ class _Brought:
 
 
 def _bring_up_to_date(config: configparser.ConfigParser, folder: Path, series: Mapping[str, Series],
-                      min_minutes: float, needed: str = "") -> _Brought:
+                      min_minutes: float, needed: _Needed | None = None) -> _Brought:
     """Read what is new among the copies in FOLDER, with the answers, and what
     the lookups say of SERIES, that of the show NEEDED above all, and write it
     down there: DISCS_FILE and the lists. No other run does so meanwhile; with
@@ -11913,6 +11921,23 @@ class _Order:
     encoded: Path
 
 
+def _encoded_files(encoded: Path) -> list[str]:
+    """The names in the folder ENCODED, an encoder's; ERROR 272 when it cannot be read."""
+    try:
+        return os.listdir(encoded)
+    except OSError as e:
+        err("272", f"{encoded} cannot be read: {e.strerror}")
+
+
+def _omit_lost(brought: _Brought, done: str) -> bool:
+    """Whether a line of the answers may say omit of a recording and names none:
+    then nothing is DONE, `encoded` or the like, and that is said."""
+    if brought.lost:
+        lines = f"line {brought.lost[0]}" if len(brought.lost) == 1 else f"lines {in_words(brought.lost, 'and')}"
+        _say(f"Nothing is {done}, as {lines} of {ANSWERS_FILE} may say omit of a recording that would be")
+    return bool(brought.lost)
+
+
 def _to_encode_now(config: configparser.ConfigParser, folder: Path, series: Mapping[str, Series], min_minutes: float,
                    order: _Order, command: str = "") -> tuple[str, int, int]:
     """Bring the lists beside the copies in FOLDER up to date, then select what
@@ -11920,15 +11945,11 @@ def _to_encode_now(config: configparser.ConfigParser, folder: Path, series: Mapp
     to be started. Gives the encoder's table, "" when the answers forbid any, its
     number of rows, and the status of a run that starts no encoder."""
     name, force = order.show.name, order.force
-    try:
-        there = os.listdir(order.encoded)   # before the lookup: a film moved into the library meanwhile is in one of the two
-    except OSError as e:
-        err("272", f"{order.encoded} cannot be read: {e.strerror}")
-    brought = _bring_up_to_date(config, folder, series, min_minutes, "" if force else name)
+    there = _encoded_files(order.encoded)   # before the lookup: a film moved into the library meanwhile is in one of the two
+    needed = _Needed(name, "encoded", "put that right and run the same command again; with -F it encodes all the same")
+    brought = _bring_up_to_date(config, folder, series, min_minutes, None if force else needed)
     rows = _rows_named(brought, order.show, order.words)
-    if brought.lost:
-        lines = f"line {brought.lost[0]}" if len(brought.lost) == 1 else f"lines {in_words(brought.lost, 'and')}"
-        _say(f"Nothing is encoded, as {lines} of {ANSWERS_FILE} may say omit of a recording that would be")
+    if _omit_lost(brought, "encoded"):
         return "", 0, 1
     chosen = to_encode(rows, there, force)
     table = _encoder_table(chosen.take, order.encoded)
