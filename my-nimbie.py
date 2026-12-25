@@ -22602,6 +22602,10 @@ class TestRescueMap(unittest.TestCase):
         self.assertEqual(RescueMap.read(self.path, 300),
                          RescueMap((Extent(100, 139), Extent(200, 200)), 259 * SECTOR))
 
+    def test_a_file_of_no_sectors_in_a_gap_lacks_nothing(self) -> None:
+        self.assertEqual(gaps_in([Extent(10, 20)], 15, 0), ())
+        self.assertEqual(gaps_in([Extent(10, 20)], 15, 1), (Extent(15, 15),))
+
     def test_what_the_list_does_not_reach_is_missing(self) -> None:
         self.listed((0, 100, "+"))
         self.assertEqual(RescueMap.read(self.path, 300), RescueMap((Extent(100, 299),), 100 * SECTOR))
