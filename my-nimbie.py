@@ -11397,6 +11397,32 @@ def _encoded_name(row: Row) -> str:
     return f"[{row.recording}] {row.reference}"
 
 
+# `Folge 788`, `8.Folge`: a running number as a menu writes it, once its days are taken out
+_TYPED_FOLGE: Final = re.compile(r"(?:\d+\.\s?)?(?<![^\W\d_])folge(?![^\W_])(?:\s?\d+[a-z]?(?![^\W_]))?", re.IGNORECASE)
+_REST_WIDTH: Final = 60   # characters of a menu's text in the name of a film
+
+
+def _plain(text: str) -> str:
+    """TEXT, a menu's or a guide's, as it may stand in the name of a film: a
+    bracket in it would be read as the name of a recording."""
+    return " ".join(re.sub(r"[^\w.,+()-]", " ", text.replace("/", "-")).split())
+
+
+def film_name(row: Row, show: Series, form: str, suffix: str) -> str:
+    """The name ROW's film gets in the library, its tag by FORM, with its
+    SUFFIX: `S03E05 - 2017-01-23 [D-042.1] [Folge 788] Quiz Night Special.mkv`.
+    SxxExx stands for the number SHOW gives it next. Of the menu's text it has
+    what the other parts do not say already."""
+    own = {_folded(word) for name in (show.name, *show.aliases) for word in re.findall(r"[^\W_]+", name)}
+    menu = _TYPED_DAY.sub(" ", _TYPED_WEEKDAY.sub(" ", unicodedata.normalize("NFC", row.menu)))
+    rest = _plain(re.sub(r"[^\W_]+", lambda word: " " if _names_show(_folded(word[0]), own) else word[0],
+                         _TYPED_FOLGE.sub(" ", menu)))
+    parts = (f"{_spans(row.episodes) or 'SxxExx'} -", str(row.day or ""), f"[{recording_tag(form, row.disc, row.title)}]",
+             f"[Folge {'+'.join(_plain(title.split()[1]) for title in row.folge)}]" if row.folge else "",
+             show.name.replace("/", "-"), rest.strip(" -_.,")[:_REST_WIDTH].strip(" -_.,"))
+    return unicodedata.normalize("NFC", " ".join(" ".join(parts).split())) + suffix
+
+
 @dataclasses.dataclass(frozen=True)
 class Selection:
     """Recordings by what an encoder is to do with them: TAKE, those that are
@@ -26730,6 +26756,55 @@ class TestToEncode(unittest.TestCase):
         got = to_encode(iter(rows), {"[D-243.3] 3f9a21.mkv"}, force=False)
         self.assertEqual(got, Selection((rows[0], rows[4]), (rows[2],),
                                         ((rows[1], "you said omit"), (rows[3], "you said omit"))))
+
+
+class TestFilmName(unittest.TestCase):
+    """film_name: what a recording's film is called in the library."""
+
+    FORM: Final = "D-{{disc}}.{{title}}"
+    SHOW: Final = Series("Quiz Night", ("Mo-Quiz", "QN"))
+    ROW: Final = dataclasses.replace(TestWriteLists.ROW, recording="D-042.1", disc=42, title=1, menu="Mo-Quiz 23.1.17",
+                                     episodes=("S03E05",), folge=())
+
+    def name(self, show: Series | None = None, suffix: str = ".mkv", **change: Any) -> str:
+        return film_name(dataclasses.replace(self.ROW, **change), show or self.SHOW, self.FORM, suffix)
+
+    def test_the_number_the_day_the_recording_and_the_show(self) -> None:
+        for change, name in (
+                ({}, "S03E05 - 2017-01-23 [D-042.1] Quiz Night.mkv"),
+                ({"folge": ("Folge 788",)}, "S03E05 - 2017-01-23 [D-042.1] [Folge 788] Quiz Night.mkv"),
+                ({"episodes": ("S03E07", "S03E08"), "menu": "Mo-Quiz Publikum 27.2.17", "day": datetime.date(2017, 2, 27)},
+                 "S03E07-E08 - 2017-02-27 [D-042.1] Quiz Night Publikum.mkv"),
+                ({"episodes": ("S03E07", "S03E08"), "folge": ("Folge 1095", "Folge 1096")},
+                 "S03E07-E08 - 2017-01-23 [D-042.1] [Folge 1095+1096] Quiz Night.mkv"),
+                ({"episodes": (), "day": None, "disc": 42, "title": 2, "menu": "Mo Quiz"},
+                 "SxxExx - [D-042.2] Quiz Night.mkv"),
+                ({"episodes": (), "suffix": ".avi"}, "SxxExx - 2017-01-23 [D-042.1] Quiz Night.avi")):
+            with self.subTest(name=name):
+                self.assertEqual(self.name(**cast("dict[str, Any]", change)), name)
+
+    def test_the_menus_text_stands_behind_it_without_what_is_said_already(self) -> None:
+        for menu, rest in (
+                ("Quiz Night? - Das gro\u00dfe Zocker-Special", " Das gro\u00dfe Zocker-Special"),
+                ("Quiz Night - Kinder, Teil 2 (live)", " Kinder, Teil 2 (live)"), ("QN Best of....", " Best of"),
+                ("Mo-Quiz Folge 788 Zocker", " Zocker"), ("Quiz Night8.Folge 14.12.20", ""), ("Quiz Nigh 20.4.", ""),
+                ("Folge der Woche", " der Woche"), ("Quiz Night Folgen 1 und 2", " Folgen 1 und 2"),
+                ("QN Zocker 1/2 \"$x`%", " Zocker 1-2 x"), ("Mo Quiz U\u0308berraschung", " \u00dcberraschung"),
+                ("Quiz Night Die Quizgiganten", " Die Quizgiganten"), ("", ""), (" -\t? ", ""),
+                ("Quiz Night " + "Wort " * 20, " " + "Wort " * 11 + "Wort"), ("QN " + "x" * 59 + " y", " " + "x" * 59)):
+            with self.subTest(menu=menu):
+                self.assertEqual(self.name(menu=menu), f"S03E05 - 2017-01-23 [D-042.1] Quiz Night{rest}.mkv")
+
+    def test_only_its_own_recording_stands_in_brackets(self) -> None:
+        for change in ({"menu": "Quiz Night [Finale]"}, {"menu": "Quiz Night [D-9.1]"}, {"folge": ("Folge 1][D-9.1]",)}):
+            with self.subTest(change=change):
+                name = self.name(**cast("dict[str, Any]", change))
+                self.assertEqual(list(_files_named([HeldFile(name, (), ())], self.FORM)), ["D-042.1"], name)
+        self.assertEqual(self.name(menu="Quiz Night [Finale]"), "S03E05 - 2017-01-23 [D-042.1] Quiz Night Finale.mkv")
+
+    def test_no_shows_name_makes_a_folder(self) -> None:
+        self.assertEqual(self.name(Series("Gut/Besser", ("gut besser",)), menu="Gut/Besser  live"),
+                         "S03E05 - 2017-01-23 [D-042.1] Gut-Besser live.mkv")
 
 
 class _CatalogTest(_CopiesTest):
