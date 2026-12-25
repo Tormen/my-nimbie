@@ -750,7 +750,7 @@ starts (080), so nothing is mixed; `--force` puts it into the Trash, with `<fold
 
 **The drive loses the disc at a bad spot,** though it lies in it: my-nimbie opens the tray,
 waits, closes it again, and the rescue goes on from the disc's other end, up to five times for
-one disc.
+one disc. Should another disc lie in the drive then, the run stops (ERROR 275), as above.
 
 **It ends** when nothing is left to try, or when it stood still for `rescue_limit` minutes in
 all (30; `--rescue-limit MIN`, `0` = no limit), counted as for `read_limit`, anew after the

@@ -359,6 +359,8 @@ _saved_rescue	TestRescueRun.test_k_a_saved_rescue_that_cannot_be_gone_on_with	--
 _saved_rescue	TestRescueRun.test_l_what_resume_is_not_typed_with	--resume with --offset, --force, --pause-on-err or no readdvd: 276
 cannot_go_on	TestRescueRun.test_k_a_saved_rescue_that_cannot_be_gone_on_with	--resume without disc-number, disc.iso or disc.map: 274 before anything moves
 _known_disc	TestRescueRun.test_j_another_disc_than_the_saved_one_changes_nothing	--resume with another disc in the drive: 275, nothing written
+compare_disc	TestRescueRun.test_j_another_disc_than_the_saved_one_changes_nothing	
+compare_disc	TestRescue.test_another_disc_laid_in_while_the_tray_was_open_adds_nothing	the disc swapped while the tray was open: 275, the image as it was
 failed_read_next	TestRescueRun.test_i_resume_that_still_lacks_something_keeps_the_disc	the line that goes on with a rescue, at a failed read
 failed_read_next	TestRescueRun.test_f_a_target_that_is_full_stops_with_the_disc_in_the_drive	make room, then the line that goes on
 rescued_copy_differs	TestRescueRun.test_g_on_validate_has_the_last_word_on_a_rescued_copy_too	on_validate changed one byte of a rescued copy and exited 0

@@ -7241,7 +7241,7 @@ def missing_text(nr: int, why: str, files: Iterable[DiscFile], missing: tuple[Ex
     return "\n".join(lines) + "\n"
 
 
-RAW_DISC_S: Final = 30.0   # how long the drive may take to give its disc a device, and macOS to tell its length
+RAW_DISC_S: Final = 30.0   # how long the drive may take to show its disc, give it a device and tell its size
 
 
 @dataclasses.dataclass(frozen=True)
@@ -7272,16 +7272,20 @@ def _disc_sectors(device: str) -> int:
 
 def raw_disc(nimbie: NimbieDevice, status: BatchStatus, nr: int, lost: bool,
              check: Callable[[str], None]) -> RawDisc | None:
-    """#NR in the closed drive, for ddrescue. When the drive shows no disc, or LOST
-    it (ddrescue ended by itself: `drutil` may still show one), the tray is opened
-    and closed once, as before a drop (recheck_no_media); unmounted first
+    """#NR in the closed drive, for ddrescue. When the drive shows no disc for
+    RAW_DISC_S (one just loaded takes it seconds), or LOST it (ddrescue ended by
+    itself: `drutil` may still show one), the tray is opened and closed once, as
+    before a drop (recheck_no_media); unmounted first
     (unmount_or_wait, with its CHECK), since a volume macOS holds keeps the tray
     shut. None, and why is said, when there is no disc then, more than one, or no
     length. The device is asked for each time: after the tray it can be another."""
     def none(why: str) -> None:
         warn(f"Disc #{nr}: the raw disc cannot be read: {why}")
 
-    media = drutil_media()
+    end = time.monotonic() + RAW_DISC_S
+    while not (media := drutil_media()) and not lost and time.monotonic() < end:
+        check("while the drive looked at its disc")
+        time.sleep(1)
     if lost or not media:
         unmount_or_wait(status, status.mount_point, nr, check)
         said = f"No more data from disc #{nr}" if media else "Drive reports no media"
@@ -7372,6 +7376,17 @@ def same_disc(disc: RawDisc, image: str, got: RescueMap, check: Callable[[str], 
         look.join(0.1)
     dbg(f"same_disc: {len(same)} places the same, differs at {differs}")
     return Compared(len(same), differs[0] if differs else None)
+
+
+def compare_disc(disc: RescueDisc, raw: RawDisc, check: Callable[[str], None]) -> int:
+    """How many places of DISC's image the RAW disc in the closed drive holds too
+    (same_disc). Another disc stops 275: it adds nothing to that image."""
+    compared = same_disc(raw, disc.image, disc.got(), check)
+    if compared.differs is not None:
+        stop("275", "the rescue", Place("D", disc.nr, next="`my-nimbie reject go`, then the right disc into the hopper",
+                                        where=f"the disc in the closed drive is not the one of '{disc.saved_in}'"),
+             f"another film at sector {compared.differs:,}")
+    return compared.places
 
 
 RESCUE_STARTS: Final = 6        # a place that loses the drive ends each start of ddrescue: so many for one disc
@@ -7536,6 +7551,7 @@ def _read_raw(nimbie: NimbieDevice, status: BatchStatus, disc: RescueDisc, raw: 
             if found is None:
                 return
             raw = found
+            compare_disc(disc, raw, check)   # its tray was open
         status.update("rescuing")
         check("before ddrescue")
         back = start % 2 == 1
@@ -7749,18 +7765,14 @@ def _known_disc(nimbie: NimbieDevice, status: BatchStatus, disc: RescueDisc) -> 
     raw = raw_disc(nimbie, status, disc.nr, False, check)
     if raw is None:
         return False
-    compared = same_disc(raw, disc.image, disc.got(), check)
-    if compared.differs is not None:
-        stop("275", "the rescue", Place("D", disc.nr, next="`my-nimbie reject go`, then the right disc into the hopper",
-                                        where=f"the disc in the closed drive is not the one of '{disc.saved_in}'"),
-             f"another film at sector {compared.differs:,}")
-    if compared.places < PLACES_NEEDED:
+    places = compare_disc(disc, raw, check)
+    if places < PLACES_NEEDED:
         anew = status.run.command(str(disc.nr - 1), "--use-loaded", "--force")
-        cannot_go_on(disc.saved_in, f"only {compared.places} places could be compared with the disc in the drive "
+        cannot_go_on(disc.saved_in, f"only {places} places could be compared with the disc in the drive "
                      f"({PLACES_NEEDED} are needed)",
                      f"wipe the disc, then the same command; or read it anew: `{anew}`", nr=disc.nr)
     msg(f"  Disc #{disc.nr} is the one of the saved rescue: {_format_size(raw.sectors * SECTOR)}, "
-        f"{compared.places} of {compared.places} places the same")
+        f"{places} of {places} places the same")
     return True
 
 
@@ -23293,7 +23305,7 @@ class TestRawDisc(_EjectRun):
         return "".join(f"           Type: DVD-R                Name: {x}\n" for x in devices)
 
     def raw(self, media: str, after: str = "", length: str = "<integer>8589934592</integer>",
-            lost: bool = False) -> tuple[RawDisc | None, str]:
+            lost: bool = False, check: Callable[[str], None] = lambda _when: None) -> tuple[RawDisc | None, str]:
         """raw_disc for #44 while drutil shows MEDIA, and AFTER once the tray was
         closed; LENGTH is diskutil's TotalSize. It, and what was printed."""
         import contextlib, io
@@ -23312,13 +23324,26 @@ class TestRawDisc(_EjectRun):
         status = BatchStatus("readdvd", os.path.join(s, "mnt"), os.path.join(s, "out"), mode="batch",
                              result_file=os.path.join(s, "result"))
         with self.clock, contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            found = raw_disc(nimbie, status, 44, lost, lambda _when: None)
+            found = raw_disc(nimbie, status, 44, lost, check)
         return found, out.getvalue()
 
     def test_a_disc_the_drive_shows_is_taken_as_it_lies(self) -> None:
         found, out = self.raw(self.shown("/dev/disk4"))
         self.assertEqual(found, RawDisc(f"{scratch()}/rdisk4", 4194304))
         self.assertEqual((self._tray_moves(), out), ([], ""))
+
+    def test_a_disc_just_loaded_is_waited_for_and_its_tray_stays_shut(self) -> None:
+        # 206 loads: macOS mounted the disc 6 s on average after the 5 s a load waits, 30 s at most
+        looks: list[str] = []
+
+        def check(when: str) -> None:
+            looks.append(when)
+            if len(looks) == 20:
+                Path(scratch(), "media").write_text(self.shown("/dev/disk4"))
+        found, out = self.raw(self.NONE, check=check)
+        self.assertEqual(found, RawDisc(f"{scratch()}/rdisk4", 4194304))
+        self.assertEqual((self._tray_moves(), out), ([], ""))
+        self.assertEqual(looks[:20], ["while the drive looked at its disc"] * 20)
 
     def test_a_drive_that_shows_none_opens_its_tray_before_anything_is_asked(self) -> None:
         # disc 457: `drutil status` said No Media though the disc lay in the closed drive; it came back as disk5
@@ -23815,6 +23840,30 @@ the hopper, then:
                     self.assertEqual([" -R -c 1024 " in x for x in self.starts()],
                                      [bool(k % 2) for k in range(len(self.starts()))])
                     self.assertEqual(self.lost, [False] + [True] * (len(self.starts()) - 1))
+
+    def test_another_disc_laid_in_while_the_tray_was_open_adds_nothing(self) -> None:
+        real = self.look
+        for length, where in ((self.sectors - 1, f"sector {self.sectors - 1:,}"), (self.sectors, r"sector [\d,]+")):
+            with self.subTest(length=length):
+                self.setUp()
+                self.faults(lost=[(1500, 1500)])
+                ours: list[bytes] = []
+
+                def swapped(nimbie: NimbieDevice, status: BatchStatus, nr: int, lost: bool,
+                            check: Callable[[str], None], length: int = length,
+                            ours: list[bytes] = ours) -> RawDisc | None:
+                    if not lost:
+                        return real(nimbie, status, nr, lost, check)
+                    ours.append(Path(self.saved, "disc.iso").read_bytes())
+                    self.comes_back_now()
+                    Path(self.raw).write_bytes(b"!" * (length * SECTOR))
+                    return RawDisc(self.raw, length)
+                setattr(self, "look", swapped)
+                with self.assertRaises(Stopped) as stopped:
+                    self.rescued()
+                self.assertRegex(stopped.exception.stop.line(), "the disc in the closed drive is not the one of "
+                                 rf"'{re.escape(self.saved)}'; another film at {where}; next: `my-nimbie reject go`")
+                self.assertEqual((len(self.starts()), ours), (1, [Path(self.saved, "disc.iso").read_bytes()]))
 
     def test_other_bad_places_beside_one_that_loses_the_drive(self) -> None:
         for bad, lost in (([(500, 500), (511, 530)], [(400, 499)]), ([(0, 40), (2000, 2003)], [(700, 720)]),
