@@ -6509,10 +6509,12 @@ class _ProgressMonitor:
     Owns the progress line at the bottom of the screen: the reader's output goes
     through print_line, which puts each line in its place."""
 
-    def __init__(self, source_size: int, target_dir: str, interval: float=0.5) -> None:
+    def __init__(self, source_size: int, target_dir: str, interval: float=0.5,
+                 have: Callable[[], int] | None = None) -> None:
         self.source_size = source_size
         self.target_dir = target_dir
         self.interval = interval
+        self._have = have   # what says how much is there, None: the size of TARGET_DIR
         self._stop = threading.Event()
         self._thread = None
         self._last_progress = ""
@@ -6562,8 +6564,8 @@ class _ProgressMonitor:
                 self._drawn = 0
         # Write final progress (don't delete — status may still read it)
         if self.source_size > 0:
-            copied = _get_dir_size(self.target_dir)
-            if success:
+            copied = self._copied()
+            if success and self._have is None:
                 # Command succeeded — report 100% regardless of measured size
                 # (filesystem overhead or caching can cause minor size discrepancy)
                 pct = 100.0
@@ -6580,12 +6582,16 @@ class _ProgressMonitor:
             except OSError:
                 pass
 
+    def _copied(self) -> int:
+        """How many bytes are there now."""
+        return self._have() if self._have is not None else _get_dir_size(self.target_dir)
+
     def _run(self) -> None:
         while not self._stop.is_set():
             self._stop.wait(self.interval)
             if self._stop.is_set():
                 break
-            copied = _get_dir_size(self.target_dir)
+            copied = self._copied()
             pct = min(100.0, (copied / self.source_size) * 100) if self.source_size > 0 else 0
             elapsed = time.time() - self._start_time
             elapsed_str = f"{int(elapsed // 60)}m {int(elapsed % 60):02d}s"
@@ -6734,18 +6740,16 @@ class _ReadPace:
         return None
 
 
-def _reader_watchdog(proc: subprocess.Popen[str], limit_min: float, too_long: threading.Event,
-                     dir_name: str = "", source_size: int = 0,
-                     monitor: _ProgressMonitor | None = None) -> None:
+def _reader_watchdog(proc: subprocess.Popen[str], pace: _ReadPace, too_long: threading.Event,
+                     copied_now: Callable[[], int], monitor: _ProgressMonitor | None = None) -> None:
     """The one owner of the reader kill: while PROC runs, polls `interrupted`
-    every READER_POLL_S and tracks output growth in DIR_NAME via _ReadPace.
+    every READER_POLL_S and tracks output growth, as COPIED_NOW says it, in PACE.
     Prints the one-time Slow disc notice when pace puts the end past 15 min,
     and ends the reader's group (_end_reader) once `interrupted` is set or
-    accumulated still time reaches LIMIT_MIN minutes (0: no limit)."""
-    pace = _ReadPace(limit_min, source_size, time.monotonic())
+    PACE's accumulated still time reaches its limit."""
     while proc.poll() is None:
         if not interrupted:
-            copied = _get_dir_size(dir_name) if dir_name else 0
+            copied = copied_now()
             notice = pace.tick(time.monotonic(), copied)
             if notice is not None:
                 dbg(f"_reader_watchdog: {notice.strip()}")
@@ -6763,18 +6767,34 @@ def _reader_watchdog(proc: subprocess.Popen[str], limit_min: float, too_long: th
         time.sleep(READER_POLL_S)
 
 
+@dataclasses.dataclass
+class CommandRun:
+    """What run_command works out itself for a disc's read, where a caller knows
+    better: None leaves it to run_command."""
+    size: int | None = None                 # how much there is, in bytes; None: what the mount point holds
+    have: Callable[[], int] | None = None   # how much of it is there; None: the size of the target folder
+    volume: str | None = None               # dvdbackup's -n; None: the mount point's last part
+    pace: _ReadPace | None = None           # what counts the minutes standing still; None: one for this command
+    again: str | None = None                # what stop 079 says comes next; None: as for every disc in the drive
+    # filled in by run_command: the last lines the command printed
+    said: collections.deque[str] = dataclasses.field(default_factory=lambda: collections.deque(maxlen=20))
+
+
 def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: str, dir_name: str,
-                status: BatchStatus | None=None, limit_min: float=0.0) -> tuple[int, float]:
+                status: BatchStatus | None=None, limit_min: float=0.0,
+                run: CommandRun | None=None) -> tuple[int, float]:
     """Run a shell command with variable expansion. Returns (exit_code, elapsed_secs);
     the exit code is READER_TOO_LONG when it was ended after standing still for
     LIMIT_MIN minutes in all (0: no limit).
 
     Streams output to the user in real time. A dvdbackup gets the flags a
     reliable read needs (_ensure_dvdbackup_flags).
-    Monitors copy progress by comparing source disc size vs target dir size.
+    Monitors copy progress by comparing source disc size vs target dir size;
+    RUN says it otherwise.
     """
+    run = CommandRun() if run is None else run
     cmd = expand_command(cmd_template, mount_point, disc_nr, target_dir, dir_name)
-    cmd = _ensure_dvdbackup_flags(cmd, mount_point)
+    cmd = _ensure_dvdbackup_flags(cmd, mount_point if run.volume is None else run.volume)
 
     msg(f"\n  Running: {cmd}")
     if status is not None:
@@ -6792,9 +6812,9 @@ def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: s
         dbg(f"run_command: ensured dir exists: {dir_name}")
 
     # Start progress monitor (measures source disc size, polls target dir)
-    source_size = _get_mount_size(mount_point)
+    source_size = _get_mount_size(mount_point) if run.size is None else run.size
     dbg(f"run_command: source disc size = {_format_size(source_size)}")
-    monitor = _ProgressMonitor(source_size, dir_name)
+    monitor = _ProgressMonitor(source_size, dir_name, have=run.have)
     monitor.start()
 
     start_time = time.time()
@@ -6810,8 +6830,9 @@ def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: s
         assert proc.stdout is not None  # stdout=PIPE
         dbg(f"run_command: reader pid {proc.pid}, its own session and group {proc.pid}")
         too_long = threading.Event()
-        watchdog = threading.Thread(target=_reader_watchdog,
-                                    args=(proc, limit_min, too_long, dir_name, source_size, monitor),
+        pace = _ReadPace(limit_min, source_size, time.monotonic()) if run.pace is None else run.pace
+        copied_now = run.have if run.have is not None else lambda: _get_dir_size(dir_name) if dir_name else 0
+        watchdog = threading.Thread(target=_reader_watchdog, args=(proc, pace, too_long, copied_now, monitor),
                                     name="reader-watchdog", daemon=True)
         watchdog.start()
         # Track subprocess globally so signal_handler and cancel can kill it
@@ -6822,6 +6843,7 @@ def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: s
         except OSError as e:
             dbg(f"run_command: {CMD_CHILD_PID_FILE} not written: {e}")
         for line in proc.stdout:
+            run.said.append(line.strip())
             monitor.print_line(line)
         proc.wait()
         watchdog.join()
@@ -6829,7 +6851,7 @@ def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: s
         monitor.stop(success=(proc.returncode == 0))
         dbg(f"run_command: exit code {proc.returncode}, elapsed {elapsed:.1f}s")
         if interrupted:   # before the rc: a read a signal ended is no failed read
-            stop("079", "the read", Place("D"),
+            stop("079", "the read", Place("D", next=run.again),
                  f"INTERRUPTED: {_signal_name()} ended the reader (rc {proc.returncode})", rc=130)
         vrb(f"  Command exited with code {proc.returncode} in {int(elapsed // 60)}m {int(elapsed % 60):02d}s")
         return READER_TOO_LONG if too_long.is_set() and proc.returncode != 0 else proc.returncode, elapsed
