@@ -6969,6 +6969,64 @@ def mark_read(path: str, cluster: Extent) -> None:
     _write_map(path, _with_state(_map_rows(path), cluster, "+"))
 
 
+def gaps_in(missing: Iterable[Extent], first: int, sectors: int) -> tuple[Extent, ...]:
+    """What of MISSING lies in the SECTORS from FIRST on."""
+    end = first + sectors
+    return tuple(Extent(max(p.first, first), min(p.last, end - 1))
+                 for p in missing if p.first < end and p.last >= first)
+
+
+@dataclasses.dataclass(frozen=True)
+class DiscFile:
+    """One file of a DVD's VIDEO_TS: the disc's sector it starts at, and how many it fills."""
+    name: str
+    first: int
+    sectors: int
+
+
+def disc_files(image: str, missing: Iterable[Extent]) -> tuple[DiscFile, ...]:
+    """The files of VIDEO_TS on the disc in IMAGE, in the order they lie there, by
+    its ISO 9660 directory; () for "not known": no such directory, or one of the
+    sectors it is read from is MISSING. A list that ended there would hide the gaps
+    of the files behind."""
+    gaps = tuple(missing)
+
+    def listed(f: IO[bytes], folder: bytes) -> dict[str, bytes]:
+        """The directory records in the folder of the record FOLDER, by name; {} for "not known"."""
+        first, size = int.from_bytes(folder[2:6], "little"), int.from_bytes(folder[10:14], "little")
+        f.seek(first * SECTOR)
+        data = f.read(size)
+        if len(data) < size or gaps_in(gaps, first, -(-size // SECTOR)):
+            return {}
+        records: dict[str, bytes] = {}
+        at = 0
+        while at < size:
+            record = data[at:at + data[at]]
+            if not record:   # no record crosses a sector's end: the next one starts in the next sector
+                at = (at // SECTOR + 1) * SECTOR
+                continue
+            if len(record) < max(34, data[at]):
+                return {}
+            records[record[33:33 + record[32]].decode("latin-1").partition(";")[0]] = record
+            at += len(record)
+        return records
+
+    try:
+        with open(image, "rb") as f:
+            f.seek(16 * SECTOR)
+            volume = f.read(SECTOR)
+            if volume[1:6] != b"CD001":
+                return ()
+            folder = listed(f, volume[156:190]).get("VIDEO_TS")
+            records = {} if folder is None else listed(f, folder)
+    except OSError as e:
+        dbg(f"disc_files: {image}: {e.strerror}")
+        return ()
+    files = [DiscFile(name, int.from_bytes(r[2:6], "little"), -(-int.from_bytes(r[10:14], "little") // SECTOR))
+             for name, r in records.items() if not r[25] & 2]   # 2: a folder, also the two that stand for `.` and `..`
+    return tuple(sorted(files, key=lambda x: x.first))
+
+
 # ---------------------------------------------------------------------------
 # Resolve batch flavor → on_load key + target_dir
 # ---------------------------------------------------------------------------
@@ -21798,6 +21856,67 @@ class TestRescueMap(unittest.TestCase):
         with mock.patch.object(os, "replace", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             begin_again(self.path, back=False)
         self.assertEqual(Path(self.path).read_text(), before)
+
+
+def _write_iso(path: str, files: Sequence[tuple[str, bytes]], first: int = 24, in_second: int = 0) -> int:
+    """A disc's image PATH: an ISO 9660 directory whose VIDEO_TS holds FILES, (name,
+    whole sectors of content) each, one behind the other from sector FIRST on; the
+    last IN_SECOND of them listed in the folder's second sector. Its sectors."""
+    def record(name: bytes, at: int, size: int, folder: bool = False) -> bytes:
+        r = bytearray(33 + len(name) + (len(name) + 1) % 2)
+        r[0], r[25], r[32] = len(r), 2 if folder else 0, len(name)
+        r[2:6], r[10:14] = at.to_bytes(4, "little"), size.to_bytes(4, "little")
+        r[33:33 + len(name)] = name
+        return bytes(r)
+    folder_size = 2 * SECTOR if in_second else SECTOR
+    dots = record(b"\0", 18, SECTOR, True) + record(b"\1", 18, SECTOR, True)
+    records: list[bytes] = []
+    at = first
+    for name, data in files:
+        records.append(record(f"{name};1".encode(), at, len(data)))
+        at += len(data) // SECTOR
+    split = len(files) - in_second
+    volume = bytearray(SECTOR)
+    volume[:6] = b"\1CD001"
+    volume[156:190] = record(b"\0", 18, SECTOR, True)
+    with open(path, "wb") as f:
+        f.write(bytes(16 * SECTOR) + volume + bytes(SECTOR))
+        f.write((dots + record(b"VIDEO_TS", 19, folder_size, True)).ljust(SECTOR, b"\0"))
+        f.write((dots + b"".join(records[:split])).ljust(SECTOR, b"\0") + b"".join(records[split:]))
+        f.seek(first * SECTOR)
+        f.write(b"".join(data for _, data in files))
+    return at
+
+
+class TestDiscFiles(unittest.TestCase):
+    """disc_files: where a DVD's files lie, by the directory in its image."""
+
+    def setUp(self) -> None:
+        self.image = os.path.join(new_scratch(), "disc.iso")
+
+    def test_the_files_and_where_they_lie(self) -> None:
+        _write_iso(self.image, [("VIDEO_TS.IFO", bytes(2 * SECTOR)), ("VTS_01_1.VOB", b"\x55" * 30 * SECTOR)])
+        self.assertEqual(disc_files(self.image, [Extent(24, 25), Extent(20, 23)]),
+                         (DiscFile("VIDEO_TS.IFO", 24, 2), DiscFile("VTS_01_1.VOB", 26, 30)))
+
+    def test_a_directory_with_a_gap_is_not_known(self) -> None:
+        files = [(f"VTS_0{k}_1.VOB", b"\x55" * SECTOR) for k in range(1, 4)]
+        _write_iso(self.image, files, in_second=1)
+        self.assertEqual([x.name for x in disc_files(self.image, ())], [name for name, _ in files])
+        whole = Path(self.image).read_bytes()
+        for gone in (16, 18, 19, 20):   # the volume, the root folder, the two sectors of VIDEO_TS
+            with self.subTest(gone):
+                Path(self.image).write_bytes(whole[:gone * SECTOR] + bytes(SECTOR) + whole[(gone + 1) * SECTOR:])
+                self.assertEqual(disc_files(self.image, [Extent(gone, gone)]), ())
+
+    def test_what_is_no_directory_is_not_known(self) -> None:
+        self.assertEqual(disc_files(self.image, ()), ())   # no image at all
+        _write_iso(self.image, [("VTS_01_1.VOB", b"\x55" * SECTOR)])
+        whole = Path(self.image).read_bytes()
+        for cut in (whole[:10 * SECTOR], whole[:19 * SECTOR], bytes(len(whole)),
+                    whole[:19 * SECTOR] + b"\x07" * SECTOR + whole[20 * SECTOR:]):
+            Path(self.image).write_bytes(cut)
+            self.assertEqual(disc_files(self.image, ()), ())
 
 
 class TestExistingTarget(unittest.TestCase):
