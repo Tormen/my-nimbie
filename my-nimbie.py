@@ -890,6 +890,7 @@ TRAY_OPEN_S: Final = 15.0     # TRAY_OPEN_OK: bit 5 reads 1 at two reads 1 s apa
 BIT3_WAIT_S: Final = 5.0      # bit 3 is polled (1 s) this long after an open: how late it reports is not observed
 RETRACT_S: Final = 0.8        # after S07, before the state read and the close (README "Dropper Retraction Delay")
 DRUTIL_S: Final = 30.0        # `drutil status`
+DRUTIL_QUIET_S: Final = 30.0  # how long it may answer nothing at all (rc 0), as while the drive takes its disc in
 # The waits of `eject` and `reject`
 PRE_LIFT_S: Final = 1.0       # after the open (TRAY_OPEN_OK), before the bit-3 poll and LIFT
 LIFT_SETTLE_S: Final = 16.0   # after LIFT's AT+O, before the state read that says whether it lifted
@@ -4626,21 +4627,30 @@ def in_drive(evidence: str) -> NoReturn:
     stop("124", "load", Place("D", "?"), f"a disc is in the drive: {evidence}")
 
 
-def drutil_media() -> str:
+def drutil_media(place: Place = Place("N")) -> str:
     """What `drutil status` shows in the drive: its `Type:` ("" for No Media).
-    One that fails (rc != 0, a timeout, no `Type:` line) stops N (127)."""
-    try:
-        r = run_tool("drutil", "status", timeout=DRUTIL_S)
-    except (OSError, subprocess.SubprocessError) as e:   # subprocess.TimeoutExpired
-        why = f"{type(e).__name__}: {e}"
-    else:
+    One that answers nothing (rc 0, no output) is asked again for DRUTIL_QUIET_S:
+    a drive that just took its disc in did so. One that fails (rc != 0, a timeout,
+    still no `Type:` line) stops 127 at PLACE, where the caller knows the disc is."""
+    end = time.monotonic() + DRUTIL_QUIET_S
+    while True:
+        try:
+            r = run_tool("drutil", "status", timeout=DRUTIL_S)
+        except (OSError, subprocess.SubprocessError) as e:   # subprocess.TimeoutExpired
+            why = f"{type(e).__name__}: {e}"
+            break
+        if r.returncode == 0 and not (r.stdout + r.stderr).strip() and time.monotonic() < end:
+            dbg("drutil_media: `drutil status` answered nothing; asked again")
+            time.sleep(1)
+            continue
         types = [ln.split("Type:", 1)[1].split("Name:", 1)[0].strip() for ln in r.stdout.splitlines() if "Type:" in ln]
         if r.returncode == 0 and types:
             dbg(f"drutil_media: Type: {types[0]}")
             return "" if "No Media" in types[0] else types[0]
         first = (r.stdout.strip() or r.stderr.strip() or "no output").splitlines()[0].strip()
         why = f"rc {r.returncode}, {first}" + ("" if types else " (no `Type:` line)")
-    stop("127", "drutil status", Place("N"), f"drutil status failed: {why}")
+        break
+    stop("127", "drutil status", place, f"drutil status failed: {why}")
 
 
 # Bit 1 is the hopper's only evidence, and a disc lying flat in the hopper reads 0 as an empty one does
@@ -5755,7 +5765,7 @@ class NimbieDevice:
         self.close_tray(Place("T", nr))
         recheck_end = time.monotonic() + RECHECK_MEDIA_S
         while True:
-            media = drutil_media()
+            media = drutil_media(Place("D", nr))
             if media:
                 dbg(f"recheck_no_media: {n}: drive reports {media} again after tray close")
                 msg(f"  Drive reports {media} for {n} again after tray close.")
@@ -7385,11 +7395,12 @@ def _raw_device(device: str) -> str:
 
 
 def _disc_sectors(device: str) -> int:
-    """The length of the disc at DEVICE; 0 when macOS does not tell it."""
+    """The length of the disc at DEVICE; 0 when macOS does not tell it. `Size` is
+    the disc's; `TotalSize` is its file system's while that is mounted."""
     import plistlib, xml.parsers.expat
     try:
         r = run_tool("diskutil", "info", "-plist", device, timeout=RAW_DISC_S)
-        told: object = plistlib.loads(r.stdout.encode()).get("TotalSize") if r.returncode == 0 else None
+        told: object = plistlib.loads(r.stdout.encode()).get("Size") if r.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError, xml.parsers.expat.ExpatError) as e:
         dbg(f"_disc_sectors: {device}: {type(e).__name__}: {e}")
         told = None
@@ -7511,7 +7522,8 @@ def compare_disc(disc: RescueDisc, raw: RawDisc, check: Callable[[str], None]) -
     if compared.differs is not None:
         stop("275", "the rescue", Place("D", disc.nr, next="`my-nimbie reject go`, then the right disc into the hopper",
                                         where=f"the disc in the closed drive is not the one of '{disc.saved_in}'"),
-             f"another film at sector {compared.differs:,}")
+             f"another film at sector {compared.differs:,}" if raw.sectors == (saved := os.path.getsize(disc.image) // SECTOR)
+             else f"it has {raw.sectors:,} sectors, the saved one {saved:,}")
     return compared.places
 
 
@@ -23506,13 +23518,21 @@ class TestRawDisc(_EjectRun):
     closed once when the drive shows none or has lost it (disc 457)."""
 
     NONE: Final = "           Type: No Media Inserted\n"
-    # `drutil status` answers <scratch>/media, which a close replaces by <scratch>/media-after when it is there
+    # `drutil status` answers <scratch>/media, which a close replaces by <scratch>/media-after when it is there; it
+    # answers nothing once per line of <scratch>/quiet, from that close on
     DRUTIL: Final = _FAKE_TOOLS["drutil"].replace(
         "*\" tray close \"*) echo in > '{S}/tray' ;;",
         "*\" tray close \"*) echo in > '{S}/tray'; [ ! -e '{S}/media-after' ] || mv '{S}/media-after' '{S}/media' ;;"
-    ).replace("*\" status \"*) printf", "*\" status \"*) cat '{S}/media' ;; *\" never \"*) printf")
+    ).replace("*\" status \"*) printf", "*\" status \"*) if [ -s '{S}/quiet' ] && [ ! -e '{S}/media-after' ]; "
+              "then sed 1d '{S}/quiet' > '{S}/q'; mv '{S}/q' '{S}/quiet'; else cat '{S}/media'; fi ;; *\" never \"*) printf")
     DISKUTIL: Final = _FAKE_TOOLS["diskutil"].replace(
         "  *) exit 1 ;;", "  info) cat '{S}/plist' ;;\n  *) exit 1 ;;")
+
+    @staticmethod
+    def plist(size: str, volume: str = "<integer>614400</integer>") -> str:
+        """What `diskutil info -plist` tells of a mounted disc: its SIZE and its VOLUME's."""
+        return ('<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>'
+                f"<key>Size</key>{size}<key>TotalSize</key>{volume}</dict></plist>\n")
 
     @staticmethod
     def shown(*devices: str) -> str:
@@ -23520,19 +23540,20 @@ class TestRawDisc(_EjectRun):
         return "".join(f"           Type: DVD-R                Name: {x}\n" for x in devices)
 
     def raw(self, media: str, after: str = "", length: str = "<integer>8589934592</integer>",
-            lost: bool = False, check: Callable[[str], None] = lambda _when: None) -> tuple[RawDisc | None, str]:
+            lost: bool = False, check: Callable[[str], None] = lambda _when: None,
+            volume: str = "<integer>614400</integer>", quiet: int = 0) -> tuple[RawDisc | None, str]:
         """raw_disc for #44 while drutil shows MEDIA, and AFTER once the tray was
-        closed; LENGTH is diskutil's TotalSize. It, and what was printed."""
+        closed and it had answered nothing QUIET times; LENGTH is diskutil's Size
+        and VOLUME its TotalSize. It, and what was printed."""
         import contextlib, io
         s = scratch()
         self._drutil(self.DRUTIL)
+        Path(s, "quiet").write_text("x\n" * quiet)
         write_fake_tool(s, "diskutil", self.DISKUTIL)
         Path(s, "media").write_text(media)
         if after:
             Path(s, "media-after").write_text(after)
-        Path(s, "plist").write_text(f'''<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict><key>TotalSize</key>{length}</dict></plist>
-''')
+        Path(s, "plist").write_text(self.plist(length, volume))
         out = io.StringIO()
         nimbie = NimbieDevice(ctx="run")
         nimbie.dev = self._in_drive()
@@ -23546,6 +23567,25 @@ class TestRawDisc(_EjectRun):
         found, out = self.raw(self.shown("/dev/disk4"))
         self.assertEqual(found, RawDisc(f"{scratch()}/rdisk4", 4194304))
         self.assertEqual((self._tray_moves(), out), ([], ""))
+
+    def test_a_mounted_disc_has_the_length_of_the_disc_not_of_its_file_system(self) -> None:
+        # disc 394, 2026-12-25: mounted, TotalSize was 273 sectors short; the image missed the disc's end, and once the
+        # disc was no longer mounted `--resume` took it for another one (275)
+        for volume in ("3956701184", "3957260288"):   # mounted, not mounted
+            found, _ = self.raw(self.shown("/dev/disk4"), length="<integer>3957260288</integer>",
+                                volume=f"<integer>{volume}</integer>")
+            self.assertEqual(found, RawDisc(f"{scratch()}/rdisk4", 1932256))
+
+    def test_a_drive_that_answers_nothing_after_its_tray_closed_is_asked_again(self) -> None:
+        # disc 394, 2026-12-25 17:18: `drutil status` gave rc 0 and no line once, and that ended the rescue (127)
+        found, out = self.raw(self.NONE, after=self.shown("/dev/disk4"), quiet=3)
+        self.assertEqual(found, RawDisc(f"{scratch()}/rdisk4", 4194304), out)
+        with self.assertRaises(Stopped) as e:
+            self.raw(self.NONE, after=self.shown("/dev/disk4"), quiet=99)
+        said = e.exception.stop.line()
+        self.assertIn("stopped at drutil status: #44 ", said)
+        self.assertIn("in the closed drive", said)
+        self.assertNotIn("nothing in hand", said)
 
     def test_a_disc_just_loaded_is_waited_for_and_its_tray_stays_shut(self) -> None:
         # 206 loads: macOS mounted the disc 6 s on average after the 5 s a load waits, 30 s at most
@@ -24058,7 +24098,8 @@ the hopper, then:
 
     def test_another_disc_laid_in_while_the_tray_was_open_adds_nothing(self) -> None:
         real = self.look
-        for length, where in ((self.sectors - 1, f"sector {self.sectors - 1:,}"), (self.sectors, r"sector [\d,]+")):
+        for length, seen in ((self.sectors - 1, f"it has {self.sectors - 1:,} sectors, the saved one {self.sectors:,}"),
+                             (self.sectors, r"another film at sector [\d,]+")):
             with self.subTest(length=length):
                 self.setUp()
                 self.faults(lost=[(1500, 1500)])
@@ -24077,7 +24118,7 @@ the hopper, then:
                 with self.assertRaises(Stopped) as stopped:
                     self.rescued()
                 self.assertRegex(stopped.exception.stop.line(), "the disc in the closed drive is not the one of "
-                                 rf"'{re.escape(self.saved)}'; another film at {where}; next: `my-nimbie reject go`")
+                                 rf"'{re.escape(self.saved)}'; {seen}; next: `my-nimbie reject go`")
                 self.assertEqual((len(self.starts()), ours), (1, [Path(self.saved, "disc.iso").read_bytes()]))
 
     def test_other_bad_places_beside_one_that_loses_the_drive(self) -> None:
@@ -24334,9 +24375,7 @@ class TestRescueRun(_DamagedDisc):
         self.script("drutil", TestRawDisc.DRUTIL)
         self.script("caffeinate", _FAKE_TOOLS["caffeinate"])
         self.in_drive(False)
-        Path(self.s, "plist").write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict><key>TotalSize</key><integer>{self.sectors * SECTOR}</integer></dict></plist>
-""")
+        Path(self.s, "plist").write_text(TestRawDisc.plist(f"<integer>{self.sectors * SECTOR}</integer>"))
         for x in self.files:   # the mounted disc: every file with its size and an old time, no bytes
             path = Path(self.s, "mnt", "VIDEO_TS", x.name)
             path.parent.mkdir(exist_ok=True)
