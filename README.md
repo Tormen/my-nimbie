@@ -557,7 +557,9 @@ the absolute folder that holds `VIDEO_TS`, `title` the title in it to encode, `l
 its suffix: `.mkv`, `.mp4`, `.m4v` or `.avi`. Until the film is whole, it has another name,
 such as `<output>.mkv.UNFINISHED`. An encoder also gets the descriptor of a lock that it
 holds until it ends, so a second one is refused. The copy of a damaged disc can have holes:
-an encoder has to read on behind them, as HandBrake does with `--no-dvdnav`.
+an encoder has to read on behind them, as HandBrake does with `--no-dvdnav`. One that does
+all this is [my-handbrake](https://github.com/Tormen/my-handbrake), with its settings by
+name: `encode = my-handbrake table encode tvDVD`.
 
 **Into the library.** `--import SERIES` gives each encoded film of the series its name,
 moves it into the show's folder for new recordings and runs your sort command, which puts
