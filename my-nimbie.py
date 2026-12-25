@@ -56,10 +56,10 @@ _HOPPER_EMPTY_WHERE: Final = "the tray went out and back in empty, nothing in ha
 
 
 # The flags a next sets itself: RunLine drops them from the typed line, with
-# the value that follows the two that take one (`--offset 205`; `--offset=205`
+# the value that follows the three that take one (`--offset 205`; `--offset=205`
 # is one word). Full names only: the parsers take no abbreviation.
-_RUN_VALUED: Final = ("--offset", "--max")
-_RUN_SET: Final = ("--offset", "--max", "--use-loaded", "--force")
+_RUN_VALUED: Final = ("--offset", "--max", "--resume")
+_RUN_SET: Final = ("--offset", "--max", "--resume", "--use-loaded", "--force")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -78,7 +78,12 @@ class RunLine:
     def command(self, offset: str, *flags: str) -> str | None:
         """`<the typed line> --offset OFFSET [--max <discs left>] FLAGS`, the
         flags a next sets dropped from the typed words; None when the run's max
-        leaves no disc after OFFSET. OFFSET may be a placeholder (`<K>`)."""
+        leaves no disc after OFFSET. OFFSET may be a placeholder (`<K>`). For the
+        disc of a typed --resume its own line (resume), but with --force: that
+        one reads the disc anew."""
+        saved = self.typed("--resume")
+        if saved is not None and offset == str(self.first - 1) and "--force" not in flags:
+            return self.resume(saved, *flags)
         kept: list[str] = []
         skip = False
         for a in self.argv:
@@ -102,13 +107,20 @@ class RunLine:
     def resume(self, saved: str, *flags: str) -> str:
         """The line that goes on with the rescue saved in SAVED, `next readdvd FLAGS
         --resume SAVED`, with the --config that was typed: SAVED says all the rest."""
-        config: list[str] = []
+        config = self.typed("--config", "-c")
+        return shlex.join(["my-nimbie", *(() if config is None else ("--config", config)), "next", "readdvd",
+                           *flags, "--resume", saved])
+
+    def typed(self, *names: str) -> str | None:
+        """The value of the option NAMES as typed, `--option VALUE` or `--option=VALUE`; None without one."""
         for word, value in zip(self.argv, (*self.argv[1:], "")):
-            if word in ("-c", "--config"):
-                config = [word, value]
-            elif word.startswith("--config="):
-                config = [word]
-        return shlex.join(["my-nimbie", *config, "next", "readdvd", *flags, "--resume", saved])
+            if word in names:
+                return value
+            if word.startswith("--") and "=" in word and word.split("=", 1)[0] in names:
+                return word.split("=", 1)[1]
+            if word[:2] in names and word[2:]:   # `-cFILE`
+                return word[2:]
+        return None
 
     def ended(self) -> str:
         """What a next says when the run's max is used up: which limit, typed or the config's, ended it where."""
@@ -636,6 +648,7 @@ _my-nimbie() {
                         '--pause-on-err[Pause on command error, keep disc in drive]'
                         '--use-loaded[Process disc already in drive as first disc]'
                         '--read-limit[End a read after N minutes standing still (<10 MB/min)]:minutes:'
+                        '--rescue-limit[End the rescue of a damaged DVD after N minutes standing still]:minutes:'
                         '1:flavor:->flavor'
                     )
                     if [[ $line[1] == batch ]]; then
@@ -643,6 +656,8 @@ _my-nimbie() {
                         subcmd_args+=('--front-bin[Pause with N discs in the front bin]:n:')
                         subcmd_args+=('--lower-bin[Pause with N discs below the Nimbie]:n:')
                         subcmd_args+=('--stop-after-failures[Stop at N unreadable discs in a row]:n:')
+                    else
+                        subcmd_args+=('--resume[Go on with the rescue saved in <folder>.RESCUE]:dir:_directories')
                     fi
                     _arguments -s : $subcmd_args
                     case $state in
@@ -926,6 +941,7 @@ DEFAULT_CONFIG = {
         "on_load_rip_dvd":     '',
         "on_load_rip_audiocd": '',
         "on_load_read_dvd":    '',
+        "dvd_rescue": "",
         "on_validate": "",
         "get_episode_infos": "",
         "encode": "",
@@ -950,6 +966,7 @@ DEFAULT_CONFIG = {
         "lower_bin_capacity": "15",
         "stop_after_failures": "3",
         "read_limit": "15",
+        "rescue_limit": "30",
         "load_settle_time": "5",
         "mount_timeout":   "60",
         "poll_interval":   "2",
@@ -3066,7 +3083,8 @@ class BatchStatus:
 
         elapsed:       command runtime only (seconds)
         total_elapsed: total processing time including loading (seconds), defaults to elapsed
-        fail_reason:   optional human-readable reason for failure (e.g. from _verify_disc_read)
+        fail_reason:   what ends the result line in brackets: why it failed (e.g. from _verify_disc_read),
+                       or "rescued"
         """
         entry: DiscResult = {
             "index": index,
@@ -3084,10 +3102,13 @@ class BatchStatus:
         self._append_result_file(entry)
         self._write_file()
 
-    def record_accept(self, index: int | None=None, dir_name: str="", source_size: int=0, elapsed: float=0.0, total_elapsed: float | None=None) -> None:
+    def record_accept(self, index: int | None=None, dir_name: str="", source_size: int=0, elapsed: float=0.0,
+                      total_elapsed: float | None=None, how: str="") -> None:
+        """HOW ends the disc's result line, in brackets: "rescued"; "" for a read as every other."""
         self.accepted += 1
         if index is not None:
-            self.record_disc(index, dir_name, source_size, elapsed, 0, "successful", total_elapsed=total_elapsed)
+            self.record_disc(index, dir_name, source_size, elapsed, 0, "successful", total_elapsed=total_elapsed,
+                             fail_reason=how)
         self.update("accepted")
 
     def record_reject(self, index: int | None=None, dir_name: str="", source_size: int=0, elapsed: float=0.0, rc: int=1,
@@ -3902,6 +3923,11 @@ def generate_example_config():
     # (mkdir -p is redundant here but harmless)
     on_load_READ_DVD = dvdbackup -i "$MOUNT_POINT" -o "$DIR_NAME" -M -v
 
+    # dvd_rescue = ddrescue     # in case of read error(s): read what
+    #                           # the disc still gives with GNU
+    #                           # ddrescue; empty: no rescue
+    dvd_rescue =
+
     # Optional: set a default for "batch" without a flavor.
     # Can be a full command or a flavor name (synonym):
     # on_load_DEFAULT = ripdvd
@@ -4000,9 +4026,13 @@ def generate_example_config():
     stop_after_failures = 3     # default: 3
 
     # Minutes a readdvd may stand still in all (<10 MB/min) across one disc;
-    # then the read is ended and the disc counts as unreadable.
+    # then the read is ended.
     # A slow steady read is waited out (0 = no limit).
     read_limit = 15             # default: 15
+
+    rescue_limit = 30           # minutes the rescue of a damaged DVD
+                                # may stand still in all (<10 MB/min);
+                                # 0 = no limit
 
     # Seconds to wait after loading before checking if disc mounted
     load_settle_time = 5        # default: 5
@@ -4244,6 +4274,8 @@ class CliNaming(TypedDict, total=False):
     idx_offset: int | None
 
 
+RESCUE_LIMIT_HELP: Final = ("end the rescue of a damaged DVD after MIN minutes standing still in all (0 = no limit; "
+                            "default: config rescue_limit, 30)")
 OFFSET_HELP: Final = ("offset added to the disc number for {{INDEX}} (default: 0): the first disc's number - 1. "
                       "E.g. --offset 209 → first disc is 210, then 211, ...")
 
@@ -6306,19 +6338,25 @@ def preserve_video_ts_times(source_dir: str | None, copy_dir: str) -> int:
 
 
 ExistAction = Literal["ok", "overwrite", "stop"]
+RESCUE: Final = ".RESCUE"   # what the folder of a disc's rescue adds to the name of the disc's own
 
 
 def _check_existing_dir(dir_name: str, force: bool=False) -> tuple[ExistAction, str]:
     """What to do with the disc's target folder DIR_NAME before its read:
-    ("ok", "") when there is none; with --force ("overwrite", <the warning>): it
-    is moved to the Trash and read again; else ("stop", <its size>): the run
-    stops with the disc in the drive, since a folder of the same size proves
-    nothing (its number may repeat an earlier run's, for another disc)."""
-    if not dir_name or not os.path.isdir(dir_name):
+    ("ok", "") when there is none, and no saved rescue of it (DIR_NAME.RESCUE);
+    with --force ("overwrite", <the warning>): they are moved to the Trash and the
+    disc is read again; else ("stop", <its size>): the run stops with the disc in
+    the drive, since a folder of the same size proves nothing (its number may
+    repeat an earlier run's, for another disc)."""
+    there = [x for x in (dir_name, f"{dir_name}{RESCUE}") if dir_name and os.path.isdir(x)]
+    if not there:
         return ("ok", "")
-    existing_size = _format_size(_get_dir_size(dir_name))
+    existing_size = _format_size(sum(map(_get_dir_size, there)))
     if force:
-        return ("overwrite", f"  Target dir exists ({existing_size}) — --force: moving it to the Trash and re-reading.")
+        what = ("Target dir and saved rescue exist" if len(there) == 2 else
+                "Target dir exists" if there[0] == dir_name else "A saved rescue exists")
+        return ("overwrite", f"  {what} ({existing_size}) — --force: moving {'them' if len(there) == 2 else 'it'} to "
+                             "the Trash and re-reading.")
     return ("stop", existing_size)
 
 
@@ -6327,28 +6365,53 @@ def stop_existing_target(status: BatchStatus, nr: int, dir_name: str, size: str,
     """Stop D: #NR's target folder DIR_NAME exists (SIZE). Its next is D's own:
     `--force` when RECORDED, the stop this run read before it rotated
     STATUS_FILE, is #NR's at this same folder; else the hint that the number may
-    repeat an earlier run's. STATUS_FILE gets the folder first, so the stop it
-    records holds it."""
+    repeat an earlier run's. Beside a saved rescue it names the line that goes on
+    with it. STATUS_FILE gets the folder first, so the stop it records holds it."""
     run = Place("D", nr, status.flavor, status.mode, run=status.run)
-    if recorded is not None and recorded.nr == nr and recorded.disc_target_dir == dir_name:
+    saved = f"{dir_name}{RESCUE}"
+    evidence = f"#{nr}: '{dir_name}' exists ({size})"
+    if os.path.isdir(saved):
+        evidence = f"#{nr}: a rescue is saved in '{saved}'"
+        nxt = (f"go on with it: `{status.run.resume(saved, '--use-loaded')}`; or read the disc anew, the saved rescue "
+               f"goes to the Trash: {run.again(str(nr - 1), '--use-loaded', '--force')}")
+    elif recorded is not None and recorded.nr == nr and recorded.disc_target_dir == dir_name:
         nxt = f"{run.again(str(nr - 1), '--use-loaded', '--force')}: it reads #{nr} again and trashes the folder"
     else:
         nxt = (f"its number may repeat an earlier run's: {run.again('<K>', '--use-loaded')}, K the last number "
                f"the result file {status.result_file} lists; add `--force` only if '{dir_name}' holds this same disc")
     status.update("target exists", disc_target_dir=dir_name)
-    stop("080", "the target folder", Place("D", nr, status.flavor, status.mode, next=nxt),
-         f"#{nr}: '{dir_name}' exists ({size})")
+    stop("080", "the target folder", Place("D", nr, status.flavor, status.mode, next=nxt), evidence)
 
 
-def trash_dir(path: str) -> None:
-    """Move the old target folder PATH to the Trash (recoverable) before the disc
-    is read into it again; when trash fails, stop D: the disc stays in the drive
-    and is not read."""
+def _to_trash(path: str) -> str:
+    """Move the folder PATH to the Trash (recoverable); why it could not be, "" when it is there."""
     r = run_tool("trash", path)
     if r.returncode != 0:
         first = ((r.stderr or r.stdout).strip().splitlines() or [""])[0]
-        stop("078", "the old target folder", Place("D"), f"cannot trash '{path}': rc {r.returncode}, {first}")
-    dbg(f"trash_dir: {path} is in the Trash")
+        return f"cannot trash '{path}': rc {r.returncode}, {first}"
+    dbg(f"_to_trash: {path} is in the Trash")
+    return ""
+
+
+def trash_dir(path: str) -> None:
+    """Move the old target folder PATH to the Trash before the disc is read into
+    it again; when trash fails, stop D: the disc stays in the drive and is not read."""
+    if why := _to_trash(path):
+        stop("078", "the old target folder", Place("D"), why)
+
+
+def trash_target(dir_name: str) -> None:
+    """--force: what stands at a disc's target folder DIR_NAME goes to the Trash, with its saved rescue."""
+    for path in (dir_name, f"{dir_name}{RESCUE}"):
+        if os.path.isdir(path):
+            trash_dir(path)
+
+
+def trash_rescue(dir_name: str) -> None:
+    """The saved rescue of a disc that counts as read, in DIR_NAME, goes to the
+    Trash; one that cannot go is said and stays: the run goes on."""
+    if why := _to_trash(f"{dir_name}{RESCUE}"):
+        warn(why)
 
 
 def disc_label(run_nr: str | int, offset: str | int | None) -> str:
@@ -6425,14 +6488,15 @@ def in_a_row(failed: list[int]) -> str:
 
 
 def drop_unreadable(nimbie: NimbieDevice, status: BatchStatus, nr: int, why: str, rc: int, dir_name: str = "",
-                    size: int = 0, elapsed: float = 0.0) -> None:
+                    size: int = 0, elapsed: float = 0.0, copy: str = "") -> None:
     """Disc #NR cannot be read (WHY): its folder set aside, the disc dropped below
-    the Nimbie and recorded FAILED. While macOS keeps it mounted the run waits
-    before the REJECT (unmount_or_wait), and again when the drive had lost the disc
-    and sees it once more; a stop request then stops 227 D, the disc in the closed
-    drive. So the front bin holds only discs that were read, and the batch goes on."""
+    the Nimbie and recorded FAILED, with that folder's new name or the COPY its
+    rescue left. While macOS keeps it mounted the run waits before the REJECT
+    (unmount_or_wait), and again when the drive had lost the disc and sees it once
+    more; a stop request then stops 227 D, the disc in the closed drive. So the front
+    bin holds only discs that were read, and the batch goes on."""
     warn(f"Disc #{nr} cannot be read: {why}")
-    folder = set_aside(dir_name)
+    folder = set_aside(dir_name) or copy
     total = status.get_disc_total_elapsed()
     p = Place("D", nr, flavor=status.flavor, verb=status.mode, run=status.run, read=False)
 
@@ -7231,6 +7295,7 @@ def raw_disc(nimbie: NimbieDevice, status: BatchStatus, nr: int, lost: bool,
 
 
 SAME_PLACES: Final = 32       # places of a saved rescue compared with the disc in the drive
+PLACES_NEEDED: Final = 8      # so many the same tell it from every other disc: 62,479 pairs of discs had 7 at most
 SAME_DISC_S: Final = 120.0    # after this long no further place is read: a damaged disc answers slowly
 
 
@@ -7297,7 +7362,6 @@ def same_disc(disc: RawDisc, image: str, got: RescueMap, check: Callable[[str], 
     return Compared(len(same), differs[0] if differs else None)
 
 
-RESCUE: Final = ".RESCUE"       # what a rescue's folder adds to the name of its disc's
 RESCUE_STARTS: Final = 6        # a place that loses the drive ends each start of ddrescue: so many for one disc
 NOT_LISTED: Final = "the disc's list of files was not read, so what is missing cannot be told"
 
@@ -7480,6 +7544,22 @@ def _read_raw(nimbie: NimbieDevice, status: BatchStatus, disc: RescueDisc, raw: 
             raise RescueStopped(said)
 
 
+def _go_on(status: BatchStatus, disc: RescueDisc) -> str:
+    """What a stop during DISC's rescue says comes next."""
+    return (f"`{status.run.resume(disc.saved_in, '--use-loaded')}` goes on with it; "
+            "or `my-nimbie reject go`: below the Nimbie, recorded UNVERIFIED")
+
+
+def _rescue_check(status: BatchStatus, disc: RescueDisc) -> Callable[[str], None]:
+    """What DISC's rescue asks wherever it may take long, given that point's name:
+    another thread's stop is raised, and a stop request ends it there (079)."""
+    def check(when: str) -> None:
+        raise_recorded()
+        if interrupted:
+            stop_asked("rescue", _go_on(status, disc) if os.path.exists(disc.map_file) else None, when)
+    return check
+
+
 def rescue(nimbie: NimbieDevice, status: BatchStatus, disc: RescueDisc) -> Rescued:
     """Read past the bad spots of DISC: ddrescue copies the raw disc into an image,
     then the config's reader writes the files from that image, as from a disc. The
@@ -7487,13 +7567,7 @@ def rescue(nimbie: NimbieDevice, status: BatchStatus, disc: RescueDisc) -> Rescu
     (.FAILED) and the copy stays, with MISSING.txt written last. What ends it before
     that leaves a state `next readdvd --resume` takes up."""
     began = time.monotonic()
-    go_on = (f"`{status.run.resume(disc.saved_in, '--use-loaded')}` goes on with it; "
-             "or `my-nimbie reject go`: below the Nimbie, recorded UNVERIFIED")
-
-    def check(when: str) -> None:
-        raise_recorded()
-        if interrupted:
-            stop_asked("rescue", go_on if os.path.exists(disc.map_file) else None, when)
+    go_on, check = _go_on(status, disc), _rescue_check(status, disc)
 
     def ended(end: Literal["whole", "gaps", "none", "stopped"], why: str = "", size: int = 0) -> Rescued:
         return Rescued(end, why, time.monotonic() - began, size)
@@ -7547,6 +7621,176 @@ def rescue(nimbie: NimbieDevice, status: BatchStatus, disc: RescueDisc) -> Rescu
         return ended("stopped", f"the rescue could not go on: {e}")
     except OSError as e:
         return ended("stopped", f"the rescue could not go on: {e.filename}: {e.strerror}")
+
+
+def rescued_copy_differs(dir_name: str) -> str:
+    """How the folder DIR_NAME of a rescued disc differs from the image it was
+    written from, "" when it does not: on_validate had it in its hands."""
+    image = os.path.join(f"{dir_name}{RESCUE}", "disc.iso")
+    try:
+        got = RescueMap.read(os.path.join(f"{dir_name}{RESCUE}", "disc.map"), os.path.getsize(image) // SECTOR)
+    except (UnusableMap, OSError) as e:
+        return f"the copy cannot be compared with the image: {e}"
+    return not_whole(dir_name, image, got.missing, lambda _when: None)
+
+
+@dataclasses.dataclass(frozen=True)
+class RescueWay:
+    """The rescue a run gives a disc whose read failed: TOOL, the config's
+    `dvd_rescue`, and its LIMIT in minutes; under --resume also SAVED, the folder of
+    the rescue to go on with, and the NR of its disc."""
+    tool: str
+    limit: float
+    saved: str = ""
+    nr: int = 0
+
+
+def cannot_go_on(saved: str, why: str, nxt: str, evidence: str = "", nr: int | None = None) -> NoReturn:
+    """The stop of a --resume whose SAVED rescue cannot be gone on with: rc 2 before
+    anything moved, rc 1 with its disc #NR in the closed drive."""
+    stop("274", "the rescue", Place("N" if nr is None else "D", nr, next=nxt,
+                                  where=f"'{saved}' cannot be gone on with: {why}"), evidence, 2 if nr is None else 1)
+
+
+def _saved_rescue(config: configparser.ConfigParser, args: argparse.Namespace) -> tuple[str, int]:
+    """The folder --resume names and the number of its disc. What it cannot be typed
+    with stops 276, a rescue without its number or its list 274."""
+    saved = os.path.abspath(args.resume)
+    why = ""
+    if args.flavor != "readdvd":
+        why = "it goes on with a `readdvd`: `my-nimbie next readdvd --resume DIR`"
+    elif args.offset is not None:
+        why = "not with --offset: the rescue knows its disc's number"
+    elif args.force:
+        why = "not with --force: that reads the disc anew, without --resume"
+    elif args.pause_on_err:
+        why = "not with --pause-on-err: under it a person decides about a failed read, and no rescue runs"
+    elif not saved.endswith(RESCUE) or os.path.basename(saved) == RESCUE or not os.path.isdir(saved):
+        why = f"'{saved}' is no folder of a rescue (`<folder>{RESCUE}`)"
+    elif not config.get("commands", "dvd_rescue"):
+        why = "[commands] dvd_rescue is empty in the config: no rescue"
+    elif config.get("commands", "on_load_read_dvd").strip().lower() == "pause":
+        why = "[commands] on_load_READ_DVD is `pause`: no reader writes the files"
+    if why:
+        err("276", f"--resume: {why}", 2)
+    try:
+        nr = int(Path(saved, "disc-number").read_text())
+    except (OSError, ValueError):
+        cannot_go_on(saved, "no readable disc-number",
+                     f"write the number of its disc into '{saved}/disc-number', then the same command")
+    image, table = os.path.join(saved, "disc.iso"), os.path.join(saved, "disc.map")
+    anew = RunLine(("my-nimbie", *sys.argv[1:]), nr, 0).command(
+        str(nr - 1), *(("--use-loaded",) if args.use_loaded else ()), "--force")
+    if not os.path.isfile(image):
+        cannot_go_on(saved, "no disc.iso", f"read the disc anew: `{anew}`")
+    try:
+        RescueMap.read(table, os.path.getsize(image) // SECTOR)
+    except UnusableMap as e:
+        cannot_go_on(saved, "no readable disc.map", "with a disc.map.bak there: rename it to disc.map, then the same "
+                     f"command; or read the disc anew: `{anew}`", str(e))
+    return saved, nr
+
+
+def rescue_way(config: configparser.ConfigParser, args: argparse.Namespace) -> RescueWay | None:
+    """The rescue that the failed reads of the run ARGS get; None when none runs:
+    `dvd_rescue` empty, another flavor than readdvd, or --pause-on-err. What stands
+    in its way stops here, before anything moves."""
+    tool = config.get("commands", "dvd_rescue")
+    saved, nr = "", 0
+    if getattr(args, "resume", None) is not None:
+        saved, nr = _saved_rescue(config, args)
+    elif (not tool or args.pause_on_err
+            or (args.flavor or config.get("commands", "on_load_default", fallback="")) != "readdvd"):
+        return None
+    program = tool.split()[0]
+    if not shutil.which(os.path.expanduser(os.path.expandvars(program))):
+        stop("273", "the rescue tool", Place("N", where=f"'{program}' was not found",
+                                             next="install GNU ddrescue, or empty `dvd_rescue` in the config"), "", 2)
+    limit = args.rescue_limit if args.rescue_limit is not None else config.getfloat("batch", "rescue_limit")
+    return RescueWay(tool, limit, saved, nr)
+
+
+@dataclasses.dataclass(frozen=True)
+class DiscRead:
+    """How the read of a disc ended, with the rescue that followed it: the exit code
+    RC, the seconds ELAPSED, WHY it failed when the rescue says so ("": as RC says),
+    the disc's SIZE in bytes, the TROUBLE that was not the disc's, and how it was
+    RESCUED ("" without a rescue), as Rescued.end."""
+    rc: int
+    elapsed: float
+    why: str
+    size: int
+    trouble: str
+    rescued: Literal["", "whole", "gaps", "none", "stopped"]
+
+    @property
+    def by_rescue(self) -> bool:
+        """Whether a rescue got all of it: its image then says whether the copy is whole."""
+        return self.rescued == "whole"
+
+
+def _known_disc(nimbie: NimbieDevice, status: BatchStatus, disc: RescueDisc) -> bool:
+    """Whether the disc in the closed drive is the one of DISC's saved rescue, said
+    in one line. Another disc stops 275, and too little to tell by 274; False when
+    the raw disc cannot be read."""
+    check = _rescue_check(status, disc)
+    raw = raw_disc(nimbie, status, disc.nr, False, check)
+    if raw is None:
+        return False
+    compared = same_disc(raw, disc.image, disc.got(), check)
+    if compared.differs is not None:
+        stop("275", "the rescue", Place("D", disc.nr, next="`my-nimbie reject go`, then the right disc into the hopper",
+                                        where=f"the disc in the closed drive is not the one of '{disc.saved_in}'"),
+             f"another film at sector {compared.differs:,}")
+    if compared.places < PLACES_NEEDED:
+        anew = status.run.command(str(disc.nr - 1), "--use-loaded", "--force")
+        cannot_go_on(disc.saved_in, f"only {compared.places} places could be compared with the disc in the drive "
+                     f"({PLACES_NEEDED} are needed)",
+                     f"wipe the disc, then the same command; or read it anew: `{anew}`", nr=disc.nr)
+    msg(f"  Disc #{disc.nr} is the one of the saved rescue: {_format_size(raw.sectors * SECTOR)}, "
+        f"{compared.places} of {compared.places} places the same")
+    return True
+
+
+def read_disc(nimbie: NimbieDevice, status: BatchStatus, nr: int, on_load: str, dir_name: str, limit: float,
+              size: int, way: RescueWay | None) -> DiscRead:
+    """Read disc #NR, SIZE bytes, in the closed drive into DIR_NAME: ON_LOAD, ended
+    after standing still for LIMIT minutes, and the rescue of WAY when it failed
+    because of the disc. For a saved rescue no first read: it goes on, once the disc
+    is known to be its own."""
+    disc = None if way is None else RescueDisc(nr, dir_name, status.mount_point, on_load, limit, way.tool, way.limit,
+                                               bool(way.saved))
+    rc, elapsed = 1, 0.0
+    if disc is None or not disc.saved:
+        rc, elapsed = run_command(on_load, status.mount_point, status.disc_nr, status.target_dir, dir_name,
+                                  status=status, limit_min=limit)
+        if rc == 0 or disc is None or not_the_disc(rc, status.target_dir, dir_name, size):
+            return DiscRead(rc, elapsed, "", size, "", "")
+        warn(f"Disc #{nr}: {read_failure(rc, limit, dir_name, size)}; the rescue starts")
+    elif dry_run:
+        msg(f"  [DRY-RUN] Would compare the disc with '{disc.image}' and go on with the rescue: "
+            f"{_format_size(sectors_in(disc.got().missing) * SECTOR)} missing")
+        return DiscRead(0, 0.0, "", size, "", "")
+    elif not _known_disc(nimbie, status, disc):
+        return DiscRead(rc, elapsed, "the raw disc cannot be read", size, "", "none")
+    done = rescue(nimbie, status, disc)
+    why = "" if done.end == "none" and not disc.saved else done.why   # then the first read's rc says it
+    return DiscRead(0 if done.end == "whole" else rc, elapsed + done.elapsed, why, done.size or size,
+                    done.why if done.end == "stopped" else "", done.end)
+
+
+def failed_read_next(status: BatchStatus, read: DiscRead, dir_name: str) -> str | None:
+    """What a stop at a failed READ into DIR_NAME says comes next: the line that goes
+    on with its rescue. None, as for every disc, when none is saved, or on_validate
+    refused the copy."""
+    line = f"`{status.run.resume(f'{dir_name}{RESCUE}', '--use-loaded')}`"
+    if not read.why or not os.path.isdir(f"{dir_name}{RESCUE}"):
+        return None
+    if re.search("No space left on device|has room for", read.why):
+        return f"make room, then {line}"
+    if read.rescued == "stopped":
+        return f"{FIX_FIRST}{line}"
+    return f"the disc stays in the drive: {line} tries again"
 
 
 # ---------------------------------------------------------------------------
@@ -9570,9 +9814,13 @@ def end_stopped(status: BatchStatus, collector: _CollectorThread | None, e: Base
     raise Stopped(rec)
 
 
+NOT_MOUNTED: Final = "  Disc #{} is not mounted: its files keep the times of the copy"
+
+
 def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argparse.Namespace) -> None:
     """Process exactly one disc: load → run command → accept. A read that fails
-    stops D, the disc in the drive; it is never rejected."""
+    stops D, the disc in the drive; it is never rejected. Under --resume a saved
+    rescue goes on in place of the read, into the folder it is the rescue of."""
     global _IN_RUN
     dbg("cmd_next: starting")
     mount_point = config.get("nimbie", "mount_point")
@@ -9587,7 +9835,9 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
 
     flavor = args.flavor
     limit = read_limit(config, args)
-    cli_target_dir = args.target_dir
+    way = rescue_way(config, args)
+    saved = "" if way is None else way.saved
+    cli_target_dir = os.path.dirname(saved) if saved else args.target_dir
     dbg(f"cmd_next: flavor={flavor}, cli_target_dir={cli_target_dir}")
     on_load, target_dir = resolve_batch_flavor(config, flavor, cli_target_dir)
     dbg(f"cmd_next: resolved on_load={on_load}")
@@ -9598,9 +9848,16 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
         "name":        args.name,
         "postfix":     args.postfix,
         "idx_padding": args.padding,
-        "idx_offset":  args.offset,
+        "idx_offset":  way.nr - 1 if way is not None and saved else args.offset,
     }
     dbg(f"cmd_next: cli_naming={cli_naming}")
+
+    def target_folder() -> str:
+        """The disc's folder, by its name; of a saved rescue the folder it is the rescue of."""
+        if saved:
+            return saved.removesuffix(RESCUE)
+        name = build_dir_name(config, disc_nr, mount_point, flavor, cli_naming)
+        return os.path.join(target_dir, name) if target_dir else name
 
     flavor_label = flavor or "default"
 
@@ -9637,8 +9894,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
 
     disc_nr = 1
     dbg(f"cmd_next: disc_nr={disc_nr}")
-    dir_name_part = build_dir_name(config, disc_nr, mount_point, flavor, cli_naming)
-    dir_name = os.path.join(target_dir, dir_name_part) if target_dir else dir_name_part
+    dir_name = target_folder()
 
     # Track status for 'my-nimbie status' queries
     # Resolve effective idx_offset for status display
@@ -9672,10 +9928,11 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
             if use_loaded:
                 need_loaded_disc(look, Place("N", status.at_nr, status.flavor, "next", run=status.run))
             elif look.where:
+                again = status.run.resume(saved, "--use-loaded") if saved else "my-nimbie next --use-loaded"
                 err("055", f"Disc already in drive: {look.where}\n\n"
                     f"  Cannot load a new disc — there is already one in the drive.\n\n"
                     f"  Options:\n"
-                    f"    my-nimbie next --use-loaded  — process the disc already in the drive\n"
+                    f"    {again}  — process the disc already in the drive\n"
                     f"    my-nimbie reject go          — take it out unread: below the Nimbie; then retry")
 
         msg(f"Processing next disc (flavor: {flavor_label})")
@@ -9698,7 +9955,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
                 if hw["disc_in_tray"] and hw["tray_out"]:   # a person closes it: the close rule allows no close here
                     stop("160", "--use-loaded", Place("T", None, status.flavor, "next"),
                          f"bit 3 and bit 5 read 1 ({hw['raw']}): the disc is on the open tray")
-                if not mounted(mount_point):
+                if not saved and not mounted(mount_point):
                     # Disc is in closed drive but not mounted — try to mount it
                     status.update("mounting")
                     msg(f"  Disc not mounted — mounting...")
@@ -9743,43 +10000,45 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
                 time.sleep(settle_time)
 
             dbg(f"cmd_next: waiting for mount at {mount_point}")
-            if not wait_for_mount(mount_point, mount_timeout, poll_interval):
+            # a rescue reads the raw disc: it need not be mounted
+            if not saved and not wait_for_mount(mount_point, mount_timeout, poll_interval):
                 check_point("180", Place("D"), "during the wait for the mount")
                 stop("076", "the mount", Place("D"), unmounted_evidence(mount_point, mount_timeout))
-            dbg("cmd_next: disc mounted successfully")
+            dbg(f"cmd_next: {'the raw disc is enough' if saved else 'disc mounted successfully'}")
 
         # Clear DVD title cache for new disc
         _dvd_title_cache.clear()
         dbg("cmd_next: DVD title cache cleared, rebuilding dir_name with mounted disc")
 
         # Rebuild dir_name now that disc is mounted (DVD_TITLE may be available)
-        dir_name_part = build_dir_name(config, disc_nr, mount_point, flavor, cli_naming)
-        dir_name = os.path.join(target_dir, dir_name_part) if target_dir else dir_name_part
+        dir_name = target_folder()
         msg(f"  Dir name:   {dir_name}")
 
         # Get source size before running command (for result tracking)
-        source_size = _get_mount_size(mount_point)
+        source_size = 0 if saved else _get_mount_size(mount_point)
 
         # An existing target folder stops the run, the disc in the drive; --force reads it again
         force_flag = getattr(args, "force", False)
-        exist_action, exist_reason = _check_existing_dir(dir_name, force_flag)
+        exist_action, exist_reason = ("ok", "") if saved else _check_existing_dir(dir_name, force_flag)
         if exist_action == "stop":
             stop_existing_target(status, disc_nr + (effective_offset or 0), dir_name, exist_reason, recorded)
         elif exist_action == "overwrite":
             warn(f"Disc #{disc_nr + (effective_offset or 0)}: {exist_reason}")
-            if not dry_run and os.path.isdir(dir_name):
-                trash_dir(dir_name)
+            if not dry_run:
+                trash_target(dir_name)
 
         # Check if command is "pause" — skip command, go straight to pause loop
         is_pause_cmd = on_load.strip().lower() == "pause"
+        read = DiscRead(1, 0.0, "", source_size, "", "")   # "pause": its rc enters the pause loop
         if is_pause_cmd:
-            rc = 1  # enter pause loop
-            elapsed = 0.0
+            rc, elapsed = read.rc, read.elapsed
         else:
             # Run command
             dbg(f"cmd_next: running on_load command")
             check_point("181", Place("D"), "before the reader")
-            rc, elapsed = run_command(on_load, mount_point, disc_nr, target_dir, dir_name, status=status, limit_min=limit)
+            read = read_disc(nimbie, status, disc_nr + (effective_offset or 0), on_load, dir_name, limit, source_size,
+                             way)
+            rc, elapsed, source_size = read.rc, read.elapsed, read.size
             dbg(f"cmd_next: on_load returned rc={rc}, elapsed={elapsed:.1f}s")
 
             # Validate: only a read that succeeded, so it cannot hide a failed one
@@ -9793,7 +10052,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
 
         # Pause-on-error (or "pause" command): keep disc in drive, wait for command
         answered = ""
-        how = "command succeeded"   # the ACCEPTING line's why
+        how = "rescued" if read.by_rescue else "command succeeded"   # the ACCEPTING line's why
         while rc != 0 and (getattr(args, "pause_on_err", False) or is_pause_cmd):
             msg(pause_header(rc, is_pause_cmd))
             msg(f"  Disc is still mounted at: {mount_point}")
@@ -9828,20 +10087,26 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
         verify_fail_reason = ""
         if rc == 0 and not dry_run:
             strict = (flavor == "readdvd")
-            ok, reason = _verify_disc_read(mount_point, dir_name, source_size, strict=strict)
+            if read.by_rescue:
+                reason = rescued_copy_differs(dir_name)
+                ok = not reason
+            else:
+                ok, reason = _verify_disc_read(mount_point, dir_name, source_size, strict=strict)
             if not ok:
                 warn(f"\n  *** READ VERIFICATION FAILED: {reason} ***")
                 warn(f"  Disc #{disc_nr + (effective_offset or 0)}: the read failed; it stays in the drive")
                 rc = 2
                 verify_fail_reason = reason
         if rc != 0:   # a failed read is never rejected: the disc stays in the drive
-            stop("148", "the read", Place("D"),
-                 (verify_fail_reason or read_failure(rc, limit, dir_name, source_size)) + answered)
-
-        if not dry_run and mount_point and mounted(mount_point):
-            preserve_video_ts_times(mount_point, dir_name)
+            stop("148", "the read", Place("D", next=failed_read_next(status, read, dir_name)),
+                 (verify_fail_reason or read.why or read_failure(rc, limit, dir_name, source_size)) + answered)
 
         index_val = disc_nr + (effective_offset or 0)
+        if not dry_run and mount_point and mounted(mount_point):
+            preserve_video_ts_times(mount_point, dir_name)
+        elif read.by_rescue:
+            msg(NOT_MOUNTED.format(index_val))
+
         status.at_nr = index_val
         dbg(f"cmd_next: unmounting disc before eject")
         unmount_read(status, mount_point, index_val, dir_name, source_size, elapsed)
@@ -9858,8 +10123,10 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
             record_read_ok(status, index_val, dir_name, source_size, elapsed, total_elapsed, "eject stopped")
             raise st
         status.record_accept(index=index_val, dir_name=dir_name, source_size=source_size,
-                             elapsed=elapsed, total_elapsed=total_elapsed)
+                             elapsed=elapsed, total_elapsed=total_elapsed, how="rescued" if read.by_rescue else "")
         status.at_nr = index_val + 1   # #N's result line is written
+        if read.by_rescue:
+            trash_rescue(dir_name)
         check_point("184", Place("N"), "after the disc's result line")
 
         if loaded.hopper == "more":
@@ -9905,6 +10172,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
 
     flavor = args.flavor
     limit = read_limit(config, args)
+    way = rescue_way(config, args)
     cli_target_dir = args.target_dir
     on_load, target_dir = resolve_batch_flavor(config, flavor, cli_target_dir)
 
@@ -10151,18 +10419,19 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 stop_existing_target(status, index_val, dir_name, exist_reason, recorded)
             elif exist_action == "overwrite":
                 warn(f"  Disc #{index_val}:{exist_reason}")
-                if not dry_run and os.path.isdir(dir_name):
-                    trash_dir(dir_name)
+                if not dry_run:
+                    trash_target(dir_name)
 
             # Check if command is "pause"
             is_pause_cmd = on_load.strip().lower() == "pause"
+            read = DiscRead(1, 0.0, "", source_size, "", "")   # "pause": its rc enters the pause loop
             if is_pause_cmd:
-                rc = 1
-                elapsed = 0.0
+                rc, elapsed = read.rc, read.elapsed
             else:
                 # Run command
                 check_point("191", Place("D"), "before the reader")
-                rc, elapsed = run_command(on_load, mount_point, status.disc_nr, target_dir, dir_name, status=status, limit_min=limit)
+                read = read_disc(nimbie, status, index_val, on_load, dir_name, limit, source_size, way)
+                rc, elapsed, source_size = read.rc, read.elapsed, read.size
 
                 # Validate: only a read that succeeded, so it cannot hide a failed one
                 if on_validate and rc == 0:
@@ -10171,7 +10440,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
 
             # Pause-on-error (or "pause" command): keep disc in drive, wait for command
             answered = ""
-            how = "command succeeded"   # the ACCEPTING line's why
+            how = "rescued" if read.by_rescue else "command succeeded"   # the ACCEPTING line's why
             while rc != 0 and (args.pause_on_err or is_pause_cmd):
                 msg(pause_header(rc, is_pause_cmd))
                 msg(f"  Disc #{index_val} is still mounted at: {mount_point}")
@@ -10205,23 +10474,32 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             verify_fail_reason = ""
             if rc == 0 and not dry_run:
                 strict = (flavor == "readdvd")
-                ok, reason = _verify_disc_read(mount_point, dir_name, source_size, strict=strict)
+                if read.by_rescue:
+                    reason = rescued_copy_differs(dir_name)
+                    ok = not reason
+                else:
+                    ok, reason = _verify_disc_read(mount_point, dir_name, source_size, strict=strict)
                 if not ok:
                     warn(f"\n  *** READ VERIFICATION FAILED: {reason} ***")
                     rc = 2
                     verify_fail_reason = reason
             if rc != 0:
-                why = verify_fail_reason or read_failure(rc, limit, dir_name, source_size)
-                trouble = not_the_disc(rc, target_dir, dir_name, source_size)
+                why = verify_fail_reason or read.why or read_failure(rc, limit, dir_name, source_size)
+                # a rescue's image takes the room the disc would need
+                trouble = read.trouble or not_the_disc(rc, target_dir, dir_name,
+                                                       0 if read.rescued in ("whole", "gaps") else source_size)
                 failed.append(index_val)
                 if answered or trouble or 0 < stop_at <= len(failed):
-                    stop("149", "the read", Place("D"),
-                         why + answered + (f"; {trouble}" if trouble else "") + in_a_row(failed))
-                drop_unreadable(nimbie, status, index_val, why, rc, dir_name, source_size, elapsed)
+                    stop("149", "the read", Place("D", next=failed_read_next(status, read, dir_name)),
+                         why + answered + (f"; {trouble}" if trouble not in ("", why) else "") + in_a_row(failed))
+                drop_unreadable(nimbie, status, index_val, why, rc, dir_name, source_size, elapsed,
+                                os.path.join(f"{dir_name}{RESCUE}", "copy") if read.rescued == "gaps" else "")
                 continue
 
             if not dry_run and mount_point and mounted(mount_point):
                 preserve_video_ts_times(mount_point, dir_name)
+            elif read.by_rescue:
+                msg(NOT_MOUNTED.format(index_val))
 
             unmount_read(status, mount_point, index_val, dir_name, source_size, elapsed)
 
@@ -10237,8 +10515,10 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 record_read_ok(status, index_val, dir_name, source_size, elapsed, total_elapsed, "eject stopped")
                 raise st
             status.record_accept(index=index_val, dir_name=dir_name, source_size=source_size,
-                                 elapsed=elapsed, total_elapsed=total_elapsed)
+                                 elapsed=elapsed, total_elapsed=total_elapsed, how="rescued" if read.by_rescue else "")
             status.at_nr = index_val + 1   # #N's result line is written
+            if read.by_rescue:
+                trash_rescue(dir_name)
             failed.clear()
 
         # Stop collector before summary — prevents USB calls after batch ends
@@ -20797,6 +21077,16 @@ class TestRunLine(unittest.TestCase):
                       out)
         self.assertNotIn("--max", out)
 
+    def test_f_a_typed_resume_stays_for_its_own_disc_only(self) -> None:
+        for typed in (("--resume", "/out/a b.RESCUE"), ("--resume=/out/a b.RESCUE",)):
+            run = RunLine(("my-nimbie", "-c/etc/x.conf", "next", "readdvd", "--rescue-limit", "5", *typed), 43, 0)
+            ours = "my-nimbie --config /etc/x.conf next readdvd"
+            self.assertEqual(run.command("42"), f"{ours} --resume '/out/a b.RESCUE'")
+            self.assertEqual(run.command("42", "--use-loaded"), f"{ours} --use-loaded --resume '/out/a b.RESCUE'")
+            plain = "my-nimbie -c/etc/x.conf next readdvd --rescue-limit 5"
+            self.assertEqual(run.command("42", "--use-loaded", "--force"), f"{plain} --offset 42 --use-loaded --force")
+            self.assertEqual(run.command("43"), f"{plain} --offset 43")
+
 
 class TestStop(unittest.TestCase):
     """A stop prints last and once, with its code and place, and nothing moves
@@ -22785,6 +23075,7 @@ save()
 """
 # The config's reader: it writes the files that <scratch>/files places on the disc; from the disc itself only up to the
 # first one with a bad spot (exit 255, as dvdbackup -r a), from an image all of them, as <scratch>/faults lets it.
+# "once" are the spots that ddrescue then reads.
 _FAKE_DVDBACKUP: Final = """import json, os, sys
 SEC, scratch, argv = 2048, sys.argv[1], sys.argv[2:]
 src, out, name = (argv[argv.index(x) + 1] for x in ('-i', '-o', '-n'))
@@ -22801,7 +23092,8 @@ folder = os.path.join(out, name, 'VIDEO_TS')
 os.makedirs(folder)
 with open(src if image else scratch + '/rdisk4', 'rb') as disc:
     for name, first, sectors in files:
-        spots = [x for x in fault.get('bad', []) + fault.get('lost', []) if x[0] < first + sectors and x[1] >= first]
+        spots = [x for k in ('bad', 'lost', 'once') for x in fault.get(k, [])
+                 if x[0] < first + sectors and x[1] >= first]
         disc.seek(first * SEC)
         data = disc.read((sectors if image or not spots else max(0, spots[0][0] - first)) * SEC)
         if image and fault.get('alters') == name:
@@ -22816,6 +23108,10 @@ if image and fault.get('adds'):
     open(os.path.join(folder, fault['adds']), 'w').close()
 sys.exit(fault.get('reader', 0) if image else 0)
 """
+
+
+class _Killed(BaseException):
+    """my-nimbie was killed here: no cleaning up of its own follows."""
 
 
 class _DamagedDisc(unittest.TestCase):
@@ -22843,16 +23139,20 @@ os.rename(path, '%s/trashed/%d' % (scratch, len(os.listdir(scratch + '/trashed')
         self.faults()
 
     def tool(self, name: str, source: str) -> None:
-        """The Python program SOURCE as the scratch's NAME, given the scratch and
-        then its arguments. One file for all the tests of a run: macOS looks at a
-        program it has not seen yet for a third of a second."""
-        folder = os.path.join(os.path.dirname(self.s), "stand-ins")
-        program = os.path.join(folder, name)
+        """The Python program SOURCE as the scratch's NAME, given the scratch and then its arguments."""
+        program = os.path.join(os.path.dirname(self.s), "stand-ins", f"{name}.py")
+        self.script(name, f"exec '{sys.executable}' -I -S '{program}' '{{S}}' \"$@\"\n")
         if not os.path.exists(program):
-            os.makedirs(folder, exist_ok=True)
-            Path(f"{program}.py").write_text(source)
-            Path(program).write_text("#!/bin/dash\n"
-                                     f"exec '{sys.executable}' -I -S '{program}.py' \"${{0%/bin/*}}\" \"$@\"\n")
+            Path(program).write_text(source)
+
+    def script(self, name: str, body: str) -> None:
+        """write_fake_tool's script BODY as the scratch's NAME, one file for all the
+        tests of a run: macOS looks at a program it has not seen yet for a third of a
+        second."""
+        program = os.path.join(os.path.dirname(self.s), "stand-ins", name)
+        if not os.path.exists(program):
+            os.makedirs(os.path.dirname(program), exist_ok=True)
+            Path(program).write_text("#!/bin/dash\nS=${0%/bin/*}\n" + body.replace("'{S}", "\"$S\"'"))
             os.chmod(program, 0o755)
         ours = os.path.join(self.s, "bin", name)
         if os.path.exists(ours):
@@ -22889,13 +23189,29 @@ os.rename(path, '%s/trashed/%d' % (scratch, len(os.listdir(scratch + '/trashed')
         path = Path(self.s, "starts")
         return path.read_text().splitlines() if path.exists() else []
 
-    def is_whole(self, folder: str) -> None:
-        """FOLDER holds every file of the disc, byte for byte."""
+    def is_whole(self, folder: str, volume: str = "DVD") -> None:
+        """FOLDER holds every file of the disc VOLUME, byte for byte."""
         with open(self.raw, "rb") as f:
             for x in self.files:
                 f.seek(x.first * SECTOR)
-                copied = Path(folder, "DVD", "VIDEO_TS", x.name).read_bytes()
+                copied = Path(folder, volume, "VIDEO_TS", x.name).read_bytes()
                 self.assertEqual(copied, f.read(x.sectors * SECTOR), x.name)
+
+    @staticmethod
+    def killed_at(name: str, call: int, after: bool) -> dict[str, Any]:
+        """A patch of the module's NAME, whose CALLth call is the last thing my-nimbie does, or, not AFTER, no longer
+        does."""
+        real, seen = getattr(sys.modules[__name__], name), [0]
+
+        def stand_in(*args: Any, **kw: Any) -> Any:
+            seen[0] += 1
+            if seen[0] == call and not after:
+                raise _Killed
+            result = real(*args, **kw)
+            if seen[0] == call:
+                raise _Killed
+            return result
+        return {name: stand_in}
 
     def comes_back_now(self) -> None:
         """The raw disc is there again, if the drive had lost it."""
@@ -22913,10 +23229,6 @@ os.rename(path, '%s/trashed/%d' % (scratch, len(os.listdir(scratch + '/trashed')
             if i not in lacks:
                 self.assertEqual(image[i * SECTOR:(i + 1) * SECTOR], disc[i * SECTOR:(i + 1) * SECTOR], i)
         return got
-
-
-class _Killed(BaseException):
-    """my-nimbie was killed here: no cleaning up of its own follows."""
 
 
 class TestRescue(_DamagedDisc):
@@ -23244,21 +23556,6 @@ the hopper, then:
         self.assertEqual(self.image_holds_what_the_list_says().missing, (Extent(0, 15), Extent(700, 710)))
 
     def test_a_kill_at_any_point_leaves_what_the_next_try_ends_whole(self) -> None:
-        module = sys.modules[__name__]
-
-        def killed_at(name: str, call: int, after: bool) -> Callable[..., Any]:
-            """The module's NAME, whose CALLth call is the last thing my-nimbie does, or, not AFTER, no longer does."""
-            real, seen = getattr(module, name), [0]
-
-            def stand_in(*args: Any, **kw: Any) -> Any:
-                seen[0] += 1
-                if seen[0] == call and not after:
-                    raise _Killed
-                result = real(*args, **kw)
-                if seen[0] == call:
-                    raise _Killed
-                return result
-            return stand_in
         for name, call, after, bad in (
                 ("run_command", 1, True, ()), ("begin_again", 1, True, ()), ("mark_read", 1, False, ()),
                 ("trash_dir", 1, True, ()), ("not_whole", 1, True, ()), ("set_aside", 1, True, ((700, 710),)),
@@ -23266,9 +23563,8 @@ the hopper, then:
             with self.subTest(name=name, call=call, after=after):
                 self.setUp()
                 self.faults(bad=bad, lost=[(500, 500)] if name in ("begin_again", "mark_read") else ())
-                stand_ins: dict[str, Any] = {name: killed_at(name, call, after)}
                 with self.assertRaises(_Killed):
-                    self.rescued(False, 0, **stand_ins)
+                    self.rescued(False, 0, **self.killed_at(name, call, after))
                 self.assertFalse(os.path.exists(self.missing))
                 self.assertNotEqual(sorted(os.listdir(self.saved)), [])
                 self.faults()
@@ -23292,6 +23588,499 @@ the hopper, then:
         self.is_whole(self.folder)
         os.chmod(self.raw, 0)   # nothing missing: the raw disc is not read any more
         self.assertEqual((self.rescued(saved=True)[0].end, len(self.starts())), ("whole", 2))
+
+
+class TestRescueRun(_DamagedDisc):
+    """`batch` and `next` with `dvd_rescue` in the config: the real reads, rescues and
+    looks at the raw disc on the stand-ins; load_disc and the two drops are replaced."""
+
+    BAD: Final[Mapping[str, object]] = {"bad": [(300, 329)]}     # in the first film, for good
+    ONCE: Final[Mapping[str, object]] = {"once": [(300, 329)]}   # the reader stumbles there, ddrescue does not
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.drops: list[str] = []     # where each disc went, in order: `front 1`, `below 2`
+        self.trash_at: list[int] = []  # the result file's lines when something went to the Trash
+        self.script("diskutil", TestRawDisc.DISKUTIL)
+        self.script("drutil", TestRawDisc.DRUTIL)
+        self.script("caffeinate", _FAKE_TOOLS["caffeinate"])
+        self.in_drive(False)
+        Path(self.s, "plist").write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>TotalSize</key><integer>{self.sectors * SECTOR}</integer></dict></plist>
+""")
+        for x in self.files:   # the mounted disc: every file with its size and an old time, no bytes
+            path = Path(self.s, "mnt", "VIDEO_TS", x.name)
+            path.parent.mkdir(exist_ok=True)
+            path.touch()
+            os.truncate(path, x.sectors * SECTOR)
+            os.utime(path, (1_000_000_000, 1_000_000_000))
+        self.set(on_load_READ_DVD=f'{self.s}/bin/dvdbackup -i "$MOUNT_POINT" -o "$DIR_NAME" -M -v',
+                 dvd_rescue=f"{self.s}/bin/ddrescue", on_validate="", rescue_limit="0", load_settle_time="0",
+                 mount_timeout="1")
+
+    def set(self, **keys: str) -> None:
+        """The config's KEYS."""
+        path = Path(self.s, "conf")
+        text = path.read_text()
+        for key, value in keys.items():
+            text, n = re.subn(rf"(?m)^    {key} =.*$", lambda _m, k=key, v=value: f"    {k} = {v}", text)
+            self.assertEqual(n, 1, key)
+        path.write_text(text)
+
+    def in_drive(self, there: bool, mounts: bool = True) -> None:
+        """The drive shows a disc, which macOS then MOUNTS, or none."""
+        Path(self.s, "media").write_text(TestRawDisc.shown("/dev/disk4") if there else TestRawDisc.NONE)
+        if there and mounts:
+            Path(self.s, "mounted").write_text(f"{self.s}/mnt\n")
+
+    def go(self, *argv: str, hopper: Sequence[Mapping[str, object]] = (), mounts: bool = True,
+           **patched: Any) -> tuple[int, str]:
+        """my-nimbie ARGV over a HOPPER of discs, each by its faults and, unless
+        MOUNTS is False, mounted once it is loaded: its rc and output."""
+        from unittest import mock
+        left = list(hopper)
+        Path(self.s, "calls").touch()
+
+        def load(*_a: object) -> Loaded:
+            if not left:
+                return Loaded("empty", "0000011xx")
+            self.comes_back_now()
+            self.faults(**left.pop(0))
+            self.in_drive(True, mounts)
+            return LOADED if left else Loaded("last", "0001011xx")
+
+        def drop(where: str) -> Callable[..., None]:
+            def dropped(_d: NimbieDevice, nr: int | None, _read: bool = False, *_a: object, **_kw: object) -> None:
+                self.drops.append(f"{where} {nr}")
+                self.in_drive(False)
+            return dropped
+
+        def trashed(path: str) -> str:
+            self.trash_at.append(len(self.results()))
+            return to_trash(path)
+
+        def nothing(*_a: object) -> None:
+            return None
+
+        def killed(_status: BatchStatus, _collector: object, e: BaseException) -> NoReturn:
+            """end_stopped, which a killed run no longer gets to."""
+            if isinstance(e, _Killed):
+                raise e
+            end(_status, None, e)
+
+        def short(secs: float) -> None:
+            _real_sleep(min(secs, 0.01))
+        out, rc, to_trash, end = io.StringIO(), 0, _to_trash, end_stopped
+        size = sum(x.sectors for x in self.files) * SECTOR
+
+        def mount_size(_mount_point: str) -> int:
+            return size
+        stand_ins: dict[str, Any] = {
+            "READER_POLL_S": 0.01, "_to_trash": trashed, "person_here": lambda: False, "_get_mount_size": mount_size,
+            "end_stopped": killed, "_start_status_json_collector": nothing, **patched}
+        with fake_usb(FakeDev()), mock.patch.multiple(NimbieDevice, load_disc=load, eject_accept=drop("front"),
+                                                      eject_reject=drop("below")), \
+                mock.patch.multiple(sys.modules[__name__], **stand_ins), \
+                mock.patch.object(sys, "argv", ["my-nimbie", "--config", f"{self.s}/conf", *argv]), \
+                mock.patch.object(time, "sleep", short), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                main()
+            except SystemExit as e:
+                rc = e.code if isinstance(e.code, int) else 1
+            except _Killed:
+                rc = -9
+        return rc, out.getvalue()
+
+    def stopped(self, code: str, *argv: str, **kw: Any) -> str:
+        """The stop CODE that my-nimbie ARGV ends with, in one line."""
+        rc, out = self.go(*argv, **kw)
+        found = re.search(rf"(?:ERROR|WARNING) {code} \[({rc})\]: (.*)", out)
+        self.assertIsNotNone(found, out)
+        assert found is not None
+        return f"[{found[1]}] {found[2]}"
+
+    @staticmethod
+    def results() -> list[str]:
+        """The result file's disc lines, from the disc's number on."""
+        return [" ".join(x.split("#", 1)[1].split()) for x in (
+            _read_lines(DEFAULT_RESULT_FILE) if os.path.exists(DEFAULT_RESULT_FILE) else [])
+            if x.strip() and not x.startswith("#")]
+
+    def names(self) -> list[str]:
+        """What lies in the target."""
+        return sorted(os.listdir(os.path.dirname(self.folder)))
+
+    def resume(self, *flags: str) -> str:
+        """The line that goes on with #43's rescue."""
+        return shlex.join(["my-nimbie", "--config", f"{self.s}/conf", "next", "readdvd", *flags,
+                           "--resume", self.saved])
+
+    def test_a_batch_whose_middle_disc_gives_all_of_it_to_the_rescue(self) -> None:
+        rc, out = self.go("batch", "--offset", "41", "readdvd", hopper=[{}, self.ONCE, {}])
+        self.assertEqual((rc, self.drops), (0, ["front 42", "front 43", "front 44"]), out)
+        self.assertEqual(self.names(), ["042 - DVD", "043 - DVD", "044 - DVD"])
+        self.is_whole(self.folder, "mnt")
+        first, rescued, third = self.results()
+        self.assertRegex(rescued, rf"^43 successful rc=0 .* {re.escape(self.folder)} \[rescued\]$")
+        self.assertNotIn("[", first + third)
+        # the first read's half before the copy took its place, the saved rescue once the result line stood
+        self.assertEqual([x.removeprefix("trash ") for x in calls(self.s) if x.startswith("trash ")],
+                         [self.folder, self.saved])
+        self.assertEqual(self.trash_at, [1, 2])
+        self.assertIn("WARNING: Disc #43: the reader exited 255; the rescue starts\n", out)
+        self.assertRegex(out, r"\n  Disc #43: rescued, every sector of its files is in\n"
+                              r"  Disc #43: ACCEPTING \(rescued, 4\.\d MB, cmd=0m 0\ds, total=0m 0\ds\)\n")
+        for x in self.files:   # the disc was still mounted
+            self.assertEqual(os.stat(f"{self.folder}/mnt/VIDEO_TS/{x.name}").st_mtime, 1_000_000_000)
+        self.assertNotIn("is not mounted", out)
+
+    def test_b_a_batch_drops_the_disc_that_still_lacks_something(self) -> None:
+        last = self.first("VTS_02_1.VOB") + self.FILM - 1
+        for bad, lost in (((300, 329), "16 s"), ((last, last), "2 s")):
+            with self.subTest(bad=bad):
+                self.setUp()
+                rc, out = self.go("batch", "--offset", "41", "readdvd", hopper=[{}, {"bad": [bad]}, {}])
+                self.assertEqual((rc, self.drops), (0, ["front 42", "below 43", "front 44"]), out)
+                self.assertEqual(self.names(), ["042 - DVD", "043 - DVD.FAILED", "043 - DVD.RESCUE", "044 - DVD"])
+                why = f"about {lost} of 0:30:00 lost; see '{self.saved}/copy/MISSING.txt'"
+                self.assertRegex(self.results()[1], rf"^43 FAILED rc=255 .* {re.escape(self.saved)}/copy "
+                                                    rf"\[{re.escape(why)}\]$")
+                self.assertIn(f"WARNING: Disc #43 cannot be read: {why}\n", out)
+                self.assertIn("Disc #43: REJECTING (it drops below the Nimbie, the batch goes on)", out)
+                self.assertEqual(self.trash_at, [])
+        # so little missing passes for whole where the sizes alone are compared
+        self.assertEqual(_verify_disc_read(f"{self.s}/mnt", f"{self.folder}.FAILED", 0, strict=True), (True, ""))
+
+    def test_c_none_under_pause_on_err(self) -> None:
+        def accept(_status: BatchStatus) -> str:
+            return "accept"
+        last = self.first("VTS_02_0.BUP")   # behind both films: the sizes alone let the copy pass
+        rc, out = self.go("batch", "--offset", "42", "--pause-on-err", "readdvd", hopper=[{"bad": [(last, last)]}],
+                          _wait_for_pause_command=accept)
+        self.assertEqual((rc, self.starts(), self.drops), (0, [], ["front 43"]), out)
+        self.assertEqual(self.names(), ["043 - DVD"])
+        self.assertNotIn("rescue", " ".join(self.results()))
+        self.assertIn("ACCEPTING (accepted at the pause after the reader exited 255, ", out)
+
+    def test_d_only_a_disc_that_still_lacks_something_counts_as_unreadable(self) -> None:
+        self.assertIn("next: the disc stays in the drive: `", said := self.stopped(
+            "149", "batch", "--stop-after-failures", "2", "readdvd",
+            hopper=[self.BAD, self.ONCE, self.BAD, self.BAD, {}]))
+        self.assertEqual(self.drops, ["below 1", "front 2", "below 3"])
+        saved = os.path.join(self.s, "out", "004 - DVD.RESCUE")
+        self.assertIn(f"about 16 s of 0:30:00 lost; see '{saved}/copy/MISSING.txt'; 2 discs in a row could not be read "
+                      "(#3 below the Nimbie): the drive may be the cause; next: ", said)
+        self.assertTrue(said.endswith(f"next readdvd --use-loaded --resume '{saved}'` tries again"), said)
+
+    def test_e_the_room_its_own_image_takes_stops_no_batch(self) -> None:
+        from unittest import mock
+        size, first = self.sectors * SECTOR, self.first("VTS_01_1.VOB")
+        real, out_dir = shutil.disk_usage, os.path.dirname(self.folder)
+
+        def usage(path: str) -> Any:
+            return real(path)._replace(free=int(2.3 * size) - _get_dir_size(out_dir))
+        with mock.patch.object(shutil, "disk_usage", usage):
+            rc, out = self.go("batch", "--offset", "42", "readdvd", hopper=[{"bad": [(first, first)]}])
+            self.assertLess(usage(out_dir).free, size)
+        self.assertEqual((rc, self.drops), (0, ["below 43"]), out)
+
+    def test_f_a_target_that_is_full_stops_with_the_disc_in_the_drive(self) -> None:
+        said = self.stopped("149", "batch", "--offset", "42", "readdvd", hopper=[{**self.ONCE, "full": 20}, {}])
+        self.assertEqual(self.drops, [])
+        self.assertIn("in the closed drive, not known to be read; the rescue could not go on: ddrescue: "
+                      f"{self.saved}/disc.iso: Write error: No space left on device (errno=28); next: make room, then "
+                      f"`{self.resume('--use-loaded')}`", said)
+        self.assertEqual(said.count("the rescue could not go on"), 1)
+        self.faults()
+        rc, out = self.go("next", "readdvd", "--use-loaded", "--resume", self.saved)   # that line, with room again
+        self.assertEqual((rc, self.drops), (0, ["front 43"]), out)
+
+    def test_g_on_validate_has_the_last_word_on_a_rescued_copy_too(self) -> None:
+        write_fake_tool(self.s, "validator", """case $(cat '{S}/verdict') in
+  refuses) exit 1 ;;
+  removes) rm "$1/mnt/VIDEO_TS/VTS_02_0.BUP" ;;
+  alters) printf 'x' | dd of="$1/mnt/VIDEO_TS/VTS_01_1.VOB" bs=1 seek=5000 conv=notrunc 2> /dev/null ;;
+  cannot) exit 127 ;;
+esac
+""")
+        for verdict, why in (("refuses", "the reader exited 1"), ("removes", "the copy lacks VTS_02_0.BUP"),
+                             ("alters", "VTS_01_1.VOB of the copy is not what the disc gave")):
+            with self.subTest(verdict=verdict):
+                Path(self.s, "verdict").write_text(verdict)
+                self.set(on_validate=f'{self.s}/bin/validator "$DIR_NAME"')
+                rc, out = self.go("batch", "--offset", "42", "readdvd", hopper=[self.ONCE])
+                self.assertEqual((rc, self.drops, self.results()[0].split()[1]), (0, ["below 43"], "FAILED"), out)
+                self.assertRegex(self.results()[0], rf"{re.escape(self.folder)}\.FAILED \[{why}\]$")
+                self.assertEqual(self.names(), ["043 - DVD.FAILED", "043 - DVD.RESCUE"])
+                self.assertEqual(len(self.trash_at), 1)   # the first read's half
+                empty_out(self.s)
+                self.drops.clear()
+                self.trash_at.clear()
+                os.unlink(DEFAULT_RESULT_FILE)
+        Path(self.s, "verdict").write_text("cannot")   # no word on the disc: it drops nowhere
+        good: dict[str, object] = {}
+        for disc in (good, self.ONCE):
+            with self.subTest(disc=disc):
+                said = self.stopped("149", "batch", "--offset", "42", "readdvd", hopper=[disc])
+                self.assertIn(READER_NOT_RUN[127], said)
+                self.assertEqual(self.drops, [])
+                self.in_drive(False)
+                empty_out(self.s)
+
+    def test_h_resume_after_cleaning_whatever_the_options_say_today(self) -> None:
+        self.set(read_dvd="")
+        self.go("batch", "--target-dir", f"{self.s}/out", "--offset", "42", "readdvd", hopper=[self.BAD])
+        self.assertEqual(self.names(), ["043 - DVD.FAILED", "043 - DVD.RESCUE"])
+        self.set(name_postfix='" of another day"')
+        os.unlink(f"{self.s}/reads")
+        one_disc: list[dict[str, object]] = [{}]
+        for flags in ((), ("--use-loaded",)):
+            with self.subTest(flags=flags):
+                before = Path(self.s, "keep")
+                shutil.copytree(f"{self.s}/out", before)
+                self.drops.clear()
+                self.trash_at.clear()
+                if flags:
+                    self.faults()
+                    self.in_drive(True, mounts=False)
+                rc, out = self.go("next", "readdvd", *flags, "--resume", f"{self.saved}/",
+                                  hopper=() if flags else one_disc, mounts=False)
+                self.assertEqual((rc, self.drops), (0, ["front 43"]), out)
+                self.assertEqual(self.names(), ["043 - DVD", "043 - DVD.FAILED"])
+                self.is_whole(self.folder, "mnt")
+                self.assertEqual(Path(self.s, "reads").read_text(),
+                                 f"{self.saved}/disc.iso as mnt into {self.saved}/copy\n")   # no first read
+                self.assertRegex(self.results()[-1], rf"^43 successful rc=0 .* {re.escape(self.folder)} \[rescued\]$")
+                self.assertEqual(self.trash_at[-1], len(self.results()))
+                size = _format_size(self.sectors * SECTOR)
+                self.assertRegex(out, rf"\n  Disc #43 is the one of the saved rescue: {size}, (\d+) of \1 places "
+                                      rf"the same\n(.*\n)?  Going on with the rescue: 60\.0 KB of {size} missing\n")
+                self.assertIn("  Disc #43 is not mounted: its files keep the times of the copy\n", out)
+                shutil.rmtree(f"{self.s}/out")
+                os.rename(before, f"{self.s}/out")
+                os.unlink(f"{self.s}/reads")
+
+    def test_i_resume_that_still_lacks_something_keeps_the_disc(self) -> None:
+        self.go("batch", "--offset", "42", "readdvd", hopper=[self.BAD])
+        said = self.stopped("148", "next", "readdvd", "--resume", self.saved, hopper=[{"bad": [(300, 303)]}])
+        self.assertEqual(self.drops, ["below 43"])   # the batch's
+        self.assertEqual(said, "[1] stopped at the read: #43 in the closed drive, not known to be read; about 2 s of "
+                               f"0:30:00 lost; see '{self.saved}/copy/MISSING.txt'; next: the disc stays in the drive: "
+                               f"`{self.resume('--use-loaded')}` tries again")
+
+    def test_j_another_disc_than_the_saved_one_changes_nothing(self) -> None:
+        self.go("batch", "--offset", "42", "readdvd", hopper=[self.BAD])
+        before = {x.name: x.read_bytes() for x in Path(self.saved).iterdir() if x.is_file()}
+        os.unlink(f"{self.s}/starts")
+        with open(self.raw, "r+b") as f:   # the same length, another film in it
+            f.seek(1500 * SECTOR)
+            f.write(b"another".ljust(800 * SECTOR, b"!"))
+        said = self.stopped("275", "next", "readdvd", "--resume", self.saved, hopper=[{}])
+        self.assertRegex(said, r"^\[1\] stopped at the rescue: the disc in the closed drive is not the one of "
+                               rf"'{re.escape(self.saved)}'; another film at sector 1,\d\d\d; next: "
+                               r"`my-nimbie reject go`, then the right disc into the hopper$")
+        self.in_drive(False)
+        Path(self.saved, "disc.map").write_text(
+            "0x00000000     ?               1\n0x00000000  0x00002800  +\n"
+            f"0x00002800  0x{self.sectors * SECTOR - 0x2800:08X}  -\n")
+        before["disc.map"] = Path(self.saved, "disc.map").read_bytes()
+        said = self.stopped("274", "next", "readdvd", "--resume", self.saved, hopper=[{}])
+        self.assertRegex(said, r"^\[1\] stopped at the rescue: '.*' cannot be gone on with: only \d places could be "
+                               r"compared with the disc in the drive \(8 are needed\); next: wipe the disc, then the "
+                               r"same command; or read it anew: `my-nimbie --config \S+ next readdvd --offset 42 "
+                               r"--use-loaded --force`$")
+        self.assertEqual({x.name: x.read_bytes() for x in Path(self.saved).iterdir() if x.is_file()}, before)
+        self.assertEqual((self.starts(), self.drops), ([], ["below 43"]))
+
+    def test_k_a_saved_rescue_that_cannot_be_gone_on_with(self) -> None:
+        self.go("batch", "--offset", "42", "readdvd", hopper=[self.BAD])
+        anew = f"`my-nimbie --config {self.s}/conf next readdvd --offset 42 --force`"
+        for name, why, nxt in (
+                ("disc-number", "no readable disc-number",
+                 f"write the number of its disc into '{self.saved}/disc-number', then the same command"),
+                ("disc.iso", "no disc.iso", f"read the disc anew: {anew}"),
+                ("disc.map", "no readable disc.map", "with a disc.map.bak there: rename it to disc.map, then the same "
+                 f"command; or read the disc anew: {anew}")):
+            with self.subTest(name=name):
+                os.rename(f"{self.saved}/{name}", f"{self.saved}/kept")
+                said = self.stopped("274", "next", "readdvd", "--resume", self.saved, hopper=[{}])
+                self.assertTrue(said.startswith(f"[2] stopped at the rescue: '{self.saved}' cannot be gone on with: "
+                                                f"{why}; "), said)
+                self.assertTrue(said.endswith(f"; next: {nxt}"), said)
+                self.assertFalse(os.path.exists(f"{self.s}/mounted"))   # nothing was loaded
+                os.rename(f"{self.saved}/kept", f"{self.saved}/{name}")
+        Path(self.saved, "disc-number").write_text("43")   # as a person writes it
+        self.assertEqual(self.go("next", "readdvd", "--resume", self.saved, hopper=[{}])[0], 0)
+
+    def test_l_what_resume_is_not_typed_with(self) -> None:
+        os.makedirs(self.saved)
+        for argv, why in ((("next", "ripdvd"), "it goes on with a `readdvd`"),
+                          (("next",), "it goes on with a `readdvd`"),
+                          (("next", "readdvd", "--offset", "42"), "not with --offset: the rescue knows its disc's "
+                                                                  "number"),
+                          (("next", "readdvd", "--force"), "not with --force: "),
+                          (("next", "readdvd", "--pause-on-err"), "not with --pause-on-err: ")):
+            with self.subTest(argv=argv):
+                self.assertTrue(self.stopped("276", *argv, "--resume", self.saved, hopper=[{}])
+                                .startswith(f"[2] --resume: {why}"))
+        for folder in (f"{self.s}/out", f"{self.saved}/none.RESCUE", f"{self.s}/.RESCUE"):
+            self.assertEqual(self.stopped("276", "next", "readdvd", "--resume", folder, hopper=[{}]),
+                             f"[2] --resume: '{folder}' is no folder of a rescue (`<folder>.RESCUE`)")
+        self.set(on_load_READ_DVD="pause")
+        self.assertIn("on_load_READ_DVD is `pause`", self.stopped("276", "next", "readdvd", "--resume", self.saved))
+        self.set(dvd_rescue="")
+        self.assertIn("dvd_rescue is empty", self.stopped("276", "next", "readdvd", "--resume", self.saved))
+        self.assertFalse(os.path.exists(f"{self.s}/mounted"))
+        self.assertEqual(self.go("batch", "readdvd", "--resume", self.saved)[0], 2)   # no option of batch's
+
+    def test_m_a_closed_drive_without_a_disc_keeps_resume_in_its_line(self) -> None:
+        self.go("batch", "--offset", "42", "readdvd", hopper=[self.BAD])
+        said = self.stopped("218", "next", "readdvd", "--use-loaded", "--resume", self.saved)
+        self.assertIn(f"then `{self.resume('--use-loaded')}`; none: `my-nimbie close-tray`, then `{self.resume()}`, "
+                      "which starts at #43", said)
+
+    def test_n_a_number_read_again_beside_its_saved_rescue(self) -> None:
+        self.go("batch", "--offset", "42", "readdvd", hopper=[self.BAD])
+        os.unlink(f"{self.s}/reads")
+        said = self.stopped("080", "batch", "--offset", "42", "readdvd", hopper=[{}])
+        self.assertIn(f"; #43: a rescue is saved in '{self.saved}'; next: go on with it: "
+                      f"`{self.resume('--use-loaded')}`; or read the disc anew, the saved rescue goes to the Trash: "
+                      f"`my-nimbie --config {self.s}/conf batch readdvd --offset 42 --use-loaded --force`", said)
+        self.assertFalse(os.path.exists(f"{self.s}/reads"))
+        self.assertEqual(self.names(), ["043 - DVD.FAILED", "043 - DVD.RESCUE"])
+        rc, out = self.go("batch", "readdvd", "--offset", "42", "--use-loaded", "--force")
+        self.assertEqual((rc, self.drops), (0, ["below 43", "front 43"]), out)
+        self.assertRegex(out, r"Disc #43:  A saved rescue exists \(.*\) — --force: moving it to the Trash and re-read")
+        self.assertEqual(self.names(), ["043 - DVD", "043 - DVD.FAILED"])
+        self.is_whole(self.folder, "mnt")
+        self.assertEqual([x.removeprefix("trash ") for x in calls(self.s) if x.startswith("trash ")], [self.saved])
+
+    def test_o_a_run_killed_at_any_point_is_ended_by_resume(self) -> None:
+        from unittest import mock
+        size, real = self.sectors * SECTOR, shutil.disk_usage
+        for name, call, after in (("run_command", 2, True), ("run_command", 3, False), ("trash_dir", 1, True),
+                                  ("rescue", 1, True), ("unmount_read", 1, False), ("trash_rescue", 1, False)):
+            with self.subTest(name=name, call=call, after=after):
+                self.setUp()
+                rc, out = self.go("batch", "--offset", "42", "readdvd", hopper=[self.ONCE],
+                                  **self.killed_at(name, call, after))
+                self.assertEqual(rc, -9, out)
+                self.in_drive(True)
+                self.faults()
+                before = Path(self.saved, "disc.iso").read_bytes(), Path(self.saved, "disc.map").read_bytes()
+                for free in (size // 2, 10 * size):   # no room for one more copy, then room
+
+                    def usage(path: str, now: int = free) -> Any:
+                        return real(path)._replace(free=now)
+                    with mock.patch.object(shutil, "disk_usage", usage):
+                        rc, out = self.go("next", "readdvd", "--use-loaded", "--resume", self.saved)
+                    if free < size:
+                        self.assertEqual(rc, 1, out)
+                        self.assertRegex(out, r"ERROR 148 \[1\]: stopped at the read: .* has room for .*, a rescue ")
+                        self.assertIn(f"; next: make room, then `{self.resume('--use-loaded')}`", out)
+                        self.assertEqual((Path(self.saved, "disc.iso").read_bytes(),
+                                          Path(self.saved, "disc.map").read_bytes()), before)
+                self.assertEqual((rc, self.names()), (0, ["043 - DVD"]), out)
+                self.is_whole(self.folder, "mnt")
+
+    def test_p_the_saved_rescue_leaves_only_after_the_result_line(self) -> None:
+        rc, out = self.go("batch", "--offset", "42", "readdvd", hopper=[self.ONCE],
+                          **self.killed_at("unmount_read", 1, True))   # read, and on its way to the front bin
+        self.assertEqual((rc, self.results(), self.names()), (-9, [], ["043 - DVD", "043 - DVD.RESCUE"]), out)
+        self.setUp()
+        os.unlink(f"{self.s}/bin/trash")
+        write_fake_tool(self.s, "trash", "echo 'no Trash here' >&2; exit 1\n")
+
+        def first_half(path: str) -> None:
+            shutil.rmtree(path)
+        rc, out = self.go("batch", "--offset", "42", "readdvd", hopper=[self.ONCE, {}], trash_dir=first_half)
+        self.assertEqual((rc, self.drops), (0, ["front 43", "front 44"]), out)   # one that stays stops nothing
+        self.assertIn(f"WARNING: cannot trash '{self.saved}': rc 1, no Trash here\n", out)
+
+    def test_q_no_rescue_leaves_all_as_the_first_read_did(self) -> None:
+        Path(self.s, "plist").write_text("")   # macOS does not tell the disc's length
+        rc, out = self.go("batch", "--offset", "42", "readdvd", hopper=[self.BAD, {}])
+        self.assertEqual((rc, self.drops), (0, ["below 43", "front 44"]), out)
+        self.assertEqual(self.names(), ["043 - DVD.FAILED", "044 - DVD"])
+        self.assertRegex(self.results()[0], rf"^43 FAILED rc=255 .* {re.escape(self.folder)}\.FAILED "
+                                            r"\[the reader exited 255\]$")
+        self.assertIn("WARNING: Disc #43: the raw disc cannot be read: ", out)
+
+    def test_r_the_tool_that_is_missing_stops_before_the_first_disc(self) -> None:
+        self.set(dvd_rescue=f"{self.s}/bin/none -v")
+        for verb in ("next", "batch"):
+            self.assertEqual(self.stopped("273", verb, "readdvd", hopper=[{}]),
+                             f"[2] stopped at the rescue tool: '{self.s}/bin/none' was not found; next: install GNU "
+                             "ddrescue, or empty `dvd_rescue` in the config")
+        self.assertFalse(os.path.exists(f"{self.s}/mounted"))
+        self.assertEqual(self.go("batch", "readdvd", "--pause-on-err", hopper=[{}])[0], 0)   # no rescue runs there
+
+    def test_s_the_runs_that_rescue_and_for_how_long(self) -> None:
+        config = load_config(f"{self.s}/conf")
+        tool = f"{self.s}/bin/ddrescue"
+
+        def way(*argv: str) -> RescueWay | None:
+            return rescue_way(config, build_parser().parse_args(argv))
+        self.assertEqual(DEFAULT_CONFIG["batch"]["rescue_limit"], "30")
+        self.assertEqual(DEFAULT_CONFIG["commands"]["dvd_rescue"], "")
+        config.set("batch", "rescue_limit", "30")
+        for verb in ("next", "batch"):
+            self.assertEqual(way(verb, "readdvd"), RescueWay(tool, 30))
+            self.assertEqual(way(verb, "readdvd", "--rescue-limit", "0"), RescueWay(tool, 0))
+            self.assertIsNone(way(verb, "ripdvd"))
+            self.assertIsNone(way(verb, "readdvd", "--pause-on-err"))
+            self.assertIsNone(way(verb))
+        config.set("commands", "on_load_default", "readdvd")
+        self.assertEqual(way("batch"), RescueWay(tool, 30))
+        config.set("commands", "dvd_rescue", "")
+        self.assertIsNone(way("batch", "readdvd"))
+
+    def test_t_dry_says_what_it_would_do(self) -> None:
+        self.go("batch", "--offset", "42", "readdvd", hopper=[self.BAD])
+        before = self.names()
+        rc, out = self.go("--dry", "next", "readdvd", "--resume", self.saved, hopper=[{}])
+        self.assertIn(f"  [DRY-RUN] Would compare the disc with '{self.saved}/disc.iso' and go on with the rescue: "
+                      "60.0 KB missing\n", out)
+        self.assertEqual((rc, self.names()), (0, before), out)
+
+    def test_u_help_readme_config_and_completion_know_the_rescue(self) -> None:
+        import inspect
+        sub = subcommand_parsers(build_parser())
+        for verb in ("next", "batch"):
+            said = " ".join(sub[verb].format_help().split())
+            self.assertIn("--rescue-limit MIN end the rescue of a damaged DVD after MIN minutes standing still in all "
+                          "(0 = no limit; default: config rescue_limit, 30)", said)
+            self.assertIn("ddrescue reads what the disc still gives", said)
+            self.assertNotIn("counts as unreadable", said)
+            self.assertEqual("--resume DIR" in said, verb == "next")
+        script = inspect.getsource(_install_zsh_completions)
+        self.assertIn("'--rescue-limit[", script)
+        self.assertIn("'--resume[", script)
+        template, readme = generate_example_config(), readme_or_skip(self)
+        for lines in ("""\
+    # dvd_rescue = ddrescue     # in case of read error(s): read what
+    #                           # the disc still gives with GNU
+    #                           # ddrescue; empty: no rescue
+    dvd_rescue =
+""", """\
+    rescue_limit = 30           # minutes the rescue of a damaged DVD
+                                # may stand still in all (<10 MB/min);
+                                # 0 = no limit
+"""):
+            self.assertIn(lines, template)
+            self.assertIn(lines, readme)
+        flat = " ".join(readme.split())
+        for told in ("| `--rescue-limit MIN` | ",
+                     "| `--resume DIR` | `next readdvd`: go on with the rescue saved in DIR (`<folder>.RESCUE`), no "
+                     "first read |", "or a rescue got every sector of its files",
+                     "**A DVD with bad spots gives back all it can.**"):
+            self.assertIn(told, flat)
+
+    def test_v_none_when_it_was_not_the_disc(self) -> None:
+        self.set(on_load_READ_DVD=f'mkdir -p "$DIR_NAME" && {self.s}/gone')
+        self.assertIn(READER_NOT_RUN[127], self.stopped("149", "batch", "--offset", "42", "readdvd", hopper=[self.BAD]))
+        self.assertEqual((self.starts(), self.drops, self.names()), ([], [], ["043 - DVD"]))
 
 
 class TestExistingTarget(unittest.TestCase):
@@ -30584,6 +31373,11 @@ exits 0; any other exit stops the run with the disc in the drive (under
 --pause-on-err it waits for accept, retry or stop first), and
 reports whether the hopper has more discs.
 
+With dvd_rescue set in the config, a readdvd that failed at a bad spot is
+followed by a rescue: ddrescue reads what the disc still gives. What it got
+stays in <folder>.RESCUE until every sector of the disc's files is there;
+"next readdvd --resume <folder>.RESCUE" goes on with it.
+
 Flavors select which command from the config file to run:
   ripdvd      run [commands] on_load_RIP_DVD     (e.g. my-handbrake encode)
   ripaudio    run [commands] on_load_RIP_AUDIOCD  (e.g. cdparanoia + flac)
@@ -30612,9 +31406,12 @@ Per-disc directory naming:
     next_parser.add_argument("--padding", metavar="N", type=int,
                              help="zero-padding width for {{INDEX}} (default: 3, e.g. 3 → \"001\")")
     next_parser.add_argument("--read-limit", metavar="MIN", type=float,
-                              help="end a read after MIN minutes standing still in all (<10 MB/min): the disc counts "
-                              "as unreadable; a slow steady read is waited out (0 = no limit; "
+                              help="end a read after MIN minutes standing still in all (<10 MB/min); "
+                              "a slow steady read is waited out (0 = no limit; "
                               "default: config read_limit for readdvd, no limit for other flavors)")
+    next_parser.add_argument("--rescue-limit", metavar="MIN", type=float, help=RESCUE_LIMIT_HELP)
+    next_parser.add_argument("--resume", metavar="DIR",
+                             help="next readdvd: go on with the rescue saved in DIR (<folder>.RESCUE), no first read")
     next_parser.add_argument("--pause-on-err", action="store_true",
                              help="pause on command error (keep disc in drive, wait for user)")
     next_parser.add_argument("--use-loaded", action="store_true",
@@ -30641,6 +31438,11 @@ for accept, retry or stop first). Repeats until the hopper is empty or max_discs
 the disc in the drive, at stop_after_failures unreadable discs in a row, or
 when the disc is not the cause (the target folder gone, not writable or full;
 the reader not found).
+
+With dvd_rescue set in the config, a readdvd that failed at a bad spot is
+followed by a rescue (not under --pause-on-err): ddrescue reads what the disc
+still gives. With every sector of its files the disc counts as read; else it
+drops, and <folder>.RESCUE/copy holds what came, MISSING.txt what is lost.
 
 Flavors select which command from the config file to run:
   ripdvd      run [commands] on_load_RIP_DVD     (e.g. my-handbrake encode)
@@ -30674,9 +31476,10 @@ Progress is tracked in """ + STATE_DIR_HELP + """/status and can be queried:
     batch_parser.add_argument("--padding", metavar="N", type=int,
                               help="zero-padding width for {{INDEX}} (default: 3, e.g. 3 → \"001\")")
     batch_parser.add_argument("--read-limit", metavar="MIN", type=float,
-                              help="end a read after MIN minutes standing still in all (<10 MB/min): the disc counts "
-                              "as unreadable; a slow steady read is waited out (0 = no limit; "
+                              help="end a read after MIN minutes standing still in all (<10 MB/min); "
+                              "a slow steady read is waited out (0 = no limit; "
                               "default: config read_limit for readdvd, no limit for other flavors)")
+    batch_parser.add_argument("--rescue-limit", metavar="MIN", type=float, help=RESCUE_LIMIT_HELP)
     batch_parser.add_argument("--pause-on-err", action="store_true",
                               help="pause batch on command error (keep disc in drive, wait for user)")
     batch_parser.add_argument("--use-loaded", action="store_true",

@@ -340,3 +340,32 @@ _held_alone	TestCatalogEncode.test_one_encoder_at_a_time_also_when_its_run_was_k
 _candidates	TestCatalogEncode.test_tab_offers_the_shows_and_their_recordings	
 _install_zsh_completions	TestCatalogEncode.test_completion_offers_its_forms	
 _encoder_table	TestCatalogEncode.test_the_readme_tells_an_encoder_what_it_gets	
+cmd_batch	TestRescueRun.test_a_batch_whose_middle_disc_gives_all_of_it_to_the_rescue	a disc that stops the reader and gives all to ddrescue: the front bin, successful [rescued]
+cmd_batch	TestRescueRun.test_b_a_batch_drops_the_disc_that_still_lacks_something	a disc with a gap drops, also when what is missing is less than the read check sees
+cmd_batch	TestRescueRun.test_c_none_under_pause_on_err	batch --pause-on-err: a person decides, no rescue runs
+cmd_batch	TestRescueRun.test_d_only_a_disc_that_still_lacks_something_counts_as_unreadable	stop_after_failures counts a disc with gaps, not a rescued one
+cmd_batch	TestRescueRun.test_e_the_room_its_own_image_takes_stops_no_batch	less room than one disc after a rescue with gaps: the batch goes on
+cmd_batch	TestRescueRun.test_g_on_validate_has_the_last_word_on_a_rescued_copy_too	on_validate refuses, removes or changes a rescued copy: the disc drops
+cmd_next	TestRescueRun.test_h_resume_after_cleaning_whatever_the_options_say_today	next --resume from the hopper and with --use-loaded, not mounted, under another name_postfix
+cmd_next	TestRescueRun.test_i_resume_that_still_lacks_something_keeps_the_disc	next --resume, some still missing: 148 names the same line again
+cmd_next	TestRescueRun.test_o_a_run_killed_at_any_point_is_ended_by_resume	a run killed inside a rescue, or before its result line
+read_disc	TestRescueRun.test_a_batch_whose_middle_disc_gives_all_of_it_to_the_rescue	the first read exits 255, the rescue follows
+read_disc	TestRescueRun.test_h_resume_after_cleaning_whatever_the_options_say_today	--resume: the comparison in place of the first read
+read_disc	TestRescueRun.test_q_no_rescue_leaves_all_as_the_first_read_did	the disc's length unknown: the first read's reason
+rescue	TestRescueRun.test_o_a_run_killed_at_any_point_is_ended_by_resume	killed at each point of a rescue, then --resume with and without room
+rescue	TestRescueRun.test_f_a_target_that_is_full_stops_with_the_disc_in_the_drive	the target full under ddrescue
+rescue_way	TestRescueRun.test_r_the_tool_that_is_missing_stops_before_the_first_disc	dvd_rescue names a program that is not there: 273
+_saved_rescue	TestRescueRun.test_k_a_saved_rescue_that_cannot_be_gone_on_with	--resume without disc-number, disc.iso or disc.map: 274 before anything moves
+_saved_rescue	TestRescueRun.test_l_what_resume_is_not_typed_with	--resume with --offset, --force, --pause-on-err or no readdvd: 276
+cannot_go_on	TestRescueRun.test_k_a_saved_rescue_that_cannot_be_gone_on_with	--resume without disc-number, disc.iso or disc.map: 274 before anything moves
+_known_disc	TestRescueRun.test_j_another_disc_than_the_saved_one_changes_nothing	--resume with another disc in the drive: 275, nothing written
+failed_read_next	TestRescueRun.test_i_resume_that_still_lacks_something_keeps_the_disc	the line that goes on with a rescue, at a failed read
+failed_read_next	TestRescueRun.test_f_a_target_that_is_full_stops_with_the_disc_in_the_drive	make room, then the line that goes on
+rescued_copy_differs	TestRescueRun.test_g_on_validate_has_the_last_word_on_a_rescued_copy_too	on_validate changed one byte of a rescued copy and exited 0
+trash_rescue	TestRescueRun.test_p_the_saved_rescue_leaves_only_after_the_result_line	the saved rescue in the Trash after the result line only
+trash_target	TestRescueRun.test_n_a_number_read_again_beside_its_saved_rescue	--force beside a saved rescue
+_check_existing_dir	TestRescueRun.test_n_a_number_read_again_beside_its_saved_rescue	a plain read of a number with a saved rescue: 080 before the reader
+stop_existing_target	TestRescueRun.test_n_a_number_read_again_beside_its_saved_rescue	080 names the line that goes on with the saved rescue
+need_loaded_disc	TestRescueRun.test_m_a_closed_drive_without_a_disc_keeps_resume_in_its_line	218 under --resume
+drop_unreadable	TestRescueRun.test_b_a_batch_drops_the_disc_that_still_lacks_something	the result line of a disc with gaps names where its copy lies
+read_disc	TestRescueRun.test_v_none_when_it_was_not_the_disc	the reader could not run: no rescue, stop 149

@@ -86,6 +86,7 @@ NOT require the venv and can be run immediately.
 - Python 3.9+
 - `libusb` (via Homebrew)
 - An optical drive connected to the Nimbie
+- GNU `ddrescue` (via Homebrew), only with `dvd_rescue` set
 
 ### USB Permissions
 
@@ -244,7 +245,9 @@ See also the vendor's [Operation manual](#operation-manual-the-vendors).
 | `--padding N` | Zero-padding width for `{{INDEX}}` (default: 3) |
 | `--pause-on-err` | On command error, keep disc in drive, wait for user action |
 | `--use-loaded` | Process a disc already in the drive (skip loading from hopper) |
-| `--read-limit MIN` | End a read after MIN minutes standing still in all (<10 MB/min): the disc counts as unreadable; a slow steady read is waited out (0 = no limit; default: `read_limit`, 15, for `readdvd`, no limit for other flavors) |
+| `--read-limit MIN` | End a read after MIN minutes standing still in all (<10 MB/min); a slow steady read is waited out (0 = no limit; default: `read_limit`, 15, for `readdvd`, no limit for other flavors) |
+| `--rescue-limit MIN` | End the rescue of a damaged DVD after MIN minutes standing still in all (0 = no limit; default: config `rescue_limit`, 30) |
+| `--resume DIR` | `next readdvd`: go on with the rescue saved in DIR (`<folder>.RESCUE`), no first read |
 | `--max N` | Max discs to process (batch only, 0 = unlimited) |
 | `--front-bin N` | The front bin holds N discs: pause once so many lie in it, until it is emptied (batch only, 0 = never; default: `front_bin_capacity`, 30) |
 | `--lower-bin N` | The same for the space below the Nimbie, where unreadable discs drop (batch only, 0 = never; default: `lower_bin_capacity`, 15) |
@@ -325,6 +328,10 @@ a path it is printed to stdout)
     on_load_RIP_DVD = /LINKS/bin/my-handbrake dvd "$MOUNT_POINT" --all encode tvDVD
     on_load_RIP_AUDIOCD = mkdir -p "$DIR_NAME" && cd "$DIR_NAME" && cdparanoia -B -- -0 && flac --best *.wav && rm -f *.wav
     on_load_READ_DVD = mkdir -p "$DIR_NAME" && dvdbackup -i "$MOUNT_POINT" -o "$DIR_NAME" -M -v
+    # dvd_rescue = ddrescue     # in case of read error(s): read what
+    #                           # the disc still gives with GNU
+    #                           # ddrescue; empty: no rescue
+    dvd_rescue =
     # on_load_DEFAULT = ripdvd          # synonym for an existing flavor
     on_validate =                        # optional validation command
     get_episode_infos =                  # `catalog`'s lookup, e.g. my-plex --get-episode-infos {{series}}
@@ -371,6 +378,9 @@ Available variables in commands (`$VAR` or `${VAR}` syntax):
     lower_bin_capacity = 15     # the same for the space below the Nimbie, where unreadable discs drop
     stop_after_failures = 3     # unreadable discs in a row at which a batch stops; 0 = never
     read_limit = 15             # minutes a readdvd may stand still in all (<10 MB/min); slow steady reads wait; 0 = no limit
+    rescue_limit = 30           # minutes the rescue of a damaged DVD
+                                # may stand still in all (<10 MB/min);
+                                # 0 = no limit
     load_settle_time = 5        # seconds after loading before mount check
     mount_timeout = 60          # seconds to wait for disc to mount
     poll_interval = 2           # seconds between mount-point polls
@@ -609,10 +619,11 @@ before that is told with `my-nimbie empty` too, while the batch goes on: it prin
 and new count and after how many more discs the next pause comes.
 
 **Only discs that were read lie in the front bin.** A `batch` accepts a disc when the reader
-exited 0 and the copy is complete. A disc that does not mount or cannot be read drops below
-the Nimbie, and the batch takes the next one: the result file says `FAILED` with the reason,
-its incomplete folder is renamed to `<folder>.FAILED`, so its number can be read again
-(`--offset <N - 1>`), and the summary names the numbers. It pauses as above with
+exited 0 and the copy is complete, or a rescue got every sector of its files. A disc that does
+not mount or cannot be read drops below the Nimbie, and the batch takes the next one: the
+result file says `FAILED` with the reason, its incomplete folder is renamed to
+`<folder>.FAILED`, so its number can be read again (`--offset <N - 1>`), and the summary names
+the numbers. It pauses as above with
 `lower_bin_capacity` of them below the Nimbie (15; `--lower-bin N`), until `my-nimbie empty
 below`. If the drive stops recognising a faulty disc
 after the read (reporting No Media to `drutil`), the batch opens the tray to check bit 3
@@ -633,9 +644,65 @@ its pace puts the end past 15 minutes, my-nimbie prints one `Slow disc:` line wi
 and estimated time. `read_limit` (15; `--read-limit MIN`, `0` = no limit) counts only the
 minutes in which the read stood still (moved less than 10 MB, the same figure `Progress:`
 shows), added up over the disc. A damaged disc whose drive retries each bad spot for about
-2 minutes adds up to `read_limit`, is ended (reason: `stood still for N min in all (at X of
-Y)`), and counts as unreadable. The end can come 2 minutes late, as nothing interrupts the
+2 minutes adds up to `read_limit`; that ends the read (reason: `stood still for N min in all
+(at X of Y)`). The end can come 2 minutes late, as nothing interrupts the
 drive. Other flavors have no limit by themselves: an encode takes longer.
+
+**A DVD with bad spots gives back all it can.** With `[commands] dvd_rescue = ddrescue` (GNU
+ddrescue; empty: no rescue), a `readdvd` that failed because of the disc is followed by a
+rescue, in `batch` and in `next`: `ddrescue` copies the raw disc into
+`<folder>.RESCUE/disc.iso`. It takes the good parts first and comes back to the bad spots last.
+Then your `on_load_READ_DVD` runs again, with that image as `$MOUNT_POINT`, and writes the
+files as it always does.
+
+- **Every sector of the disc's files was read:** the disc counts as read and goes to the front
+  bin. The result file says `successful`, with `[rescued]`. Your `on_validate` runs on it too;
+  the disc may not be mounted any more by then.
+- **Something is missing:** the disc drops below the Nimbie, as every unreadable one.
+  `<folder>.RESCUE/copy` holds the files with zeros where the disc gave nothing, and
+  `MISSING.txt`, which names the titles, how much of each is lost, and where.
+
+**A second try after cleaning the disc** goes on where the first one ended. Wipe the disc from
+the middle straight out to the rim, put it alone into the hopper, and type the line
+`MISSING.txt` ends with:
+
+    my-nimbie next readdvd --resume '/out/042 - DVD.RESCUE'
+
+Only what is missing is read, and the files go to `/out/042 - DVD`, whatever your naming
+options say today. `--use-loaded` takes the disc already in the drive, as always; it need not
+be mounted. First the disc is compared with the image: its size, and up to 32 places spread
+over all the image holds. Another disc stops the run (ERROR 275), and so does an image that
+holds too little to tell (ERROR 274); nothing was written.
+
+**Good enough for you?** Give the copy its real name, `mv '/out/042 - DVD.RESCUE/copy'
+'/out/042 - DVD'`, and put the rest of `.RESCUE` into the Trash, with `/out/042 - DVD.FAILED`,
+the first read's half. Each lost place costs about half a second of picture more than its own
+length (measured 2026-12-23 by decoding, not in a player); the times in `MISSING.txt` count
+that in.
+
+**Read it anew instead?** A saved rescue stops a plain read into the same folder before it
+starts (080), so nothing is mixed; `--force` puts it into the Trash, with `<folder>`.
+
+**The drive loses the disc at a bad spot,** though it lies in it: my-nimbie opens the tray,
+waits, closes it again, and the rescue goes on from the disc's other end, up to five times for
+one disc.
+
+**It ends** when nothing is left to try, or when it stood still for `rescue_limit` minutes in
+all (30; `--rescue-limit MIN`, `0` = no limit), counted as for `read_limit`, anew after the
+failed read. Ctrl-C ends it too, with the disc in the drive (WARNING 079 names the line that
+goes on).
+
+**No rescue** runs
+
+- under `--pause-on-err`: there a person decides about a failed read, as always;
+- when the target has no room for image and copy (twice the disc), or the disc's size cannot be
+  told (both said);
+- when the reader failed for another reason than the disc, or ended with 0 and the check of the
+  copy refused it;
+- for other flavors than `readdvd`, and for a disc macOS never mounted.
+
+It is meant for discs without copy protection. `dvd_rescue` set and not found stops a run
+before its first disc (ERROR 273).
 
 A `batch` stops instead, the disc in the drive:
 
@@ -880,6 +947,7 @@ run's command again as typed -- `--config`, `-t` and every other flag kept -- th
 (M = N - 1, so it starts at #N), `--max <the discs left>` when the run had a limit, and the flags
 the place needs. The limit is the run's `--max`, else the config's `max_discs`; with none left the
 next says so: "nothing more: the run's `--max 5` ended at #210" (or "`max_discs = 5` (config)").
+Under `--resume DIR` the line keeps that instead of `--offset <M>`: DIR says the disc's number.
 `#?` is a disc whose number is not known. Every next that sends you to check-gripper reads,
 in full, "(hopper empty; if ERROR is lit or flashes: nothing else to send)
 `my-nimbie reset --check-gripper`".
