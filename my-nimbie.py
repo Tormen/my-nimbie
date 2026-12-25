@@ -5784,6 +5784,10 @@ class NimbieDevice:
                 dbg(f"recheck_no_media: {n}: drive reports {media} again after tray close")
                 msg(f"  Drive reports {media} for {n} again after tray close.")
                 return media
+            cur = self.read_or_stop(nr)
+            if cur["tray_out"]:
+                dbg(f"recheck_no_media: {n}: tray opened by itself ({cur['raw']}) after tray close")
+                return ""
             if time.monotonic() + RECHECK_POLL_S > recheck_end:
                 dbg(f"recheck_no_media: {n}: drive still reports No Media after {RECHECK_MEDIA_S:.0f} s")
                 msg(f"  Drive still reports no media for {n} after tray close.")
@@ -7439,10 +7443,34 @@ def raw_disc(nimbie: NimbieDevice, status: BatchStatus, nr: int, lost: bool,
     itself: `drutil` may still show one), the tray is opened and closed once, as
     before a drop (recheck_no_media); unmounted first
     (unmount_or_wait, with its CHECK), since a volume macOS holds keeps the tray
-    shut. None, and why is said, when there is no disc then, more than one, or no
+    shut. If the drive opens its tray by itself with #NR on it (bits 3 and 5 at 1),
+    it is closed once more; if it opens again, stop 278 leaves #NR on the open
+    tray. None, and why is said, when there is no disc then, more than one, or no
     length. The device is asked for each time: after the tray it can be another."""
     def none(why: str) -> None:
         warn(f"Disc #{nr}: the raw disc cannot be read: {why}")
+
+    reclosed = False
+
+    def close_if_opened() -> bool:
+        """If the drive opened its tray by itself (bit 5 = 1), close it once more
+        with #NR on it (bit 3 = 1) and return True; a second self-open stops 278
+        at Place('T', nr). An open tray without #NR stops 138 via _wait_bit3_or_stop."""
+        nonlocal reclosed
+        state = nimbie.read_or_stop(nr)
+        if not state["tray_out"]:
+            return False
+        if not state["disc_in_tray"]:
+            state = nimbie._wait_bit3_or_stop(nr, "the rescue")   # pyright: ignore[reportPrivateUsage]
+        if reclosed:
+            dbg(f"raw_disc: #{nr}: tray opened by itself again ({state['raw']}); stopping at T")
+            stop("278", "the rescue", Place("T", nr),
+                 f"the drive opened its tray by itself again ({state['raw']})")
+        dbg(f"raw_disc: #{nr}: tray opened by itself ({state['raw']}); closing once more")
+        msg(f"  Tray opened by itself with #{nr} on it ({state['raw']}) — closing tray once more...")
+        nimbie.close_tray(Place("T", nr))
+        reclosed = True
+        return True
 
     end = time.monotonic() + RAW_DISC_S
     while not (media := drutil_media(Place("D", nr), check)) and not lost and time.monotonic() < end:
@@ -7451,25 +7479,32 @@ def raw_disc(nimbie: NimbieDevice, status: BatchStatus, nr: int, lost: bool,
     if lost or not media:
         unmount_or_wait(status, status.mount_point, nr, check)
         said = f"No more data from disc #{nr}" if media else "Drive reports no media"
-        if not nimbie.recheck_no_media(nr, "the rescue", said=said):
+        if not nimbie.recheck_no_media(nr, "the rescue", said=said) and not close_if_opened():
             return none("the drive shows no disc, also after its tray was opened and closed")
     end = time.monotonic() + RAW_DISC_S
-    devices: list[str] = []
-    while not devices and time.monotonic() < end:
-        check("while the drive gave its disc no device")
-        try:
-            devices = sorted(optical_devices())
-        except (OSError, subprocess.SubprocessError) as e:
-            dbg(f"raw_disc: {type(e).__name__}: {e}")
-        if not devices:
-            time.sleep(1)
-    if len(devices) != 1:
-        return none(f"`drutil status` names {in_words(devices, 'and') if devices else 'no device'}")
-    sectors = _disc_sectors(devices[0])
-    if not sectors:
+    while True:
+        devices: list[str] = []
+        while not devices and time.monotonic() < end:
+            check("while the drive gave its disc no device")
+            try:
+                devices = sorted(optical_devices())
+            except (OSError, subprocess.SubprocessError) as e:
+                dbg(f"raw_disc: {type(e).__name__}: {e}")
+            if not devices:
+                if close_if_opened():
+                    end = time.monotonic() + RAW_DISC_S
+                    continue
+                time.sleep(1)
+        if len(devices) != 1:
+            return none(f"`drutil status` names {in_words(devices, 'and') if devices else 'no device'}")
+        sectors = _disc_sectors(devices[0])
+        if sectors:
+            dbg(f"raw_disc: #{nr} is {devices[0]}, {sectors} sectors")
+            return RawDisc(_raw_device(devices[0]), sectors)
+        if close_if_opened():
+            end = time.monotonic() + RAW_DISC_S
+            continue
         return none(f"`diskutil info` does not tell the length of {devices[0]}")
-    dbg(f"raw_disc: #{nr} is {devices[0]}, {sectors} sectors")
-    return RawDisc(_raw_device(devices[0]), sectors)
 
 
 SAME_PLACES: Final = 32       # places of a saved rescue compared with the disc in the drive
@@ -23816,6 +23851,75 @@ class TestRawDisc(_EjectRun):
                 found, out = self.raw(media, length=length)
                 self.assertIsNone(found)
                 self.assertEqual(out, f"  WARNING: Disc #44: the raw disc cannot be read: {why}\n")
+
+    def test_a_tray_that_opens_by_itself_is_closed_once_and_stops_t_if_it_opens_again(self) -> None:
+        # disc 457, 2026-12-25 22:01:33: after recheck_no_media the tray opened by itself 3 s after
+        # drutil said DVD-R; raw_disc polled drutil for 30 s ('names no device') and stopped 148
+        # saying the disc was in the closed drive while bits 3 and 5 read 1 (tray out, disc on it).
+        # 1. Opens once 3 s after DVD-R -> closed once more -> stays shut and returns the raw disc.
+        s = scratch()
+        polls = [0]
+
+        def open_once(when: str) -> None:
+            if when != "while the drive gave its disc no device":
+                return
+            polls[0] += 1
+            if polls[0] == 4:   # 3 s after recheck_no_media saw DVD-R
+                Path(s, "tray").write_text("out\n")
+                Path(s, "media").write_text(self.NONE)
+                Path(s, "media-after").write_text(self.shown("/dev/disk5"))
+
+        found, out = self.raw(self.NONE, after="           Type: DVD-R\n", check=open_once)
+        self.assertEqual(found, RawDisc(f"{s}/rdisk5", 4194304), out)
+        self.assertEqual(self._tray_moves(), ["drutil -drive 1 tray eject", "drutil -drive 1 tray close",
+                                              "drutil -drive 1 tray close"], out)
+        self.assertIn("Tray opened by itself with #44 on it (000101000) — closing tray once more", out)
+
+        # 2. Opens by itself again after that close -> stops with 'on the open tray', not 'in the closed drive'.
+        s2 = new_scratch()
+        polls2 = [0]
+
+        def open_twice(when: str) -> None:
+            if when != "while the drive gave its disc no device":
+                return
+            polls2[0] += 1
+            if polls2[0] == 4:   # first self-open, 3 s after DVD-R
+                Path(s2, "tray").write_text("out\n")
+                Path(s2, "media").write_text(self.NONE)
+                Path(s2, "media-after").write_text("           Type: DVD-R\n")
+            elif polls2[0] == 6:   # second self-open after the extra close
+                Path(s2, "tray").write_text("out\n")
+                Path(s2, "media").write_text(self.NONE)
+
+        with self.assertRaises(Stopped) as e:
+            self.raw(self.NONE, after="           Type: DVD-R\n", check=open_twice)
+        said = e.exception.stop.line()
+        self.assertIn("#44 on the open tray", said)
+        self.assertNotIn("in the closed drive", said)
+        self.assertIn("opened its tray by itself again (000101000)", said)
+        self.assertEqual(self._tray_moves(), ["drutil -drive 1 tray eject", "drutil -drive 1 tray close",
+                                              "drutil -drive 1 tray close"])
+
+        # 3. Opens by itself during recheck_no_media (before drutil ever says DVD-R) -> closes once more and goes on.
+        s3 = new_scratch()
+        real_tool = run_tool
+        status_after_close = [0]
+
+        def open_in_recheck(name: str, *args: str, **kw: Any) -> subprocess.CompletedProcess[str]:
+            r = real_tool(name, *args, **kw)
+            if name == "drutil" and args == ("status",) and not Path(s3, "media-after").exists():
+                status_after_close[0] += 1
+                if status_after_close[0] == 2:
+                    Path(s3, "tray").write_text("out\n")
+                    Path(s3, "media-after").write_text(self.shown("/dev/disk5"))
+            return r
+        from unittest import mock
+        with mock.patch.dict(globals(), run_tool=open_in_recheck):
+            found3, out3 = self.raw(self.NONE, after=self.NONE)
+        self.assertEqual(found3, RawDisc(f"{s3}/rdisk5", 4194304), out3)
+        self.assertEqual(self._tray_moves(), ["drutil -drive 1 tray eject", "drutil -drive 1 tray close",
+                                              "drutil -drive 1 tray close"], out3)
+        self.assertIn("Tray opened by itself with #44 on it (000101000) — closing tray once more", out3)
 
 
 class TestSameDisc(unittest.TestCase):

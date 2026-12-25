@@ -447,3 +447,5 @@ already	TestSettle.test_a_proposed_day_that_the_library_has_says_so	a day only p
 wait_flag	TestFrontBin.test_p_a_killed_test_run_leaves_no_reader_running	a killed test run left /bin/dash .../bin/reader running for 32 hours
 drutil_media	TestRawDisc.test_one_call_that_hangs_longer_than_the_whole_wait_is_followed_by_another	a call that hangs past the whole wait
 _disc_sectors	TestRawDisc.test_one_call_that_hangs_longer_than_the_whole_wait_is_followed_by_another	a call that hangs past the whole wait
+recheck_no_media	TestRawDisc.test_a_tray_that_opens_by_itself_is_closed_once_and_stops_t_if_it_opens_again	tray opens by itself during recheck_no_media
+raw_disc	TestRawDisc.test_a_tray_that_opens_by_itself_is_closed_once_and_stops_t_if_it_opens_again	tray opens by itself once (closed) and twice (stops 278 at T)
