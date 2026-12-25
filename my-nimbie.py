@@ -23665,7 +23665,7 @@ class TestRawDisc(_EjectRun):
         def busy(name: str, *args: str, **kw: Any) -> subprocess.CompletedProcess[str]:
             if name == "drutil" and args == ("status",) and hung[0] < 4:
                 hung[0] += 1
-                raise subprocess.TimeoutExpired(["/usr/bin/drutil", "status"], 30.0)
+                raise subprocess.TimeoutExpired([name, *args], 30.0)
             return real(name, *args, **kw)
         with mock.patch.dict(globals(), run_tool=busy):
             found, out = self.raw(self.shown("/dev/disk4"))
