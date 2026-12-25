@@ -6514,6 +6514,13 @@ def _format_size(size_bytes: int):
     return f"{size_bytes} B"
 
 
+def _progress_text(done: int, size: int, since: float) -> str:
+    """How far a copy of SIZE bytes, begun at SINCE, is with DONE of them: `42.0%  0.8 GB / 1.9 GB  [5m 12s]`."""
+    minutes, seconds = divmod(int(time.time() - since), 60)
+    return (f"{min(100.0, done / size * 100) if size > 0 else 0:5.1f}%  {_format_size(done)} / {_format_size(size)}"
+            f"  [{minutes}m {seconds:02d}s]")
+
+
 class _ProgressMonitor:
     """Background thread that monitors copy progress by comparing dir sizes.
 
@@ -6577,13 +6584,8 @@ class _ProgressMonitor:
             if success:
                 # Command succeeded — report 100% regardless of measured size
                 # (filesystem overhead or caching can cause minor size discrepancy)
-                pct = 100.0
                 copied = max(copied, self.source_size)
-            else:
-                pct = min(100.0, (copied / self.source_size) * 100)
-            elapsed = time.time() - self._start_time
-            elapsed_str = f"{int(elapsed // 60)}m {int(elapsed % 60):02d}s"
-            final = f"{pct:5.1f}%  {_format_size(copied)} / {_format_size(self.source_size)}  [{elapsed_str}] done"
+            final = _progress_text(copied, self.source_size, self._start_time) + " done"
             self._last_progress = final
             try:
                 with open(PROGRESS_FILE, "w") as f:
@@ -6596,12 +6598,7 @@ class _ProgressMonitor:
             self._stop.wait(self.interval)
             if self._stop.is_set():
                 break
-            copied = _get_dir_size(self.target_dir)
-            pct = min(100.0, (copied / self.source_size) * 100) if self.source_size > 0 else 0
-            elapsed = time.time() - self._start_time
-            elapsed_str = f"{int(elapsed // 60)}m {int(elapsed % 60):02d}s"
-            progress = (f"{pct:5.1f}%  {_format_size(copied)} / {_format_size(self.source_size)}"
-                        f"  [{elapsed_str}]")
+            progress = _progress_text(_get_dir_size(self.target_dir), self.source_size, self._start_time)
             self._last_progress = progress
             # Write to progress file for 'my-nimbie status'
             try:
