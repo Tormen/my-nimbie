@@ -983,7 +983,11 @@ nohup, stays ignored; on a SIGHUP the output goes on into the log file of `-L`, 
 nowhere); the run writes `stop requested: finishing <what>` at once and stops at
 its next check point: before its first motion and after its last, between the
 open and PLACE (the empty tray closed first), before each reader, in the pause
-waits, and in the wait for the mount. Every other verb exits 130 at once.
+waits, and in the wait for the mount. Every other verb exits 130 at once and says in one line
+where it stopped and what that leaves:
+
+    my-nimbie catalog: interrupted (SIGINT) while asking for the guides; the lists stay as they were
+    my-nimbie status: interrupted (SIGINT); nothing moved
 
 Ctrl-C (or `my-nimbie cancel`, which sends SIGINT to the run) during a read
 ends the reader and leaves the disc in the closed drive: the reader runs in its

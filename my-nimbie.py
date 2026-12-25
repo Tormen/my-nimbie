@@ -2775,6 +2775,10 @@ _active_cmd_proc = None  # subprocess.Popen of the currently running on_load com
 _mover = False   # main: the verb run moves (LOCK_EX_VERBS), so a signal is a stop request, never an exit
 _signal_nr: int | None = None   # the signal of the stop request, for check_point's dbg
 _motion_name = ""   # the motion in flight (NimbieDevice.motion), named by signal_handler's line
+_verb = ""   # main: the verb run, named by signal_handler's line when it is none that moves
+_NOTHING_MOVED: Final = "; nothing moved"
+_interrupted_where: str | None = _NOTHING_MOVED   # what that line says then: where it stops and what that leaves
+#                                                   (None: nothing, as a Ctrl-C is how the verb ends)
 _log_path: str | None = None   # the log the tee writes (-L, log_file): where SIGHUP points fds 1 and 2
 
 
@@ -2950,10 +2954,14 @@ def signal_handler(signum: int, _frame: FrameType | None) -> None:
     exits, touches no USB and calls no dbg (buffered streams are not
     reentrant): os.write, its OSError ignored. A SIGHUP first points fds 1 and
     2 at the log the tee writes (else /dev/null), so no later write meets the
-    hung-up terminal. Any other verb exits 130 at once."""
+    hung-up terminal. Any other verb writes its one line, `_interrupted_where`,
+    and exits 130 at once."""
     global interrupted, _signal_nr
     if not _mover:
-        print("", file=sys.stderr)
+        if _interrupted_where is not None:
+            with contextlib.suppress(OSError):
+                os.write(2, (f"\n{' '.join(('my-nimbie', _verb)).rstrip()}: interrupted "
+                             f"({signal.Signals(signum).name}){_interrupted_where}\n").encode())
         sys.exit(130)
     if signum == signal.SIGHUP:
         _redirect_output()
@@ -2967,6 +2975,13 @@ def signal_handler(signum: int, _frame: FrameType | None) -> None:
         os.write(2, f"\n  stop requested: finishing {what}\n".encode())
     except OSError:
         pass
+
+
+def interrupted_says(where: str | None) -> None:
+    """From here on a signal in a verb that moves nothing says WHERE it stops and
+    what that leaves; None: no word."""
+    global _interrupted_where
+    _interrupted_where = where
 
 
 def check_point(code: str, place: Place, when: str) -> None:
@@ -12758,6 +12773,7 @@ def _look_up(command: str, shows: Collection[Series], needed: _Needed | None, fo
     if shows:
         _say(f"Asking for the {'guide' if len(shows) == 1 else 'guides'} of {len(shows)} "
              f"{'show' if len(shows) == 1 else 'shows'}")
+        interrupted_says(" while asking for the guides; the lists stay as they were")
     replies: dict[str, SeriesReply] = {}
     failed: dict[str, list[str]] = {}   # the shows by the reason, which is said once
     for show in shows:
@@ -12854,6 +12870,7 @@ def _bring_up_to_date(config: configparser.ConfigParser, folder: Path, series: M
     form = config.get("catalog", "recording_tag").strip()
     recording_tag(form, 1, 1)   # refuses a form that names no recording, before anything is read
     command = config.get("commands", "get_episode_infos").strip()
+    interrupted_says(" while reading the copies; the lists stay as they were")
     with (contextlib.nullcontext() if dry_run
           else _held_alone(folder, "lock", "another `my-nimbie catalog` is at work")):
         kept = read_discs_file(folder)
@@ -12877,11 +12894,13 @@ def _bring_up_to_date(config: configparser.ConfigParser, folder: Path, series: M
         lost = sorted((*answers.lost, *(its.line for name, its in answers.by_recording.items()
                                         if name not in there and (its.omit or its.unreadable))))
         if not dry_run:
+            interrupted_says(" while writing the lists; each is whole, the old or the new one")
             make_answers_file(folder)   # before DISCS_FILE, which says to the next run that there is one
             if now != kept:
                 write_discs_file(folder, now)
         lists = lists_of(rows, series)
         left = write_lists(folder, lists)
+    interrupted_says(f"; the lists {'stay as they were' if dry_run else 'are up to date'}")
     unread = any(disc.path is not None and disc.menu is None for disc in discs.values())
     return _Brought(form, rows, {name: its for name, its in lists.items() if name not in left}, replies,
                     tuple(lost), wrong or unread or bool(left))
@@ -13185,6 +13204,7 @@ def _place_each(take: Iterable[tuple[Row, Path]], show: Series, sort_folder: Pat
         sys.stdout.flush()
         if dry_run:
             continue
+        interrupted_says(f" at {row.recording}: run this again, before you change an answer")   # the film can be in both
         try:
             left = place(film, sort_folder, name)
         except OSError as e:
@@ -13192,9 +13212,6 @@ def _place_each(take: Iterable[tuple[Row, Path]], show: Series, sort_folder: Pat
             why = (e.strerror or str(e)) + (f": {e.filename}" if e.filename else "")
             _tell(f"{row.recording}  not placed: it stays {film}", why, "put that right, then run this again")
             continue
-        except SystemExit:   # a signal: its handler ends the run; the film can be in both places by now
-            _say(f"Interrupted at {row.recording}: run this again, before you change an answer")
-            raise
         placed[row.recording] = sort_folder / name
         if left:
             wrong = True
@@ -30152,6 +30169,34 @@ class TestFilmName(unittest.TestCase):
                          "S03E05 - 2017-01-23 [D-042.1] Gut-Besser live.mkv")
 
 
+@contextlib.contextmanager
+def fd2_kept() -> Generator[list[str], None, None]:
+    """What signal_handler writes to fd 2, a line each, from its first colon on."""
+    from unittest import mock
+    lines: list[str] = []
+    write = os.write
+
+    def kept(fd: int, data: bytes) -> int:
+        if fd != 2:
+            return write(fd, data)
+        lines.extend(line[line.index(":"):] for line in data.decode().splitlines() if line)
+        return len(data)
+    with mock.patch.object(os, "write", kept):
+        yield lines
+
+
+class TestInterruptedLine(unittest.TestCase):
+    """signal_handler in a verb that moves nothing: exit 130, and one line."""
+
+    def test_it_names_where_it_stopped(self) -> None:
+        self.addCleanup(interrupted_says, _NOTHING_MOVED)
+        for where, line in ((_NOTHING_MOVED, [": interrupted (SIGTERM); nothing moved"]), (None, [])):
+            interrupted_says(where)
+            with self.subTest(where=where), fd2_kept() as said, self.assertRaises(SystemExit) as got:
+                signal_handler(signal.SIGTERM, None)
+            self.assertEqual((got.exception.code, said), (130, line))
+
+
 class _CatalogTest(_CopiesTest):
     """Copies, a config and a stand-in lookup for the tests of the verb `catalog`."""
 
@@ -30867,6 +30912,19 @@ class TestCatalogEncode(_CatalogTest):
         self.assertIn("catalog: Ctrl-C went to the command; this ends when it has ended", said)
         self.assertFalse(outlives(self.s), "the encoder")
 
+    def test_a_ctrl_c_says_where_catalog_stopped_and_what_that_leaves(self) -> None:
+        """2026-12-25: it ended with status 130 and an empty line, whatever it was at."""
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        write_fake_tool(self.s, "guide", "echo $$ > '{S}/child'\nexec sleep 30\n")
+        run = self.start("catalog")
+        self.wait_for_child(run)
+        os.kill(run.pid, signal.SIGINT)
+        out, said = run.communicate(timeout=30)
+        self.assertEqual((run.returncode, "Traceback" in said), (130, False), out + said)
+        self.assertEqual(said.splitlines()[-1], "my-nimbie catalog: interrupted (SIGINT) while asking for the guides; "
+                                                "the lists stay as they were")
+        self.assertEqual(list(self.files()), [".catalog/lock"])
+
     def test_one_encoder_at_a_time_also_when_its_run_was_killed(self) -> None:
         self.copy("243 - DVD", text="Quiz Night 23.1.17")
         self.encoder("echo $$ > '{S}/child'\nexec > /dev/null 2>&1\nexec sleep 30\n")
@@ -31336,12 +31394,11 @@ exec sleep 30
         def ctrl_c(whole: Any, copy: Any, _size: int) -> None:
             copy.write(whole.read(3))
             signal_handler(signal.SIGINT, None)
-        said = io.StringIO()
-        with (mock.patch.object(sys.modules[__name__], "_copy_film", ctrl_c), contextlib.redirect_stderr(said),
-              contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as got):
+        with (mock.patch.object(sys.modules[__name__], "_copy_film", ctrl_c), contextlib.redirect_stderr(io.StringIO()),
+              contextlib.redirect_stdout(io.StringIO()), fd2_kept() as said, self.assertRaises(SystemExit) as got):
             self.catalog("--import", "quiz-night")
         self.assertEqual(got.exception.code, 130)
-        self.assertIn("\nInterrupted at D-243.1: run this again, before you change an answer\n", said.getvalue())
+        self.assertEqual(said, [": interrupted (SIGINT) at D-243.1: run this again, before you change an answer"])
         self.assertEqual((self.there(), self.sorted), ([f"encoded/{film.name}"], []))
         self.assertEqual(self.import_it()[1][-1], "1 arrived")
 
@@ -31874,6 +31931,7 @@ def cmd_monitor(_nimbie: NimbieDevice | None, config: configparser.ConfigParser,
     msg(f"  BIT CHANGE: a state bit that reads other than in the read before (README \"The status log\")")
     msg("  " + "─" * 70)
     msg("")
+    interrupted_says(None)   # it runs until then, and says itself that it stopped
 
     _fmt = _fmt_status_json_line   # use module-level formatter
 
@@ -33194,7 +33252,7 @@ per test as it ends; rc 0 only when every test passed.
 
 def _main() -> None:
     """The verb run as typed: argv, the config, the dispatch."""
-    global verbose, debug, deepdebug, dry_run, _STOP, _IN_RUN, _SKIP_DISCONNECT, _mover
+    global verbose, debug, deepdebug, dry_run, _STOP, _IN_RUN, _SKIP_DISCONNECT, _mover, _verb
 
     # one stop record per verb run: a stop of an earlier main() in this process
     # (an in-process test, status's fallback) lets the next one write again
@@ -33202,6 +33260,8 @@ def _main() -> None:
     _IN_RUN = False  # pyright: ignore[reportConstantRedefinition]
     _SKIP_DISCONNECT = False  # pyright: ignore[reportConstantRedefinition]
     _mover = False
+    _verb = ""
+    interrupted_says(_NOTHING_MOVED)
     # one handler for the three signals that ask a run to end; a SIGHUP ignored
     # at the start (nohup) stays ignored
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -33352,6 +33412,7 @@ def _main() -> None:
     in_scratch(getattr(args, "log", None) or "", "-L")
     # a verb that moves finishes the motion in progress on a signal (signal_handler)
     _mover = lock_verb(args) in LOCK_EX_VERBS
+    _verb = args.command
 
     # Set up log tee: -L [FILE] or auto-enabled with -D / -DD.
     # Must happen before any dispatch so all output (including debug) is captured.
