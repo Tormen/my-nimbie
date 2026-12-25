@@ -4633,12 +4633,14 @@ def drutil_media(place: Place = Place("N"), check: Callable[[str], None] = lambd
     """What `drutil status` shows in the drive: its `Type:` ("" for No Media).
     One that gives no answer, as it hangs or prints nothing (rc 0), is asked again
     for DRIVE_BUSY_S, CHECK called in between: a drive that still tries to read a
-    bad spot, or just took its disc in, does so. One that fails (rc != 0, no `Type:`
+    bad spot, or just took its disc in, does so -- and once more after a call that
+    itself hung past that (a killed `drutil` ends only when the drive lets go of
+    it, minutes later). One that fails (rc != 0, no `Type:`
     line) or stays silent stops 127 at PLACE, where the caller knows the disc is."""
     end = time.monotonic() + DRIVE_BUSY_S
     told, why = False, ""
     while True:
-        r = None
+        r, begun = None, time.monotonic()
         try:
             r = run_tool("drutil", "status", timeout=DRUTIL_S)
         except (OSError, subprocess.SubprocessError) as e:
@@ -4648,7 +4650,7 @@ def drutil_media(place: Place = Place("N"), check: Callable[[str], None] = lambd
             if not told:
                 print(f"  The drive does not answer yet (busy with a bad spot?): asked again, up to {DRIVE_BUSY_S / 60:.0f} min")
             told = True
-        if time.monotonic() < end and (r is None or (r.returncode == 0 and not (r.stdout + r.stderr).strip())):
+        if begun < end and (r is None or (r.returncode == 0 and not (r.stdout + r.stderr).strip())):
             check("while the drive did not answer")
             dbg("drutil_media: `drutil status` gave no answer; asked again")
             time.sleep(1)
@@ -7413,17 +7415,18 @@ def _raw_device(device: str) -> str:
 
 def _disc_sectors(device: str) -> int:
     """The length of the disc at DEVICE; 0 when macOS does not tell it, asked for
-    DRIVE_BUSY_S while `diskutil` hangs. `Size` is the disc's; `TotalSize` is its
+    DRIVE_BUSY_S while `diskutil` hangs, as in drutil_media. `Size` is the disc's; `TotalSize` is its
     file system's while that is mounted."""
     import plistlib, xml.parsers.expat
     end = time.monotonic() + DRIVE_BUSY_S
     while True:
+        begun = time.monotonic()
         try:
             r = run_tool("diskutil", "info", "-plist", device, timeout=RAW_DISC_S)
             told: object = plistlib.loads(r.stdout.encode()).get("Size") if r.returncode == 0 else None
         except (OSError, subprocess.SubprocessError, ValueError, xml.parsers.expat.ExpatError) as e:
             dbg(f"_disc_sectors: {device}: {type(e).__name__}: {e}")
-            if isinstance(e, subprocess.TimeoutExpired) and time.monotonic() < end:
+            if isinstance(e, subprocess.TimeoutExpired) and begun < end:
                 continue
             told = None
         return told // SECTOR if isinstance(told, int) else 0
@@ -23730,6 +23733,25 @@ class TestRawDisc(_EjectRun):
         said = e.exception.stop.line()
         self.assertIn("stopped at drutil status: #44 in the closed drive", said)
         self.assertIn("timed out after 30.0 seconds", said)
+
+    def test_one_call_that_hangs_longer_than_the_whole_wait_is_followed_by_another(self) -> None:
+        # disc 457, 2026-12-25 21:47: one `drutil status`, killed after 30 s, ended only 5m07 later, when the drive let
+        # go of it; the 5 minutes were over, so the run stopped (127) at the moment the drive answered again
+        from unittest import mock
+        real = run_tool
+        for tool, verb in (("drutil", "status"), ("diskutil", "info")):
+            hung: list[str] = []
+
+            def stuck(name: str, *args: str, tool: str = tool, verb: str = verb, hung: list[str] = hung,
+                      **kw: Any) -> subprocess.CompletedProcess[str]:
+                if (name, args[0]) == (tool, verb) and not hung:
+                    hung.append(name)
+                    time.sleep(307)
+                    raise subprocess.TimeoutExpired([name, *args], 30.0)
+                return real(name, *args, **kw)
+            with self.subTest(tool), mock.patch.dict(globals(), run_tool=stuck):
+                found, out = self.raw(self.shown("/dev/disk4"))
+                self.assertEqual((found, hung), (RawDisc(f"{scratch()}/rdisk4", 4194304), [tool]), out)
 
     def test_the_length_is_asked_again_while_the_disk_service_hangs(self) -> None:
         # 2026-12-25 19:15: every `diskutil` hung for minutes while a network backup stood still

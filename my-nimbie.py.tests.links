@@ -445,3 +445,5 @@ _held_alone	TestCatalogImport.test_only_one_import_at_a_time
 _held_alone	TestCatalogImport.test_the_sorter_keeps_the_lock_when_its_import_is_killed	
 already	TestSettle.test_a_proposed_day_that_the_library_has_says_so	a day only proposed, and a file of it in the library
 wait_flag	TestFrontBin.test_p_a_killed_test_run_leaves_no_reader_running	a killed test run left /bin/dash .../bin/reader running for 32 hours
+drutil_media	TestRawDisc.test_one_call_that_hangs_longer_than_the_whole_wait_is_followed_by_another	a call that hangs past the whole wait
+_disc_sectors	TestRawDisc.test_one_call_that_hangs_longer_than_the_whole_wait_is_followed_by_another	a call that hangs past the whole wait
