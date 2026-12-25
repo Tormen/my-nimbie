@@ -11873,9 +11873,16 @@ def _bring_up_to_date(config: configparser.ConfigParser, folder: Path, series: M
                     tuple(lost), wrong or unread or bool(left))
 
 
+def _key_named(series: Mapping[str, Series], word: str) -> str | None:
+    """The key of the show of SERIES that WORD, typed by a person, names: also
+    by the file of its list, `quiz-night.tsv`, where that is no word of a show."""
+    shows = _shows_by_word(series)
+    return shows.get(_folded(word)) or shows.get(_folded(word.removesuffix(".tsv")))
+
+
 def _show_named(series: Mapping[str, Series], word: str) -> Series:
     """The show of SERIES that WORD, typed by a person, names; ERROR 265 says which there are."""
-    key = _shows_by_word(series).get(_folded(word))
+    key = _key_named(series, word)
     if key is None:
         there = (f"it has {in_words(series, 'and')}" if series
                  else "name it there, on a line such as `quiz-night = Quiz Night | quiz night, qn`")
@@ -12251,10 +12258,10 @@ def _candidates(config: configparser.ConfigParser, series: Mapping[str, Series],
     recordings in its list as it is now, none when it cannot be read."""
     offered = [(key, show.name) for key, show in series.items()]
     if word:
-        key = _shows_by_word(series).get(_folded(word), "")
+        key = _key_named(series, word)
         try:
             path = Path(config.get("target_dirs", "read_dvd").strip()) / f"{key}.tsv"
-            if not _made_here(path):
+            if key is None or not _made_here(path):
                 return
             _, columns, *lines = path.read_text(encoding="utf-8").splitlines()
         except (OSError, ValueError):
@@ -28043,6 +28050,21 @@ class TestCatalogEncode(_CatalogTest):
         self.shows()
         self.assertIn("ERROR 265 [2]: the config's [series] has no show `quiz-night`: name it there, on a line such as "
                       "`quiz-night = Quiz Night | quiz night, qn`", self.stopped("--ready", "quiz-night"))
+
+    def test_a_show_is_named_by_the_file_of_its_list_too(self) -> None:
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        self.encoder("")
+        for form in ("--ready", "--encode"):
+            rc, out, _ = self.run_it(form, "quiz-night.tsv", "D-243.1")
+            self.assertEqual((rc, out[0].partition(":")[0]), (0, "1 to encode"))
+            self.assertIn("ERROR 265 [2]: the config's [series] has no show `cooking.tsv`: it has quiz-night",
+                          self.stopped(form, "cooking.tsv"))
+        self.assertEqual(self.run_it("--candidates", "quiz-night.tsv"),
+                         (0, ["D-243.1:0:45:00  2017-01-23  Quiz Night 23.1.17"], ""))
+        self.assertEqual(self.run_it("--candidates", "cooking.tsv"), (0, [], ""))
+        shows = {"quiz-night": Series("Quiz Night"), "files": Series("Files", ("Quiz-Night.tsv",))}
+        self.assertEqual((_show_named(shows, "quiz-night.tsv").name, _show_named(shows, "files.tsv").name),
+                         ("Files", "Files"), "a show's own word comes first")
 
     def test_nothing_of_a_show_is_encoded_while_the_library_cannot_be_asked(self) -> None:
         self.shows("quiz-night = Quiz Night", "cooking = Cooking Duel")
