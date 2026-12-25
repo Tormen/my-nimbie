@@ -11163,10 +11163,11 @@ def _proposal_note(proposal: Proposal) -> str:
 
 
 def _files_named(files: Iterable[HeldFile], form: str) -> dict[str, tuple[HeldFile, ...]]:
-    """By recording, those of FILES whose path holds its name by FORM, in brackets: `[D-209.2]`."""
+    """By recording, those of FILES whose own name, whatever their folders are
+    called, holds its name by FORM, in brackets: `[D-209.2]`."""
     named: dict[str, tuple[HeldFile, ...]] = {}
     for file in files:
-        for recording in {recording_named(form, word) for word in re.findall(r"\[([^][]+)\]", file.path)}:
+        for recording in {recording_named(form, word) for word in re.findall(r"\[([^][]+)\]", Path(file.path).name)}:
             if recording is not None:
                 named[recording] = (*named.get(recording, ()), file)
     return named
@@ -26213,6 +26214,13 @@ class TestSettle(unittest.TestCase):
         rows = self.settle("Quiz Night 29.1.18", "Quiz Night 22.1.18", held=[dated])
         self.assertEqual([[file.path for file in row.library] for row in rows.values()], [[dated[0]]] * 2)
         self.assertEqual(self.settle("Quiz Night", replies={"Quiz Night": self.reply(*others)})["D-243.1"].library, ())
+
+    def test_a_folder_with_a_recordings_name_makes_no_file_in_it_that_recording(self) -> None:
+        other = ("/library/show [D-243.1]/other.mkv", "", "")
+        self.assertEqual(self.settle("Quiz Night", held=[other])["D-243.1"].library, ())
+        its = ("/library/show [D-243.2]/[D-243.1].mkv", "", "")
+        rows = self.settle("Quiz Night", "Quiz Night", held=[its])
+        self.assertEqual([[file.path for file in row.library] for row in rows.values()], [[its[0]], []])
 
     def test_two_recordings_of_one_day_name_each_other(self) -> None:
         rows = self.settle("Quiz Night 29.1.18", "Quiz Night 29.1.18", "Quiz Night 22.1.18", "News 29.1.18",
