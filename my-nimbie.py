@@ -6850,6 +6850,126 @@ def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: s
 
 
 # ---------------------------------------------------------------------------
+# The rescue of a DVD with bad spots: what ddrescue still gets of the raw disc
+# ---------------------------------------------------------------------------
+CLUSTER: Final = 16   # sectors one error-correction block of a DVD holds: the drive reads all of them or none
+
+
+class UnusableMap(Exception):
+    """Why ddrescue's list cannot be gone by, naming the file."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _MapRow:
+    """One row of ddrescue's list: the disc's bytes AT to END, END not included,
+    are all in STATE: "+" read, "?" not tried, "*" not trimmed, "/" not scraped,
+    "-" bad."""
+    at: int
+    end: int
+    state: str
+
+
+def _map_rows(path: str) -> list[_MapRow]:
+    """The rows of ddrescue's list PATH, in the disc's order. UnusableMap when it
+    cannot be read, or is cut off: a row that lost its end would call sectors
+    read that were not."""
+    try:
+        with open(path, encoding="ascii") as f:
+            lines = [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
+    except (OSError, UnicodeDecodeError) as e:
+        raise UnusableMap(f"'{path}' cannot be read: {e.strerror if isinstance(e, OSError) else 'no list'}") from e
+    rows: list[_MapRow] = []
+    for line in lines[1:]:   # the first one says where ddrescue was, and at what
+        m = re.fullmatch(r"(0x[0-9A-Fa-f]+)\s+(0x[0-9A-Fa-f]+)\s+([+?*/-])", line)
+        at = int(m[1], 16) if m else 0
+        if m is None or (rows and at < rows[-1].end):
+            raise UnusableMap(f"'{path}' is no whole list of ddrescue's: '{line}'")
+        rows.append(_MapRow(at, at + int(m[2], 16), m[3]))
+    if not rows:
+        raise UnusableMap(f"'{path}' is no whole list of ddrescue's: it has no rows")
+    return rows
+
+
+def _write_map(path: str, rows: Iterable[_MapRow]) -> None:
+    """Write ROWS as ddrescue's list PATH, its position back at the beginning:
+    resumed in the middle of a stretch, ddrescue gives all of it up at its first
+    error."""
+    text = "".join(f"0x{r.at:08X}  0x{r.end - r.at:08X}  {r.state}\n" for r in rows)
+    _replace_file(path, f"0x00000000  +  1\n{text}", os.stat(path).st_mode & 0o7777)
+
+
+def _with_state(rows: Iterable[_MapRow], part: Extent, state: str) -> list[_MapRow]:
+    """ROWS with the sectors PART in STATE; neighbours in one state are one row."""
+    first, end = part.first * SECTOR, (part.last + 1) * SECTOR
+    out: list[_MapRow] = []
+    for r in rows:
+        for at, to, its in ((r.at, min(r.end, first), r.state), (max(r.at, first), min(r.end, end), state),
+                            (max(r.at, end), r.end, r.state)):
+            if at >= to:
+                continue
+            if out and out[-1].state == its and out[-1].end == at:
+                at = out.pop().at
+            out.append(_MapRow(at, to, its))
+    return out
+
+
+def sectors_in(parts: Iterable[Extent]) -> int:
+    """How many sectors PARTS hold, which do not overlap."""
+    return sum(p.last - p.first + 1 for p in parts)
+
+
+@dataclasses.dataclass(frozen=True)
+class RescueMap:
+    """What ddrescue got of a disc, by its list (its mapfile): the sectors
+    MISSING in the image, neighbours joined, and how many bytes were read."""
+    missing: tuple[Extent, ...]
+    read_bytes: int
+
+    @staticmethod
+    def read(path: str, sectors: int) -> RescueMap:
+        """The list PATH of a disc of SECTORS. Missing is every sector that no row
+        calls read as a whole, also one the list does not reach."""
+        missing: list[Extent] = []
+        at = 0
+        for r in _map_rows(path):
+            first, end = -(-r.at // SECTOR), min(r.end // SECTOR, sectors)
+            if r.state != "+" or first >= end:
+                continue
+            if first > at:
+                missing.append(Extent(at, first - 1))
+            at = end
+        if at < sectors:
+            missing.append(Extent(at, sectors - 1))
+        return RescueMap(tuple(missing), (sectors - sectors_in(missing)) * SECTOR)
+
+
+def begin_again(path: str, back: bool) -> Extent | None:
+    """Make ddrescue's list PATH ready for its next start, from the disc's end
+    with BACK: the outermost cluster that was read, on the side the start comes
+    from, becomes untried. ddrescue's `-J` knows a lost drive by a sector it read
+    in the same start, so it gets one to read first. That cluster, which the image
+    holds whatever becomes of it (mark_read, after the start), or None when none
+    was read."""
+    rows = _map_rows(path)
+    size = CLUSTER * SECTOR
+    read = [(-(-r.at // size), r.end // size) for r in rows if r.state == "+"]
+    whole = [(first, end) for first, end in read if first < end]
+    if not whole:
+        _write_map(path, rows)
+        return None
+    at = (whole[-1][1] - 1 if back else whole[0][0]) * CLUSTER
+    cluster = Extent(at, at + CLUSTER - 1)
+    _write_map(path, _with_state(rows, cluster, "?"))
+    return cluster
+
+
+def mark_read(path: str, cluster: Extent) -> None:
+    """Call CLUSTER read again in ddrescue's list PATH: begin_again took it for the
+    start that has ended."""
+    _write_map(path, _with_state(_map_rows(path), cluster, "+"))
+
+
+# ---------------------------------------------------------------------------
 # Resolve batch flavor → on_load key + target_dir
 # ---------------------------------------------------------------------------
 def _format_flavor_list(config: configparser.ConfigParser) -> str:
@@ -9590,8 +9710,8 @@ class UnusableCopy(Exception):
 
 @dataclasses.dataclass(frozen=True)
 class Extent:
-    """The sectors FIRST to LAST, both included, of a title set's film: its
-    files VTS_<set>_1.VOB and on, counted through."""
+    """The sectors FIRST to LAST, both included: of a title set's film (its files
+    VTS_<set>_1.VOB and on, counted through), or of a whole disc."""
     first: int
     last: int
 
@@ -21583,6 +21703,102 @@ sleep "$2"
         self.assertIn("A slow read is waited out; only one that stands still is ended.", readme)
         self.assertIn("standing still in all (<10 MB/min)", readme)
         self.assertIn("moved less than 10 MB", readme)
+
+class TestRescueMap(unittest.TestCase):
+    """ddrescue's list: what it calls read, and the list as the next start needs it."""
+
+    def setUp(self) -> None:
+        self.path = os.path.join(new_scratch(), "disc.map")
+
+    def listed(self, *rows: tuple[int, int, str]) -> None:
+        """Write the list of ROWS, (first sector, sectors, state) each, as ddrescue does."""
+        with open(self.path, "w") as f:
+            f.write("# Mapfile. Created by GNU ddrescue version 1.30\n# current_pos  current_status  current_pass\n"
+                    "0x00100000     /               1\n#      pos        size  status\n")
+            f.write("".join(f"0x{at * SECTOR:08X}  0x{n * SECTOR:08X}  {state}\n" for at, n, state in rows))
+
+    def rows(self) -> list[tuple[int, int, str]]:
+        """The rows as listed() takes them; the position is checked to stand at the beginning."""
+        lines = _read_lines(self.path)
+        self.assertEqual(lines[0], "0x00000000  +  1")
+        parts = [ln.split() for ln in lines[1:]]
+        return [(int(a, 16) // SECTOR, int(b, 16) // SECTOR, c) for a, b, c in parts]
+
+    def test_only_what_was_read_is_there_and_neighbours_are_one_gap(self) -> None:
+        self.listed((0, 100, "+"), (100, 10, "?"), (110, 10, "*"), (120, 10, "/"), (130, 10, "-"), (140, 60, "+"),
+                    (200, 1, "-"), (201, 99, "+"))
+        self.assertEqual(RescueMap.read(self.path, 300),
+                         RescueMap((Extent(100, 139), Extent(200, 200)), 259 * SECTOR))
+
+    def test_what_the_list_does_not_reach_is_missing(self) -> None:
+        self.listed((0, 100, "+"))
+        self.assertEqual(RescueMap.read(self.path, 300), RescueMap((Extent(100, 299),), 100 * SECTOR))
+        self.assertEqual(RescueMap.read(self.path, 100), RescueMap((), 100 * SECTOR))
+        self.assertEqual(RescueMap.read(self.path, 80), RescueMap((), 80 * SECTOR))   # a list longer than the disc
+
+    def test_a_sector_read_in_part_is_missing(self) -> None:
+        with open(self.path, "w") as f:
+            f.write("0x0  +  1\n0x0  0x1400  +\n0x1400  0x400  -\n0x1800  0x2000  +\n")
+        self.assertEqual(RescueMap.read(self.path, 7), RescueMap((Extent(2, 2),), 6 * SECTOR))
+
+    def test_a_list_cut_off_or_no_list_is_refused_by_name(self) -> None:
+        self.listed((0, 100, "+"), (100, 200, "+"))
+        whole = Path(self.path).read_text()
+        row = whole.splitlines()[-1]
+        for left in range(1, len(row) - 1):   # the write stopped inside the last row, before its state
+            with self.assertRaises(UnusableMap) as cm:
+                Path(self.path).write_text(whole[:-len(row) - 1] + row[:left])
+                RescueMap.read(self.path, 300)
+            self.assertEqual(str(cm.exception),
+                             f"'{self.path}' is no whole list of ddrescue's: '{row[:left].strip()}'")
+        for text in ("", "0x0  +  1\n", "0x0  +  1\n0x0  0x2000  +\n0x1000  0x2000  +\n"):
+            Path(self.path).write_text(text)
+            with self.assertRaisesRegex(UnusableMap, "is no whole list of ddrescue's"):
+                RescueMap.read(self.path, 300)
+        os.remove(self.path)
+        with self.assertRaisesRegex(UnusableMap, "cannot be read: No such file or directory"):
+            RescueMap.read(self.path, 300)
+        os.mkdir(self.path)
+        with self.assertRaisesRegex(UnusableMap, "cannot be read: Is a directory"):
+            begin_again(self.path, back=False)
+
+    def test_the_outermost_cluster_read_on_the_starts_side_becomes_untried(self) -> None:
+        for back, at in ((False, 16), (True, 256)):
+            with self.subTest(back=back):
+                self.listed((0, 5, "-"), (5, 95, "+"), (100, 50, "-"), (150, 130, "+"), (280, 20, "?"))
+                before = RescueMap.read(self.path, 300)
+                cluster = begin_again(self.path, back)
+                self.assertEqual(cluster, Extent(at, at + 15))
+                assert cluster is not None
+                self.assertIn((at, 16, "?"), self.rows())
+                self.assertEqual(RescueMap.read(self.path, 300).read_bytes, before.read_bytes - 16 * SECTOR)
+                mark_read(self.path, cluster)
+                self.assertEqual(RescueMap.read(self.path, 300), before)
+                self.assertEqual([r for r in self.rows() if r[2] == "+"], [(5, 95, "+"), (150, 130, "+")])
+
+    def test_what_was_not_read_never_becomes_read(self) -> None:
+        # the cluster marked read again ends beside a gap on each side: neither is touched
+        self.listed((0, 16, "-"), (16, 16, "+"), (32, 268, "?"))
+        cluster = begin_again(self.path, back=True)
+        assert cluster is not None
+        self.assertEqual(self.rows(), [(0, 16, "-"), (16, 284, "?")])
+        mark_read(self.path, cluster)
+        self.assertEqual(self.rows(), [(0, 16, "-"), (16, 16, "+"), (32, 268, "?")])
+
+    def test_without_a_whole_cluster_read_only_the_position_changes(self) -> None:
+        for rows in ([(0, 300, "?")], [(0, 5, "-"), (5, 26, "+"), (31, 269, "-")]):
+            self.listed(*rows)
+            self.assertIsNone(begin_again(self.path, back=False))
+            self.assertEqual(self.rows(), rows)
+
+    def test_a_kill_before_the_rename_leaves_the_old_list(self) -> None:
+        from unittest import mock
+        self.listed((0, 300, "+"))
+        before = Path(self.path).read_text()
+        with mock.patch.object(os, "replace", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            begin_again(self.path, back=False)
+        self.assertEqual(Path(self.path).read_text(), before)
+
 
 class TestExistingTarget(unittest.TestCase):
     """An existing target folder stops the run with the disc in the drive (D): v2.3
