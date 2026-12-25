@@ -11751,16 +11751,16 @@ def _to_encode_now(config: configparser.ConfigParser, folder: Path, series: Mapp
     to be started. Gives the encoder's table, "" when the answers forbid any, its
     number of rows, and the status of a run that starts no encoder."""
     name, force = order.show.name, order.force
+    try:
+        there = os.listdir(order.encoded)   # before the lookup: a film moved into the library meanwhile is in one of the two
+    except OSError as e:
+        err("272", f"{order.encoded} cannot be read: {e.strerror}")
     brought = _bring_up_to_date(config, folder, series, min_minutes, "" if force else name)
     rows = _rows_named(brought, order.show, order.words)
     if brought.lost:
         lines = f"line {brought.lost[0]}" if len(brought.lost) == 1 else f"lines {in_words(brought.lost, 'and')}"
         _say(f"Nothing is encoded, as {lines} of {ANSWERS_FILE} may say omit of a recording that would be")
         return "", 0, 1
-    try:
-        there = os.listdir(order.encoded)
-    except OSError as e:
-        err("272", f"{order.encoded} cannot be read: {e.strerror}")
     chosen = to_encode(rows, there, force)
     table = _encoder_table(chosen.take, order.encoded)
     _tell_selection(chosen, force, command)
@@ -27231,6 +27231,15 @@ class TestCatalogEncode(_CatalogTest):
         self.assertEqual(self.table.getvalue(), self.HEAD + self.row(244))
         self.assertEqual(self.run_it("--ready", "quiz-night", "D-243.1")[1], ["Nothing to encode, 1 encoded already"])
         self.assertEqual(self.table.getvalue(), self.HEAD)
+
+    def test_a_film_that_leaves_for_the_library_during_the_lookup_is_not_encoded_again(self) -> None:
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        self.run_it("--ready", "quiz-night")
+        film = Path(f"{self.row(243).split(chr(9))[-1].strip()}.mkv")
+        film.write_text("a film")
+        write_fake_tool(self.s, "guide", f"mv '{film}' '{{S}}/library.mkv'\ncat '{{S}}'/\"$1.reply\"\n")
+        self.assertEqual(self.run_it("--ready", "quiz-night")[1], ["Nothing to encode, 1 encoded already"])
+        self.assertEqual((film.exists(), self.table.getvalue()), (False, self.HEAD))
 
     def test_recordings_are_named_as_a_person_types_them(self) -> None:
         for disc in (43, 44, 45):
