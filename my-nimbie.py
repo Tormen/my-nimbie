@@ -11423,6 +11423,9 @@ def film_name(row: Row, show: Series, form: str, suffix: str) -> str:
     return unicodedata.normalize("NFC", " ".join(" ".join(parts).split())) + suffix
 
 
+_FILM_SUFFIXES: Final = (".mkv", ".mp4", ".m4v", ".avi")   # what an encoder makes; anything else in its folder is no film
+
+
 @dataclasses.dataclass(frozen=True)
 class Selection:
     """Recordings by what an encoder is to do with them: TAKE, those that are
@@ -11441,7 +11444,7 @@ def to_encode(rows: Iterable[Row], there: Collection[str], force: bool) -> Selec
     encoded: list[Row] = []
     held: list[tuple[Row, str]] = []
     for row in rows:
-        if any(f"{_encoded_name(row)}.{suffix}" in there for suffix in ("mkv", "mp4", "m4v", "avi")):
+        if any(_encoded_name(row) + suffix in there for suffix in _FILM_SUFFIXES):
             encoded.append(row)
         elif why := _held_by(row, force):
             held.append((row, why))
