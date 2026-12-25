@@ -22576,6 +22576,7 @@ sleep "$2"
         self.assertIn("standing still in all (<10 MB/min)", readme)
         self.assertIn("moved less than 10 MB", readme)
 
+
 class TestRescueMap(unittest.TestCase):
     """ddrescue's list: what it calls read, and the list as the next start needs it."""
 
@@ -23754,7 +23755,8 @@ class TestRescueRun(_DamagedDisc):
                 self.assertIn("Disc #43: REJECTING (it drops below the Nimbie, the batch goes on)", out)
                 self.assertEqual(self.trash_at, [])
         # so little missing passes for whole where the sizes alone are compared
-        self.assertEqual(_verify_disc_read(f"{self.s}/mnt", f"{self.folder}.FAILED", 0, strict=True), (True, ""))
+        size = sum(x.sectors for x in self.files) * SECTOR
+        self.assertEqual(_verify_disc_read(None, f"{self.folder}.FAILED", size, strict=True), (True, ""))
 
     def test_c_none_under_pause_on_err(self) -> None:
         def accept(_status: BatchStatus) -> str:
@@ -24057,6 +24059,7 @@ esac
                           "(0 = no limit; default: config rescue_limit, 30)", said)
             self.assertIn("ddrescue reads what the disc still gives", said)
             self.assertNotIn("counts as unreadable", said)
+            self.assertIn("which is trashed first, with a saved rescue of it", said)
             self.assertEqual("--resume DIR" in said, verb == "next")
         script = inspect.getsource(_install_zsh_completions)
         self.assertIn("'--rescue-limit[", script)
@@ -31422,8 +31425,8 @@ Per-disc directory naming:
                              help="process a disc already in the drive (skip loading from hopper). "
                              "Use after a crash left a disc in the drive.")
     next_parser.add_argument("--force", action="store_true",
-                             help="read again into an existing target folder, which is trashed first; "
-                             "without it, an existing folder stops the run with the disc in the drive")
+                             help="read again into an existing target folder, which is trashed first, with a "
+                             "saved rescue of it; without it, either of them stops the run with the disc in the drive")
     next_parser.epilog = _GLOBAL_EPILOG
 
     # --- batch: process all discs in hopper ---
@@ -31490,8 +31493,8 @@ Progress is tracked in """ + STATE_DIR_HELP + """/status and can be queried:
                               help="process a disc already in the drive as first disc (skip loading). "
                               "Use after a crash left a disc in the drive.")
     batch_parser.add_argument("--force", action="store_true",
-                              help="read again into an existing target folder, which is trashed first; "
-                              "without it, an existing folder stops the run with the disc in the drive")
+                              help="read again into an existing target folder, which is trashed first, with a "
+                              "saved rescue of it; without it, either of them stops the run with the disc in the drive")
     batch_parser.add_argument("--front-bin", metavar="N", type=int,
                               help="pause while N discs or more lie in the front bin, until it is emptied "
                               "(overrides config front_bin_capacity, 0 = never)")
