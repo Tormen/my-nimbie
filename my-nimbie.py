@@ -705,16 +705,17 @@ _my-nimbie() {
                     ;;
                 catalog)
                     # the form typed, its show behind it, then recordings; what there is, the tool says itself
-                    local -i form=${words[(I)--(ready|encode)]}
+                    local -i form=${words[(I)--(ready|encode|import)]}
                     local -a ask offered
                     ask=(my-nimbie ${opt_args[-c]:+-c} ${(Q)opt_args[-c]} ${opt_args[--config]:+--config} ${(Q)opt_args[--config]} catalog --candidates)
                     if (( ! form )); then
                         _arguments -s : \
                             '--ready[Print the rows of a show to encode, as an encoder takes them]' \
-                            '--encode[Start the encoder with the recordings of a show]'
+                            '--encode[Start the encoder with the recordings of a show]' \
+                            '--import[Name the encoded films of a show and have them sorted into the library]'
                     elif [[ $words[CURRENT] == -* ]]; then
                         _arguments -s : \
-                            '(-F --force)'{-F,--force}'[Also recordings that the library has, or may have]' \
+                            '(-F --force)'{-F,--force}'[Also recordings that the library has, or may have; with --import, those without a number]' \
                             '*:'
                     elif (( CURRENT == form + 1 )); then
                         offered=(${(f)"$($ask 2>/dev/null)"})
@@ -945,6 +946,7 @@ DEFAULT_CONFIG = {
         "on_validate": "",
         "get_episode_infos": "",
         "encode": "",
+        "sort_episodes": "",
     },
     "target_dirs": {
         "default":     "",
@@ -983,6 +985,7 @@ DEFAULT_CONFIG = {
     "catalog": {
         "min_minutes": "2",
         "recording_tag": "D-{{disc}}.{{title}}",
+        "sort_folder": "",
     },
     "series": dict[str, str](),   # the user's own keys
 }
@@ -3946,6 +3949,11 @@ def generate_example_config():
     # (README, "Encoder interface")
     encode =                    # default: (empty)
 
+    # For "catalog --import": takes the new recordings of one show out of its folder for them,
+    # [catalog] sort_folder, and puts each into its season, by the number in front of its name.
+    # {{series}} is as above, e.g. my-plex {{series}} --sort-new
+    sort_episodes =             # default: (empty)
+
 [target_dirs]
     # Base output directories for each batch flavor.
     # REQUIRED: either set here or pass --target-dir on the command line.
@@ -3963,7 +3971,7 @@ def generate_example_config():
     read_dvd = /Volumes/ext-data/
 
     # The folder that the encoder of "catalog --encode" writes to: a film there, named by its
-    # recording, is encoded already.
+    # recording, is encoded already, and "catalog --import" takes it from there.
     encoded =                   # default: (empty)
 
 [naming]
@@ -4076,6 +4084,10 @@ def generate_example_config():
     # A recording's name for good; it begins with a letter. D-042.2 is disc 42, title 2.
     # The first disc or answer fixes it for the folder of the copies.
     recording_tag = D-{{disc}}.{{title}}   # default: D-{{disc}}.{{title}}
+
+    # For "catalog --import": the folder, in each show's own, that [commands] sort_episodes takes
+    # new recordings from, such as ,new. It is made when it is missing.
+    sort_folder =               # default: (empty)
 
 [series]
     # The shows `my-nimbie catalog` knows, one line each: the name of its list, in small
@@ -6383,12 +6395,14 @@ def stop_existing_target(status: BatchStatus, nr: int, dir_name: str, size: str,
     stop("080", "the target folder", Place("D", nr, status.flavor, status.mode, next=nxt), evidence)
 
 
-def _to_trash(path: str) -> str:
-    """Move the folder PATH to the Trash (recoverable); why it could not be, "" when it is there."""
-    r = run_tool("trash", path)
+def _to_trash(path: str | Path) -> str:
+    """Move PATH to the Trash (recoverable): "", or why it is not there."""
+    try:
+        r = run_tool("trash", str(path))
+    except OSError as e:
+        return f"trash: {e.strerror}"
     if r.returncode != 0:
-        first = ((r.stderr or r.stdout).strip().splitlines() or [""])[0]
-        return f"cannot trash '{path}': rc {r.returncode}, {first}"
+        return f"trash [{r.returncode}]: {' '.join((r.stderr or r.stdout).split()).removeprefix('trash: ')}"
     dbg(f"_to_trash: {path} is in the Trash")
     return ""
 
@@ -6397,7 +6411,7 @@ def trash_dir(path: str) -> None:
     """Move the old target folder PATH to the Trash before the disc is read into
     it again; when trash fails, stop D: the disc stays in the drive and is not read."""
     if why := _to_trash(path):
-        stop("078", "the old target folder", Place("D"), why)
+        stop("078", "the old target folder", Place("D"), f"cannot trash '{path}': {why}")
 
 
 def trash_target(dir_name: str) -> None:
@@ -6410,8 +6424,9 @@ def trash_target(dir_name: str) -> None:
 def trash_rescue(dir_name: str) -> None:
     """The saved rescue of a disc that counts as read, in DIR_NAME, goes to the
     Trash; one that cannot go is said and stays: the run goes on."""
-    if why := _to_trash(f"{dir_name}{RESCUE}"):
-        warn(why)
+    saved = f"{dir_name}{RESCUE}"
+    if why := _to_trash(saved):
+        warn(f"cannot trash '{saved}': {why}")
 
 
 def disc_label(run_nr: str | int, offset: str | int | None) -> str:
@@ -6578,6 +6593,13 @@ def _format_size(size_bytes: int):
     return f"{size_bytes} B"
 
 
+def _progress_text(done: int, size: int, since: float) -> str:
+    """How far a copy of SIZE bytes, begun at SINCE, is with DONE of them: `42.0%  0.8 GB / 1.9 GB  [5m 12s]`."""
+    minutes, seconds = divmod(int(time.time() - since), 60)
+    return (f"{min(100.0, done / size * 100) if size > 0 else 0:5.1f}%  {_format_size(done)} / {_format_size(size)}"
+            f"  [{minutes}m {seconds:02d}s]")
+
+
 class _ProgressMonitor:
     """Background thread that monitors copy progress by comparing dir sizes.
 
@@ -6643,13 +6665,8 @@ class _ProgressMonitor:
             if success and self._have is None:
                 # Command succeeded — report 100% regardless of measured size
                 # (filesystem overhead or caching can cause minor size discrepancy)
-                pct = 100.0
                 copied = max(copied, self.source_size)
-            else:
-                pct = min(100.0, (copied / self.source_size) * 100)
-            elapsed = time.time() - self._start_time
-            elapsed_str = f"{int(elapsed // 60)}m {int(elapsed % 60):02d}s"
-            final = f"{pct:5.1f}%  {_format_size(copied)} / {_format_size(self.source_size)}  [{elapsed_str}] done"
+            final = _progress_text(copied, self.source_size, self._start_time) + " done"
             self._last_progress = final
             try:
                 with open(PROGRESS_FILE, "w") as f:
@@ -6666,12 +6683,7 @@ class _ProgressMonitor:
             self._stop.wait(self.interval)
             if self._stop.is_set():
                 break
-            copied = self._copied()
-            pct = min(100.0, (copied / self.source_size) * 100) if self.source_size > 0 else 0
-            elapsed = time.time() - self._start_time
-            elapsed_str = f"{int(elapsed // 60)}m {int(elapsed % 60):02d}s"
-            progress = (f"{pct:5.1f}%  {_format_size(copied)} / {_format_size(self.source_size)}"
-                        f"  [{elapsed_str}]")
+            progress = _progress_text(self._copied(), self.source_size, self._start_time)
             self._last_progress = progress
             # Write to progress file for 'my-nimbie status'
             try:
@@ -11804,24 +11816,31 @@ def _first_named(files: Sequence[HeldFile]) -> str:
 @dataclasses.dataclass(frozen=True)
 class SeriesReply:
     """What the lookup says of one show. FAILED is why it says nothing, else "".
-    STATE is how much of the GUIDE it has; HELD are the library's files."""
+    STATE is how much of the GUIDE it has, FOLDER the show's own, where its
+    guide lies or would; HELD are the library's files. NEXT is the show's next
+    free number when that was asked for, and NO_NEXT why there is none."""
     failed: str = ""
     state: Literal["", "complete", "partial", "missing"] = ""
+    folder: Path = Path()
     guide: tuple[Entry, ...] = ()
     held: tuple[HeldFile, ...] = ()
+    next: str = ""
+    no_next: str = ""
 
     def __post_init__(self) -> None:
-        if bool(self.failed) == bool(self.state):
+        if bool(self.failed) == bool(self.state) or (self.next and self.no_next):
             raise ValueError(f"SeriesReply: {self}")
 
 
-def _series_reply(text: str, series: str) -> SeriesReply:
-    """TEXT, what the lookup printed about SERIES. ValueError says why it is no
-    whole reply. Its columns stand between tabs, `-` for unknown: `# guide STATE
-    PATH TITLE`, the rows `date episode title file`, `# end ROWS SERIES`. A row
-    without a file is an entry of the guide, one with a file a part of what the
-    library holds: a file has a row for each span of episodes in it."""
-    marks: dict[str, list[list[str]]] = {"# guide": [], "# end": []}
+def _series_reply(text: str, series: str, ask_next: bool, said: str) -> SeriesReply:
+    """TEXT, what the lookup printed about SERIES, SAID being its stderr.
+    ValueError says why it is no whole reply. Its columns stand between tabs,
+    `-` for unknown: `# guide STATE PATH TITLE`, the rows `date episode title
+    file`, `# end ROWS SERIES`. A row without a file is an entry of the guide,
+    one with a file a part of what the library holds: a file has a row for each
+    span of episodes in it. `# result next STATE EPISODE FOLGE` answers
+    ASK_NEXT."""
+    marks: dict[str, list[list[str]]] = {"# guide": [], "# result": [], "# end": []}
     guide: list[Entry] = []
     held: dict[str, tuple[set[datetime.date], dict[str, None]]] = {}
     rows = 0
@@ -11853,23 +11872,36 @@ def _series_reply(text: str, series: str) -> SeriesReply:
     state = "".join(marks["# guide"][0][:1])
     if state not in ("complete", "partial", "missing"):
         raise ValueError(f"`{state}` is no state of a guide")
-    return SeriesReply("", state, tuple(guide),
-                       tuple(HeldFile(path, tuple(sorted(days)), tuple(there)) for path, (days, there) in held.items()))
+    free = no_next = ""
+    if ask_next:
+        found = [result for key, *result in marks["# result"] if key == "next"]
+        if len(found) != 1 or len(found[0]) != 3:
+            raise ValueError("it does not answer `next`")
+        answered, free, _ = found[0]
+        if answered != "next":
+            free, no_next = "", said.removeprefix(f"next: {answered}: ") or answered
+        elif not _EPISODE_SPAN.fullmatch(free):
+            raise ValueError(f"`{free}` is no next episode")
+    return SeriesReply("", state, Path(*marks["# guide"][0][1:2]).parent, tuple(guide),
+                       tuple(HeldFile(path, tuple(sorted(days)), tuple(there)) for path, (days, there) in held.items()),
+                       free, no_next)
 
 
 _LOOKUP_SECONDS: Final = 120.0   # it reads what is on this Mac: one that takes longer hangs
 
 
-def _ask(argv: Sequence[str]) -> tuple[int, str, str]:
+def _ask(argv: Sequence[str], text: str) -> tuple[int, str, str]:
     """The exit status, stdout and stderr of the lookup ARGV, whose stdin is
-    empty. They go into files: a child it leaves behind would keep a pipe open.
+    TEXT. They go into files: a child it leaves behind would keep a pipe open.
     When the wait for it ends before it does, by _LOOKUP_SECONDS or a Ctrl-C, it
     is killed with all it started."""
     with contextlib.ExitStack() as files:
-        out, said = (files.enter_context(tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace"))
-                     for _ in range(2))
+        asked, out, said = (files.enter_context(tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace"))
+                            for _ in range(3))
+        asked.write(text)
+        asked.seek(0)
         # its own session, as run_tool's: a Ctrl-C ends my-nimbie, which says so
-        lookup = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=said, start_new_session=True)
+        lookup = subprocess.Popen(argv, stdin=asked, stdout=out, stderr=said, start_new_session=True)
         try:
             rc = lookup.wait(_LOOKUP_SECONDS)
         except BaseException:
@@ -11921,19 +11953,19 @@ def run_on_terminal(argv: Sequence[str], who: str, meanwhile: str, stdin: IO[str
         signal.signal(signal.SIGINT, old)
 
 
-def known_episodes(command: str, series: str) -> SeriesReply:
+def known_episodes(command: str, series: str, ask_next: bool = False) -> SeriesReply:
     """What COMMAND, the config's lookup, says of the show SERIES, whose name
     takes the place of `{{series}}`: one argument whatever it holds, as no shell
-    reads it. No command, one that fails or hangs, and a reply that is not whole
-    make the reply FAILED; a command that cannot be one stops the run (ERROR
-    253, 245)."""
+    reads it. ASK_NEXT asks for the show's next free number too. No command, one
+    that fails or hangs, and a reply that is not whole make the reply FAILED;
+    a command that cannot be one stops the run (ERROR 253, 245)."""
     argv = _command_words("get_episode_infos", command, {"SERIES": series})
     if not argv:
         return SeriesReply("[commands] get_episode_infos is not set")
     name = " ".join(word for word in shlex.split(command) if "{{" not in word)
     dbg(f"known_episodes: {shlex.join(argv)}")
     try:
-        rc, text, said = _ask(argv)
+        rc, text, said = _ask(argv, "next\t-\t-\t-\t-\n" if ask_next else "")
     except subprocess.TimeoutExpired:
         return SeriesReply(f"`{shlex.join(argv)}` timed out after {_LOOKUP_SECONDS:g} s")
     except OSError as e:
@@ -11943,7 +11975,7 @@ def known_episodes(command: str, series: str) -> SeriesReply:
     if rc != 0:
         return SeriesReply(f"{name} ended with {rc}" + (f": {said}" if said else ""))
     try:
-        return _series_reply(text, series)
+        return _series_reply(text, series, ask_next, said)
     except ValueError as e:
         return SeriesReply(f"{name} gave no whole reply: {e}" + (f"; it said: {said}" if said else ""))
 
@@ -12145,10 +12177,11 @@ def _proposal_note(proposal: Proposal) -> str:
 
 
 def _files_named(files: Iterable[HeldFile], form: str) -> dict[str, tuple[HeldFile, ...]]:
-    """By recording, those of FILES whose path holds its name by FORM, in brackets: `[D-209.2]`."""
+    """By recording, those of FILES whose own name, whatever their folders are
+    called, holds its name by FORM, in brackets: `[D-209.2]`."""
     named: dict[str, tuple[HeldFile, ...]] = {}
     for file in files:
-        for recording in {recording_named(form, word) for word in re.findall(r"\[([^][]+)\]", file.path)}:
+        for recording in {recording_named(form, word) for word in re.findall(r"\[([^][]+)\]", Path(file.path).name)}:
             if recording is not None:
                 named[recording] = (*named.get(recording, ()), file)
     return named
@@ -12348,12 +12381,7 @@ def write_lists(folder: Path, lists: Mapping[str, Sequence[Row]]) -> tuple[str, 
         if dry_run:
             _say(f"[DRY-RUN] Would move {path.name} to the trash: no recording belongs in it any more")
             continue
-        try:
-            r = run_tool("trash", str(path))
-            why = "" if r.returncode == 0 else f"trash [{r.returncode}]: {' '.join(r.stderr.split())}"
-        except OSError as e:
-            why = f"trash: {e.strerror}"
-        if why:
+        if why := _to_trash(path):
             left.append(path.name)
             _say(f"{path} is an old list and could not go to the trash: {why}")
         else:
@@ -12378,6 +12406,35 @@ def _encoded_name(row: Row) -> str:
     return f"[{row.recording}] {row.reference}"
 
 
+# `Folge 788`, `8.Folge`: a running number as a menu writes it, once its days are taken out
+_TYPED_FOLGE: Final = re.compile(r"(?:\d+\.\s?)?(?<![^\W\d_])folge(?![^\W_])(?:\s?\d+[a-z]?(?![^\W_]))?", re.IGNORECASE)
+_REST_WIDTH: Final = 60   # characters of a menu's text in the name of a film
+
+
+def _plain(text: str) -> str:
+    """TEXT, a menu's or a guide's, as it may stand in the name of a film: a
+    bracket in it would be read as the name of a recording."""
+    return " ".join(re.sub(r"[^\w.,+()-]", " ", text.replace("/", "-")).split())
+
+
+def film_name(row: Row, show: Series, form: str, suffix: str) -> str:
+    """The name ROW's film gets in the library, its tag by FORM, with its
+    SUFFIX: `S03E05 - 2017-01-23 [D-042.1] [Folge 788] Quiz Night Special.mkv`.
+    SxxExx stands for the number SHOW gives it next. Of the menu's text it has
+    what the other parts do not say already."""
+    own = {_folded(word) for name in (show.name, *show.aliases) for word in re.findall(r"[^\W_]+", name)}
+    menu = _TYPED_DAY.sub(" ", _TYPED_WEEKDAY.sub(" ", unicodedata.normalize("NFC", row.menu)))
+    rest = _plain(re.sub(r"[^\W_]+", lambda word: " " if _names_show(_folded(word[0]), own) else word[0],
+                         _TYPED_FOLGE.sub(" ", menu)))
+    parts = (f"{_spans(row.episodes) or 'SxxExx'} -", str(row.day or ""), f"[{recording_tag(form, row.disc, row.title)}]",
+             f"[Folge {'+'.join(_plain(title.split()[1]) for title in row.folge)}]" if row.folge else "",
+             show.name.replace("/", "-"), rest.strip(" -_.,")[:_REST_WIDTH].strip(" -_.,"))
+    return unicodedata.normalize("NFC", " ".join(" ".join(parts).split())) + suffix
+
+
+_FILM_SUFFIXES: Final = (".mkv", ".mp4", ".m4v", ".avi")   # what an encoder makes; anything else in its folder is no film
+
+
 @dataclasses.dataclass(frozen=True)
 class Selection:
     """Recordings by what an encoder is to do with them: TAKE, those that are
@@ -12396,13 +12453,148 @@ def to_encode(rows: Iterable[Row], there: Collection[str], force: bool) -> Selec
     encoded: list[Row] = []
     held: list[tuple[Row, str]] = []
     for row in rows:
-        if any(f"{_encoded_name(row)}.{suffix}" in there for suffix in ("mkv", "mp4", "m4v", "avi")):
+        if any(_encoded_name(row) + suffix in there for suffix in _FILM_SUFFIXES):
             encoded.append(row)
         elif why := _held_by(row, force):
             held.append((row, why))
         else:
             take.append(row)
     return Selection(tuple(take), tuple(encoded), tuple(held))
+
+
+# Why an encoded film stays where it is; of two reasons the first counts
+_Stays = Literal["another copy", "omit", "unreadable", "another file", "day proposed", "several episodes", "no number",
+                 "no next number"]
+
+
+@dataclasses.dataclass(frozen=True)
+class ImportSelection:
+    """Encoded films, each with its recording, by what an import does with
+    them: TAKE, those it places, and those HELD where they are, each with the
+    reason."""
+    take: tuple[tuple[Row, Path], ...]
+    held: tuple[tuple[Row, Path, _Stays], ...]
+
+
+def to_import(rows: Iterable[Row], films: Collection[Path], tagged: Mapping[str, tuple[HeldFile, ...]],
+              reply: SeriesReply, force: bool) -> ImportSelection:
+    """What to do with each of the encoded FILMS of ROWS, a show's: it is held
+    for the first reason that fits, else taken. TAGGED are the files of all
+    shows by the recording in their names; one counts also when it is gone, as
+    a sorter may have moved it since. REPLY is what the lookup says of the show.
+    FORCE takes a recording without a number too, not one whose day a person has
+    to say. That the library has the day from another file holds nothing: this
+    one was encoded all the same."""
+    days = {entry.day for entry in reply.guide if entry.day is not None}
+    take: list[tuple[Row, Path]] = []
+    held: list[tuple[Row, Path, _Stays]] = []
+    for row in rows:
+        its = [film for film in films if f"[{row.recording}]" in film.name and film.suffix in _FILM_SUFFIXES]
+        for film in its:
+            if film.stem != _encoded_name(row):
+                held.append((row, film, "another copy"))
+            elif row.omit:
+                held.append((row, film, "omit"))
+            elif row.unreadable:
+                held.append((row, film, "unreadable"))
+            elif len(its) > 1 or tagged.get(row.recording):
+                held.append((row, film, "another file"))
+            elif row.episodes:
+                take.append((row, film))
+            elif row.proposed is not None:
+                held.append((row, film, "day proposed"))
+            elif row.day in days:   # else its number would be known
+                held.append((row, film, "several episodes"))
+            elif not force:
+                held.append((row, film, "no number"))
+            elif not reply.next:
+                held.append((row, film, "no next number"))
+            else:
+                take.append((row, film))
+    return ImportSelection(tuple(take), tuple(held))
+
+
+def _part_of(film: Path) -> str:
+    """The name of the copy of FILM, an encoder's, until it is whole: the dot in
+    front hides it from a sorter and from the lookup."""
+    return f".{film.stem.split()[0]}.part"
+
+
+def _drop_parts(folder: Path, form: str) -> None:
+    """Remove the copies that a killed import left in FOLDER, their recordings
+    named by FORM. One that cannot be removed is said."""
+    for name in os.listdir(folder):
+        part = re.fullmatch(r"\.\[([^][]+)\]\.part", name)
+        if part is not None and recording_named(form, part[1]) is not None:
+            try:
+                os.unlink(folder / name)
+            except OSError as e:
+                _say(f"{folder / name} is left of a killed import and cannot be removed: {e.strerror}")
+
+
+def _copy_film(whole: IO[bytes], copy: IO[bytes], size: int) -> None:
+    """Copy WHOLE, a film of SIZE bytes, to COPY; a terminal shows how far it is.
+    Each block is on its disk before the next one is read: a disk in the network
+    takes them all at once and sends them for minutes afterwards, in which nothing
+    could be shown and no Ctrl-C would end it."""
+    since = shown = time.time()
+    done, line = 0, ""
+    try:
+        while block := whole.read(1 << 23):
+            copy.write(block)
+            copy.flush()
+            os.fsync(copy.fileno())
+            done += len(block)
+            if time.time() - shown >= 1 and sys.stdout.isatty():
+                shown = time.time()
+                line = f"  Progress: {_progress_text(done, size, since)}".ljust(len(line))
+                print(f"\r{line}", end="", flush=True)
+    finally:
+        if line:
+            print(f"\r{' ' * len(line)}\r", end="", flush=True)
+
+
+def place(film: Path, folder: Path, name: str) -> str:
+    """Move FILM, an encoder's, into FOLDER as NAME. "" when that is done; what
+    could not be cleaned up behind it, in words, the film then being in both
+    places; an OSError, with FILM where it was and nothing of it at NAME, when
+    it was not moved. Nothing is overwritten: a rename would do so, on every
+    disk, and so the name is looked at just before. That is enough while the
+    caller holds the lock of the only program that gives such names."""
+    target = folder / name
+
+    def refuse_a_taken_name() -> None:
+        with contextlib.suppress(FileNotFoundError):
+            os.lstat(target)   # not lexists: it calls a name free when the disk does not answer
+            raise FileExistsError(errno.EEXIST, "that name is taken there", str(target))
+
+    refuse_a_taken_name()
+    try:
+        os.rename(film, target)
+        return ""
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+    part, before = folder / _part_of(film), film.stat()
+    try:
+        with open(film, "rb") as whole, open(part, "wb") as copy:
+            _copy_film(whole, copy, before.st_size)
+        now, size = film.stat(), part.stat().st_size
+        if (now.st_size, now.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+            raise OSError(errno.EBUSY, "it was written anew while it was copied", str(film))
+        if size != before.st_size:
+            raise OSError(errno.EIO, f"only {size} of its {before.st_size} bytes arrived", str(part))
+        refuse_a_taken_name()
+        os.rename(part, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(part)
+        raise
+    try:
+        _fsync_dir(str(folder))
+    except OSError as e:
+        return f"{folder} could not be synced: {e.strerror}"
+    return _to_trash(film)
 
 
 def _held_by(row: Row, force: bool) -> str:
@@ -12494,30 +12686,66 @@ def _held_alone(folder: Path, name: str, busy: str) -> Generator[int]:
         yield held.fileno()
 
 
-def _tell(what: str, why: str, way_on: str = "") -> None:
-    """WHAT went wrong with a show or an answer, WHY below it, and the WAY_ON
-    where it is not plain from that, on stderr."""
+def _tell(what: str, why: str = "", way_on: str = "", was: str = "") -> None:
+    """WHAT went wrong with a show, an answer or a film, and below it, where it
+    is not plain from that: WHY, the WAY_ON, and the path the film WAS at, on
+    stderr."""
     print("\n".join([*wrap_kept(what, STOP_WIDTH, "", "  "), *wrap_kept(why, STOP_WIDTH, "  why:    ", " " * 10),
+                     *wrap_kept(was, STOP_WIDTH, "  was:    ", " " * 10),
                      *wrap_kept(way_on, STOP_WIDTH, "  way on: ", " " * 10)]), file=sys.stderr)
 
 
-def _look_up(command: str, shows: Collection[Series], needed: str, form: str) -> dict[str, SeriesReply]:
+def _tell_files(what: str, files: Iterable[Path], show: Path) -> None:
+    """WHAT is wrong with FILES, each named below it, on stderr: one in the
+    folder SHOW by its path from there."""
+    lines = wrap_kept(what, STOP_WIDTH, "", "  ")
+    for file in files:
+        path = _within(file, show) + ("" if _is_there(file) else "  (gone by now)")
+        lines += wrap_kept(path, STOP_WIDTH, "  ", "    ")
+    print("\n".join(lines), file=sys.stderr)
+
+
+def _within(file: Path, folder: Path) -> str:
+    """The path of FILE from FOLDER on, all of it when FILE is not in there."""
+    return str(file.relative_to(folder) if folder in file.parents else file)
+
+
+def _is_there(file: Path) -> bool:
+    """Whether FILE is a film that is there now: no folder, and no empty mark for one that went."""
+    try:
+        return file.is_file() and file.stat().st_size > 0
+    except OSError:
+        return False
+
+
+@dataclasses.dataclass(frozen=True)
+class _Needed:
+    """The one SHOW whose lookup a run cannot do without: what is DONE with its
+    recordings, `encoded` or `imported`, and the WAY_ON for a person when it is
+    not, as the lookup failed. ASK_NEXT is whether its next free number is
+    wanted too."""
+    show: str
+    done: str
+    way_on: str
+    ask_next: bool = False
+
+
+def _look_up(command: str, shows: Collection[Series], needed: _Needed | None, form: str) -> dict[str, SeriesReply]:
     """What COMMAND says of each of SHOWS, by their names; it can take seconds
     for each, so that it is asked is said before. A show it says nothing of,
-    and a guide with gaps, is said once. Without its reply nothing can be
-    encoded of the show NEEDED, "" for none. FORM is how a file names its
-    recording."""
+    the one NEEDED above all, and a guide with gaps, is said once. FORM is how a
+    file names its recording."""
     if shows:
         _say(f"Asking for the {'guide' if len(shows) == 1 else 'guides'} of {len(shows)} "
              f"{'show' if len(shows) == 1 else 'shows'}")
     replies: dict[str, SeriesReply] = {}
     failed: dict[str, list[str]] = {}   # the shows by the reason, which is said once
     for show in shows:
-        reply = replies[show.name] = known_episodes(command, show.name)
+        most = needed if needed is not None and needed.show == show.name else None
+        reply = replies[show.name] = known_episodes(command, show.name, most is not None and most.ask_next)
         entries = len(reply.guide)
-        if reply.failed and show.name == needed:
-            _tell(f"{show.name}: nothing of it can be encoded now", reply.failed,
-                  "put that right and run the same command again; with -F it encodes all the same")
+        if reply.failed and most is not None:
+            _tell(f"{show.name}: nothing of it can be {most.done} now", reply.failed, most.way_on)
         elif reply.failed:
             failed.setdefault(reply.failed.replace(show.name, "<show>"), []).append(show.name)
         elif reply.state == "partial":
@@ -12598,7 +12826,7 @@ class _Brought:
 
 
 def _bring_up_to_date(config: configparser.ConfigParser, folder: Path, series: Mapping[str, Series],
-                      min_minutes: float, needed: str = "") -> _Brought:
+                      min_minutes: float, needed: _Needed | None = None) -> _Brought:
     """Read what is new among the copies in FOLDER, with the answers, and what
     the lookups say of SERIES, that of the show NEEDED above all, and write it
     down there: DISCS_FILE and the lists. No other run does so meanwhile; with
@@ -12639,9 +12867,16 @@ def _bring_up_to_date(config: configparser.ConfigParser, folder: Path, series: M
                     tuple(lost), wrong or unread or bool(left))
 
 
+def _key_named(series: Mapping[str, Series], word: str) -> str | None:
+    """The key of the show of SERIES that WORD, typed by a person, names: also
+    by the file of its list, `quiz-night.tsv`, where that is no word of a show."""
+    shows = _shows_by_word(series)
+    return shows.get(_folded(word)) or shows.get(_folded(word.removesuffix(".tsv")))
+
+
 def _show_named(series: Mapping[str, Series], word: str) -> Series:
     """The show of SERIES that WORD, typed by a person, names; ERROR 265 says which there are."""
-    key = _shows_by_word(series).get(_folded(word))
+    key = _key_named(series, word)
     if key is None:
         there = (f"it has {in_words(series, 'and')}" if series
                  else "name it there, on a line such as `quiz-night = Quiz Night | quiz night, qn`")
@@ -12717,13 +12952,31 @@ def _tell_selection(chosen: Selection, force: bool, command: str) -> None:
 
 @dataclasses.dataclass(frozen=True)
 class _Order:
-    """What `--ready` or `--encode` is asked for: the recordings of SHOW that
-    WORDS name, all without a word, FORCE for also those that the library has or
-    may have. ENCODED is the folder their films go to."""
+    """What `--ready`, `--encode` or `--import` is asked for: the recordings of
+    SHOW that WORDS name, all without a word, FORCE for also those that the
+    library has or may have, and for `--import` those without a number. ENCODED
+    is the folder their films go to, and are imported from."""
     show: Series
     words: tuple[str, ...]
     force: bool
     encoded: Path
+
+
+def _encoded_files(encoded: Path) -> list[str]:
+    """The names in the folder ENCODED, an encoder's; ERROR 272 when it cannot be read."""
+    try:
+        return os.listdir(encoded)
+    except OSError as e:
+        err("272", f"{encoded} cannot be read: {e.strerror}")
+
+
+def _omit_lost(brought: _Brought, done: str) -> bool:
+    """Whether a line of the answers may say omit of a recording and names none:
+    then nothing is DONE, `encoded` or `imported`, and that is said."""
+    if brought.lost:
+        lines = f"line {brought.lost[0]}" if len(brought.lost) == 1 else f"lines {in_words(brought.lost, 'and')}"
+        _say(f"Nothing is {done}, as {lines} of {ANSWERS_FILE} may say omit of a recording that would be")
+    return bool(brought.lost)
 
 
 def _to_encode_now(config: configparser.ConfigParser, folder: Path, series: Mapping[str, Series], min_minutes: float,
@@ -12733,16 +12986,12 @@ def _to_encode_now(config: configparser.ConfigParser, folder: Path, series: Mapp
     to be started. Gives the encoder's table, "" when the answers forbid any, its
     number of rows, and the status of a run that starts no encoder."""
     name, force = order.show.name, order.force
-    brought = _bring_up_to_date(config, folder, series, min_minutes, "" if force else name)
+    there = _encoded_files(order.encoded)   # before the lookup: a film moved into the library meanwhile is in one of the two
+    needed = _Needed(name, "encoded", "put that right and run the same command again; with -F it encodes all the same")
+    brought = _bring_up_to_date(config, folder, series, min_minutes, None if force else needed)
     rows = _rows_named(brought, order.show, order.words)
-    if brought.lost:
-        lines = f"line {brought.lost[0]}" if len(brought.lost) == 1 else f"lines {in_words(brought.lost, 'and')}"
-        _say(f"Nothing is encoded, as {lines} of {ANSWERS_FILE} may say omit of a recording that would be")
+    if _omit_lost(brought, "encoded"):
         return "", 0, 1
-    try:
-        there = os.listdir(order.encoded)
-    except OSError as e:
-        err("272", f"{order.encoded} cannot be read: {e.strerror}")
     chosen = to_encode(rows, there, force)
     table = _encoder_table(chosen.take, order.encoded)
     _tell_selection(chosen, force, command)
@@ -12782,6 +13031,212 @@ def _encode(config: configparser.ConfigParser, folder: Path, series: Mapping[str
             return run_on_terminal(argv, "catalog", "this ends when it has ended", rows, (held,))[0]
 
 
+def _sort_folder(config: configparser.ConfigParser, reply: SeriesReply | None = None) -> Path:
+    """The folder that the config's sort command takes new recordings from: its
+    name in each show's own, or with REPLY, the lookup's of one show, that
+    show's, made when it is missing. ERROR 277 when it cannot be one."""
+    name = config.get("catalog", "sort_folder").strip()
+    folder, why = Path(name), ""
+    if not name:
+        why = "is not set: it names the folder, in each show's own, that [commands] sort_episodes takes films from"
+    elif "/" in name or name.startswith("."):
+        why = f"= `{name}` is not the plain name of a folder: it holds no /, and no dot in front, which would hide it"
+    elif reply is not None:
+        folder = reply.folder / name
+        if not reply.folder.is_absolute():
+            why = f"= `{name}` cannot be found: the lookup does not say which folder the show has"
+        elif not reply.folder.is_dir():
+            why = f"= `{name}` cannot be found: the show's folder {reply.folder} is not there"
+        elif not dry_run:
+            try:
+                folder.mkdir(exist_ok=True)
+                os.listdir(folder)
+            except OSError as e:
+                why = f"= `{name}`: {folder} cannot be made or read: {e.strerror}"
+    if why:
+        err("277", f"[catalog] sort_folder {why}")
+    return folder
+
+
+def _tell_held(chosen: ImportSelection, tagged: Mapping[str, tuple[HeldFile, ...]], reply: SeriesReply) -> bool:
+    """Name the films that stay, with the reason and the way on, but for those
+    that are only counted (`_tell_import`). TAGGED and REPLY are `to_import`'s.
+    Whether one stays for another reason than an answer that is still to come."""
+    wrong = False
+    told = set[str]()   # the recordings whose files are named: two of them can lie side by side
+    for row, film, stays in chosen.held:
+        stay, again = f"{row.recording}  not placed:", "then run this again"
+        if stays == "another copy":
+            _tell(f"{stay} {film.name} is not named by the copy known now, {row.reference}",
+                  "the disc was read again since, or the film was renamed",
+                  f"put it into the Trash; the film of that copy is `{_encoded_name(row)}{film.suffix}`, which --encode "
+                  f"makes")
+        elif stays == "unreadable":
+            _tell(f"{stay} your answer does not count", row.unreadable, f"put it right in {ANSWERS_FILE}, {again}")
+        elif stays == "another file" and row.recording not in told:
+            told.add(row.recording)
+            files = [*(Path(file.path) for file in tagged.get(row.recording, ())),
+                     *(its for other, its, _ in chosen.held if other is row)]
+            each = {os.path.realpath(file): file for file in files}
+            if len(each) == 1:
+                _tell(f"{stay} {film} lies in the show's folder already",
+                      way_on="[target_dirs] encoded names another folder than the one that is sorted")
+            else:
+                _tell_files(f"{stay} another file has its tag; keep one of them", each.values(), reply.folder)
+        elif stays == "day proposed":
+            _tell(f"{stay} is it of {row.proposed}? The list proposes that day",
+                  way_on=f"write `{row.recording} {row.proposed}` into {ANSWERS_FILE} if so, else its own day, {again}")
+        elif stays == "several episodes":
+            its = [entry.episode for entry in reply.guide if entry.day == row.day]
+            _tell(f"{stay} which episode of {row.day} is it? The guide has {_spans(its)}",
+                  way_on=f"write it into {ANSWERS_FILE}, such as `{row.recording} {its[0]}`, {again}")
+        elif stays == "no next number":
+            _tell(f"{stay} {row.series} has no next number", reply.no_next,
+                  f"give its episode in {ANSWERS_FILE}, {again}")
+        wrong |= stays in ("another copy", "unreadable", "another file", "no next number")
+    return wrong
+
+
+def _tell_where(reply: SeriesReply, sought: Mapping[str, Path], sort_folder: Path, form: str) -> int:
+    """Say where the film of each recording in SOUGHT is, which gives the path it
+    had before the sort, by REPLY, what the lookup says after it: named by FORM,
+    in SORT_FOLDER still, or elsewhere. How many arrived."""
+    named = _files_named(reply.held, form)
+    arrived = 0
+    for recording, was in sought.items():
+        files = [Path(file.path) for file in named.get(recording, ())]
+        there = [file for file in files if _is_there(file)]
+        if len(there) > 1:
+            _tell_files(f"{recording}  {len(there)} files have its tag; keep one of them", there, sort_folder.parent)
+        elif there and sort_folder in there[0].parents:
+            _tell(f"{recording}  still waiting: {there[0].name}",
+                  f"the sort command left it in {sort_folder}, see above", "put that right, then run this again")
+        elif there:
+            arrived += 1
+            path = _within(there[0], sort_folder.parent)
+            msg("\n".join(wrap_kept(f"{recording}  arrived: {path}", STOP_WIDTH, "", "  ")))
+        elif files or reply.failed:
+            _tell(f"{recording}  not known: the lookup does not tell where it is now",
+                  reply.failed or f"it names {files[0]}, which is not there",
+                  "put that right and run `my-nimbie catalog`: `library` in its list tells", str(was))
+        else:
+            _tell(f"{recording}  nowhere: no file with its tag is waiting or in the library",
+                  way_on="look into the Trash there, or encode it again", was=str(was))
+    return arrived
+
+
+def _tell_import(chosen: ImportSelection, arrived: int) -> None:
+    """The last line of an import: how many films ARRIVED, and the films of
+    CHOSEN that are only counted; one alone, or any with -V, by its recording."""
+    def who(stays: _Stays) -> tuple[int, str]:
+        names = list(dict.fromkeys(row.recording for row, _, why in chosen.held if why == stays))
+        return len(names), f" ({', '.join(names)})" if verbose or len(names) == 1 else ""
+    (omitted, those), (open_, these) = who("omit"), who("no number")
+    has, it = ("has", "it") if open_ == 1 else ("have", "them")
+    parts = [f"{arrived} arrived" if arrived else "", f"{omitted} omitted{those}" if omitted else "",
+             f"{open_} {has} no number yet{these}: -F takes {it} too" if open_ else ""]
+    if any(parts):
+        msg("\n".join(wrap_kept("; ".join(filter(None, parts)), STOP_WIDTH, "", "  ")))
+
+
+def _tell_strays(films: Iterable[Path], brought: _Brought, encoded: Path) -> None:
+    """Name the FILMS, those in the folder ENCODED, whose recording is in no show's list."""
+    listed = {row.recording for row in brought.rows if row.series is not None}
+    strays = [recording for recording, its in _files_named((HeldFile(str(film), (), ()) for film in films
+                                                            if film.suffix in _FILM_SUFFIXES), brought.form).items()
+              if recording not in listed for _ in its]
+    if strays:
+        one = len(strays) == 1
+        _say(f"{len(strays)} {'film' if one else 'films'} in {encoded} {'is' if one else 'are'} in no show's list: "
+             f"{', '.join(dict.fromkeys(strays))}")
+
+
+def _place_each(take: Iterable[tuple[Row, Path]], show: Series, sort_folder: Path,
+                form: str) -> tuple[dict[str, Path], bool]:
+    """Place each film of TAKE, its recording of SHOW and named by FORM, in
+    SORT_FOLDER, and say so before, as a film can take many minutes to another
+    disk; with --dry only that. Where those that are placed lie now, by
+    recording, and whether something went wrong, each time said."""
+    placed: dict[str, Path] = {}
+    wrong = False
+    for row, film in take:
+        name = film_name(row, show, form, film.suffix)
+        msg("\n".join(wrap_kept(f"{row.recording}  {name}", STOP_WIDTH, "", "  ")))
+        sys.stdout.flush()
+        if dry_run:
+            continue
+        try:
+            left = place(film, sort_folder, name)
+        except OSError as e:
+            wrong = True
+            why = (e.strerror or str(e)) + (f": {e.filename}" if e.filename else "")
+            _tell(f"{row.recording}  not placed: it stays {film}", why, "put that right, then run this again")
+            continue
+        except SystemExit:   # a signal: its handler ends the run; the film can be in both places by now
+            _say(f"Interrupted at {row.recording}: run this again, before you change an answer")
+            raise
+        placed[row.recording] = sort_folder / name
+        if left:
+            wrong = True
+            _tell(f"{row.recording}  placed, and {film} is still there too", left, "put that one into the Trash")
+    return placed, wrong
+
+
+def _import(config: configparser.ConfigParser, folder: Path, series: Mapping[str, Series], min_minutes: float,
+            order: _Order) -> int:
+    """`catalog --import`: place what is encoded of ORDER, start the config's
+    sorter, and say where each film is. It holds a lock of its own as long as it
+    or its sorter runs: only one import at a time gives names. 0 when each film
+    arrived or waits for an answer, else 1."""
+    show = order.show
+    argv = _command_for(config, "sort_episodes", show, "sorts the new recordings of a show into its seasons")
+    _sort_folder(config)
+    with (contextlib.nullcontext() if dry_run
+          else _held_alone(folder, "import.lock", "another `my-nimbie catalog --import`, or the sort command it "
+                                                  "started, is at work")) as held:
+        needed = _Needed(show.name, "imported", "put that right and run the same command again", order.force)
+        brought = _bring_up_to_date(config, folder, series, min_minutes, needed)
+        rows, reply = _rows_named(brought, show, order.words), brought.replies.get(show.name)
+        if reply is None:
+            _tell(f"{show.name}: nothing of it can be imported now",
+                  "only [commands] get_episode_infos tells what the library has, and it is not set")
+        if reply is None or reply.failed or _omit_lost(brought, "imported"):
+            return 1
+        sort_folder = _sort_folder(config, reply)
+        if not dry_run:
+            _drop_parts(sort_folder, brought.form)
+        # a hidden one is no film but a Mac's note on one: `._[D-042.1] 3f9a21.mkv`
+        films = tuple(film for name in sorted(_encoded_files(order.encoded))
+                      if not name.startswith(".") and _is_there(film := order.encoded / name))
+        _tell_strays(films, brought, order.encoded)
+        tagged = _files_named((file for its in brought.replies.values() for file in its.held), brought.form)
+        chosen = to_import(rows, films, tagged, reply, order.force)
+        wrong = _tell_held(chosen, tagged, reply)
+        # what lies there before is looked for too: a run that was killed may have placed it
+        waiting = {recording: Path(file.path) for recording, its in _files_named(reply.held, brought.form).items()
+                   for file in its if sort_folder in Path(file.path).parents}
+        placed, failed = _place_each(chosen.take, show, sort_folder, brought.form)
+        command = shlex.join(argv)   # its line is not wrapped: a command is one
+        if held is None:
+            msg(f"{len(chosen.take)} to place; then: {command}")
+            msg("  [DRY-RUN] No list was written, no film moved, nothing sorted")
+            _tell_import(chosen, 0)
+            return int(wrong)
+        msg(f"{len(placed)} placed; sorting: {command}")
+        sys.stdout.flush()   # what is said here stands before what the sorter says
+        rc, interrupted = run_on_terminal(argv, "catalog", "when it has ended, this says where each film is",
+                                          keep=(held,))
+        if rc != 0:
+            _say(f"The sort command ended with {rc}")
+        sought = {**placed, **waiting}
+        arrived = 0
+        if sought:
+            after = known_episodes(config.get("commands", "get_episode_infos").strip(), show.name)
+            arrived = _tell_where(after, sought, sort_folder, brought.form)
+        _tell_import(chosen, arrived)
+        return int(wrong or failed or rc != 0 or interrupted or arrived < len(sought))
+
+
 def _write_table(text: str, table: IO[str]) -> None:
     """Write TEXT, the encoder's rows, to TABLE, the run's stdout; ERROR 269
     when whoever reads it is gone, or its disk is full."""
@@ -12800,10 +13255,10 @@ def _candidates(config: configparser.ConfigParser, series: Mapping[str, Series],
     recordings in its list as it is now, none when it cannot be read."""
     offered = [(key, show.name) for key, show in series.items()]
     if word:
-        key = _shows_by_word(series).get(_folded(word), "")
+        key = _key_named(series, word)
         try:
             path = Path(config.get("target_dirs", "read_dvd").strip()) / f"{key}.tsv"
-            if not _made_here(path):
+            if key is None or not _made_here(path):
                 return
             _, columns, *lines = path.read_text(encoding="utf-8").splitlines()
         except (OSError, ValueError):
@@ -12816,22 +13271,26 @@ def _candidates(config: configparser.ConfigParser, series: Mapping[str, Series],
 
 def cmd_catalog(config: configparser.ConfigParser, args: argparse.Namespace, table: IO[str]) -> int:
     """`catalog`: bring the lists beside the finished copies up to date, and with
-    --ready or --encode give an encoder what is to encode, on TABLE or its stdin.
-    1 when a menu or an answer could not be read, a show could not be looked up
-    or a list not be written, the rest being done; else 0, or the encoder's."""
+    --ready or --encode give an encoder what is to encode, on TABLE or its stdin,
+    with --import bring what is encoded into the library. 1 when a menu or an
+    answer could not be read, a show could not be looked up or a list not be
+    written, the rest being done; else 0, or the encoder's or the import's."""
     series = config_series(config)
     if args.candidates is not None:
         _candidates(config, series, args.candidates)
         return 0
-    if args.force and not (args.ready or args.encode):
-        err("264", "-F goes with --ready or --encode", rc=2)
+    asked = args.ready or args.encode or args.import_
+    if args.force and not asked:
+        err("264", "-F goes with --ready, --encode or --import", rc=2)
     folder = _target_folder(config, "read_dvd", "that holds the DVD copies")
     min_minutes = _min_minutes(config)
-    if asked := args.ready or args.encode:
+    if asked:
         order = _Order(_show_named(series, asked[0]), tuple(asked[1:]), args.force,
                        _target_folder(config, "encoded", "the encoder writes to").absolute())
         if args.encode:
             return _encode(config, folder, series, min_minutes, order)
+        if args.import_:
+            return _import(config, folder, series, min_minutes, order)
         rows, _, rc = _to_encode_now(config, folder, series, min_minutes, order)
         _write_table(rows, table)
         return rc
@@ -21750,7 +22209,7 @@ class TestTrashTarget(unittest.TestCase):
             self.assertEqual([c for c in new if c.startswith("reader ")], [], f"{verb}: {out[-800:]}")
             self.assertEqual(rc, 1, f"{verb}: {out[-800:]}")
             self.assertIn(f"ERROR 078 [1]: stopped at the old target folder: #1 in the closed drive, not known to be "
-                          f"read; cannot trash '{d}': rc 1, trash: cannot move it", out)
+                          f"read; cannot trash '{d}': trash [1]: cannot move it", out)
 
 
 class TestBatchCount(unittest.TestCase):
@@ -22981,7 +23440,7 @@ class TestSameDisc(unittest.TestCase):
 # What GNU ddrescue 1.30 does with a disc whose sectors in <scratch>/faults do not read, as far as my-nimbie leans on
 # it: the untried pieces first, then each failed sector alone; `-J` reads the last good sector after every error and
 # ends the start when that fails too. Its messages are the real ones (2026-12-25).
-_FAKE_DDRESCUE: Final = """import json, os, select, sys, time
+_FAKE_DDRESCUE: Final = """import json, os, select, signal, sys, time
 SEC, scratch, argv = 2048, sys.argv[1], sys.argv[2:]
 raw, image, table = argv[-3:]
 n, per, back = int(argv[argv.index('-s') + 1]) // SEC, int(argv[argv.index('-c') + 1]), '-R' in argv
@@ -23004,6 +23463,7 @@ def end(text):
     sys.exit(1)
 
 def save():
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)   # told to end, the real one still writes its list whole
     with open(table, 'w') as f:
         f.write('# Mapfile. Created by GNU ddrescue version 1.30\\n0x00000000     ?               1\\n')
         at = 0
@@ -23461,7 +23921,7 @@ the hopper, then:
         self.rescued()
         self.faults(lost=[(400, 400)], still=0.25)   # a start of 0.25 s, the limit is 0.6 s
         end, out = self.rescued(saved=True, limit=0.01, run_command=watched, STILL_WINDOW_S=0.001)
-        self.assertEqual(end.end, "gaps", out)
+        self.assertEqual(end.end, "gaps", f"{out}\n{end}")
         self.assertRegex(out, r"The rescue stood still for 0\.01 min in all \(at .* of .*\): it is ended")
         *starts, reader = paces
         self.assertEqual((len(set(map(id, starts))), reader), (1, None))
@@ -24002,7 +24462,7 @@ esac
             shutil.rmtree(path)
         rc, out = self.go("batch", "--offset", "42", "readdvd", hopper=[self.ONCE, {}], trash_dir=first_half)
         self.assertEqual((rc, self.drops), (0, ["front 43", "front 44"]), out)   # one that stays stops nothing
-        self.assertIn(f"WARNING: cannot trash '{self.saved}': rc 1, no Trash here\n", out)
+        self.assertIn(f"WARNING: cannot trash '{self.saved}': trash [1]: no Trash here\n", out)
 
     def test_q_no_rescue_leaves_all_as_the_first_read_did(self) -> None:
         Path(self.s, "plist").write_text("")   # macOS does not tell the disc's length
@@ -28441,15 +28901,16 @@ class TestKnownEpisodes(unittest.TestCase):
                                     "cat > '{S}/stdin'\ncat '{S}/reply'\ncat '{S}/said' >&2\nread rc < '{S}/rc'\n"
                                     "exit \"$rc\"\n")
 
-    def ask(self, reply: str, said: str = "", rc: int = 0, series: str = "Quiz Night") -> SeriesReply:
+    def ask(self, reply: str, said: str = "", rc: int = 0, series: str = "Quiz Night",
+            ask_next: bool = False) -> SeriesReply:
         for name, text in (("reply", reply), ("said", said), ("rc", f"{rc}\n")):
             Path(self.s, name).write_text(text, encoding="utf-8")
-        return known_episodes(f"{self.tool} --infos {{{{series}}}}", series)
+        return known_episodes(f"{self.tool} --infos {{{{series}}}}", series, ask_next)
 
     @staticmethod
-    def reply(*rows: str, state: str = "complete", series: str = "Quiz Night") -> str:
+    def reply(*rows: str, state: str = "complete", results: Sequence[str] = (), series: str = "Quiz Night") -> str:
         """A whole reply, its columns between bars here."""
-        lines = [f"# guide |{state}|/library/quiz.night/episodes.tsv|-", *rows,
+        lines = [f"# guide |{state}|/library/quiz.night/episodes.tsv|-", *rows, *(f"# result |{r}" for r in results),
                  f"# end |{len(rows)}|{series}"]
         return "".join(line.replace("|", "\t") + "\n" for line in lines)
 
@@ -28467,7 +28928,7 @@ class TestKnownEpisodes(unittest.TestCase):
             "-|S15E04|-|/library/quiz.night/s15/S15E01-E02 - Quiz.mkv",
             "2023-09-25|-|-|/library/quiz.night/specials/Quiz Extra.mkv"))
         self.assertEqual(got, SeriesReply(
-            "", "complete",
+            "", "complete", Path("/library/quiz.night"),
             (Entry(self.day("1999-09-03"), "S01E01", "Folge 1"), Entry(self.day("2017-02-27"), "S18E46", "Folge 801a"),
              Entry(self.day("2017-02-27"), "S18E47", "Folge 801b"), Entry(None, "S19E01", "The Extra")),
             (HeldFile("/library/quiz.night/s13/S13E68 - 2012-06-01.mp4", (self.day("2012-06-01"),), ("S13E68",)),
@@ -28481,7 +28942,8 @@ class TestKnownEpisodes(unittest.TestCase):
         self.assertEqual((got.failed, got.state, len(got.guide)), ("", "partial", 1))
         self.assertEqual([(f.days, f.episodes) for f in got.held],
                          [((self.day(f"2026-01-{day}"),), ("S01E01",)) for day in (19, 20, 26)])
-        self.assertEqual(self.ask(self.reply(state="missing")), SeriesReply("", "missing"))
+        self.assertEqual(self.ask(self.reply(state="missing")),
+                         SeriesReply("", "missing", Path("/library/quiz.night")), "the folder is known all the same")
 
     def test_a_show_the_library_lacks_says_what_the_command_said(self) -> None:
         got = self.ask("", "\nERROR 168 [1]: no series of the library is called 'Quiz Night'\n  Its title counts.\n", 1)
@@ -28492,7 +28954,8 @@ class TestKnownEpisodes(unittest.TestCase):
 
     def test_the_show_is_one_argument_and_no_shell_reads_it(self) -> None:
         show = f"Who's \"there\"? $(touch {self.s}/run) `touch {self.s}/run` ; {{{{series}}}} | \\ *"
-        self.assertEqual(self.ask(self.reply().replace("Quiz Night", show), series=show), SeriesReply("", "complete"))
+        got = self.ask(self.reply().replace("Quiz Night", show), series=show)
+        self.assertEqual((got.failed, got.state), ("", "complete"))
         self.assertEqual(Path(self.s, "args").read_text(), f"<--infos>\n<{show}>\n")
         self.assertFalse(Path(self.s, "run").exists())
         self.assertEqual(Path(self.s, "stdin").read_text(), "")
@@ -28531,6 +28994,23 @@ class TestKnownEpisodes(unittest.TestCase):
     def test_a_title_with_another_line_separator_is_one_row(self) -> None:
         got = self.ask(self.reply("1999-09-03|S01E01|The\u2028Extra|-"))
         self.assertEqual([entry.title for entry in got.guide], ["The\u2028Extra"], got.failed)
+
+    def test_the_next_free_number_only_when_asked_for(self) -> None:
+        row, wanted = "2017-01-23|S18E41|Folge 788|-", "next|next|S26E552|-"
+        self.assertEqual(self.ask(self.reply(row, results=[wanted])).next, "")
+        got = self.ask(self.reply(row, results=[wanted]), ask_next=True)
+        self.assertEqual((got.failed, got.next, got.no_next), ("", "S26E552", ""))
+        self.assertEqual(Path(self.s, "stdin").read_text(), "next\t-\t-\t-\t-\n")
+        refused = self.reply(row, results=["next|unavailable|-|-"])
+        for said, why in (("next: unavailable: the list ends in 2016\n", "the list ends in 2016"),
+                          ("", "unavailable")):
+            got = self.ask(refused, said, ask_next=True)
+            self.assertEqual((got.failed, got.next, got.no_next, len(got.guide)), ("", "", why, 1))
+        for results, why in (([], "it does not answer `next`"), ([wanted, wanted], "it does not answer `next`"),
+                             (["next|next|-|-"], "`` is no next episode")):
+            with self.subTest(results=results):
+                self.assertEqual(self.ask(self.reply(row, results=results), ask_next=True),
+                                 SeriesReply(f"{self.tool} --infos gave no whole reply: {why}"))
 
     def test_no_command_and_one_that_does_not_run_or_end_are_failed(self) -> None:
         from unittest import mock
@@ -28593,8 +29073,9 @@ class TestSettle(unittest.TestCase):
     def reply(self, *held: tuple[str, str, str]) -> SeriesReply:
         """The guide above, and the library's files HELD: path, day and episodes, "" for unknown."""
         entries = [entry.split(None, 2) for line in self.GUIDE.splitlines() for entry in line.split("|") if entry.strip()]
-        return SeriesReply("", "complete", tuple(Entry(None if day == "-" else self.day(day), number, title.strip())
-                                                 for day, number, title in entries),
+        return SeriesReply("", "complete", Path("/library"),
+                           tuple(Entry(None if day == "-" else self.day(day), number, title.strip())
+                                 for day, number, title in entries),
                            tuple(HeldFile(path, (self.day(day),) if day else (), tuple(numbers.split()))
                                  for path, day, numbers in held))
 
@@ -28622,7 +29103,7 @@ class TestSettle(unittest.TestCase):
             ("S07E03",), ("Folge 703",), (), True, "Mo-Quiz 22.1.18", "", False, ""))
         special = self.one("Quiz Night 5.2.18")
         self.assertEqual((special.episodes, special.folge), (("S07E05",), ()), "a title that is no running number")
-        small = SeriesReply("", "complete", (Entry(self.day("2018-01-22"), "S07E03", "folge 703"),))
+        small = SeriesReply("", "complete", guide=(Entry(self.day("2018-01-22"), "S07E03", "folge 703"),))
         self.assertEqual(self.settle("Quiz Night 22.1.18", replies={"Quiz Night": small})["D-243.1"].folge, ("folge 703",))
 
     def test_a_day_of_two_in_a_row_gives_both_to_eighty_minutes_and_none_to_less(self) -> None:
@@ -28726,6 +29207,13 @@ class TestSettle(unittest.TestCase):
         rows = self.settle("Quiz Night 29.1.18", "Quiz Night 22.1.18", held=[dated])
         self.assertEqual([[file.path for file in row.library] for row in rows.values()], [[dated[0]]] * 2)
         self.assertEqual(self.settle("Quiz Night", replies={"Quiz Night": self.reply(*others)})["D-243.1"].library, ())
+
+    def test_a_folder_with_a_recordings_name_makes_no_file_in_it_that_recording(self) -> None:
+        other = ("/library/show [D-243.1]/other.mkv", "", "")
+        self.assertEqual(self.settle("Quiz Night", held=[other])["D-243.1"].library, ())
+        its = ("/library/show [D-243.2]/[D-243.1].mkv", "", "")
+        rows = self.settle("Quiz Night", "Quiz Night", held=[its])
+        self.assertEqual([[file.path for file in row.library] for row in rows.values()], [[its[0]], []])
 
     def test_two_recordings_of_one_day_name_each_other(self) -> None:
         rows = self.settle("Quiz Night 29.1.18", "Quiz Night 29.1.18", "Quiz Night 22.1.18", "News 29.1.18",
@@ -28884,7 +29372,8 @@ class TestSettle(unittest.TestCase):
                 self.assertEqual(rows["D-246.1"].proposed, proposed)
 
     def test_each_show_has_its_proposals_from_its_own_guide(self) -> None:
-        duel = SeriesReply("", "complete", tuple(Entry(self.day(f"2018-01-{day}"), f"S01E{day}", "") for day in (10, 17, 24)))
+        duel = SeriesReply("", "complete", guide=tuple(Entry(self.day(f"2018-01-{day}"), f"S01E{day}", "")
+                                                       for day in (10, 17, 24)))
         rows = self.settle("Quiz Night 8.1.18", "Cooking Duel 10.1.18", "Quiz Night", "Cooking Duel", "Quiz Night 22.1.18",
                            "Cooking Duel 24.1.18", replies={"Quiz Night": self.reply(), "Cooking Duel": duel})
         self.assertEqual((rows["D-243.3"].proposed, rows["D-243.4"].proposed),
@@ -29105,7 +29594,7 @@ class TestWriteLists(unittest.TestCase):
         write_fake_tool(s, "trash", "echo 'trash: cannot move it' >&2\nexit 1\n")
         left, said = self.write(self.COOKING, series=renamed)
         self.assertEqual((left, said), (("quiz.tsv",), f"{self.folder / 'quiz.tsv'} is an old list and could not go to "
-                                        "the trash: trash [1]: trash: cannot move it"))
+                                        "the trash: trash [1]: cannot move it"))
         self.assertEqual(own.read_text(), "mine\n")
 
     def test_a_list_saved_under_another_name_is_the_users(self) -> None:
@@ -29237,6 +29726,356 @@ class TestToEncode(unittest.TestCase):
                                         ((rows[1], "you said omit"), (rows[3], "you said omit"))))
 
 
+class TestToImport(unittest.TestCase):
+    """to_import: which encoded films are placed, and the first reason of each that is not."""
+
+    ROW: Final = TestWriteLists.ROW
+    DAY: Final = datetime.date(2017, 2, 6)
+    OPEN: Final = dataclasses.replace(ROW, day=None, episodes=(), folge=())
+    REPLY: Final = SeriesReply("", "complete", Path("/library/quiz"), (Entry(DAY, "S18E43", ""), Entry(None, "S18E44", "")),
+                               next="S19E01")
+    FILM: Final = "[D-243.2] 3f9a21.mkv"
+
+    def of(self, row: Row, *names: str, tagged: Sequence[str] = (), force: bool = False,
+           reply: SeriesReply = REPLY) -> dict[str, str]:
+        """What becomes of the films NAMES, "taken" or the reason, while the files TAGGED are in the library."""
+        got = to_import([row], tuple(Path("/encoded", name) for name in names),
+                        _files_named([HeldFile(path, (), ()) for path in tagged], "D-{{disc}}.{{title}}"), reply, force)
+        self.assertEqual([its[0] for its in (*got.take, *got.held)], [row] * len(names))
+        return {**{film.name: "taken" for _, film in got.take}, **{film.name: why for _, film, why in got.held}}
+
+    def test_each_reason_holds_a_film_and_force_takes_what_has_no_number(self) -> None:
+        for row, change, reason, forced in (
+                (self.ROW, {}, "taken", ""), (self.ROW, {"omit": True}, "omit", ""),
+                (self.ROW, {"unreadable": "2027-01-01 is yet to come"}, "unreadable", ""),
+                (self.ROW, {"library": (HeldFile("/library/quiz/S18E41.mkv", (), ("S18E41",)),)}, "taken", ""),
+                (self.ROW, {"video_ts": None}, "taken", ""),
+                (self.OPEN, {"proposed": self.DAY}, "day proposed", ""), (self.OPEN, {"day": self.DAY}, "several episodes", ""),
+                (self.OPEN, {}, "no number", "taken"),
+                (self.OPEN, {"day": datetime.date(2017, 2, 7)}, "no number", "taken")):   # a day the guide lacks
+            row = dataclasses.replace(row, **cast("dict[str, Any]", change))
+            with self.subTest(change=change, day=row.day):
+                self.assertEqual((self.of(row, self.FILM), self.of(row, self.FILM, force=True)),
+                                 ({self.FILM: reason}, {self.FILM: forced or reason}))
+
+    def test_without_a_next_number_force_places_only_what_has_its_own(self) -> None:
+        reply = dataclasses.replace(self.REPLY, next="", no_next="the list ends in 2016")
+        self.assertEqual(self.of(self.OPEN, self.FILM, reply=reply, force=True), {self.FILM: "no next number"})
+        self.assertEqual(self.of(self.ROW, self.FILM, reply=reply, force=True), {self.FILM: "taken"})
+
+    def test_another_file_with_its_tag_holds_it_wherever_that_lies(self) -> None:
+        for path in ("/library/quiz/s18/S18E41 - [D-243.2].mkv", "/library/quiz/,new/S18E41 - [D-243.2].mkv",
+                     "/library/cooking/S01E01 - [D-243.2].avi", "/gone/[D-243.2].mkv"):   # none of them is there
+            with self.subTest(path=path):
+                self.assertEqual(self.of(self.ROW, self.FILM, tagged=[path]), {self.FILM: "another file"})
+                self.assertEqual(self.of(self.OPEN, self.FILM, tagged=[path], force=True), {self.FILM: "another file"})
+        self.assertEqual(self.of(self.ROW, self.FILM, tagged=["/library/[D-243.1].mkv"]), {self.FILM: "taken"})
+        other = "[D-243.2] 3f9a21.mp4"
+        self.assertEqual(self.of(self.ROW, self.FILM, other), dict.fromkeys((self.FILM, other), "another file"))
+
+    def test_a_disc_read_again_and_encoded_again_leaves_both_films(self) -> None:
+        old = "[D-243.2] 81c0de.mkv"
+        self.assertEqual(self.of(self.ROW, old, self.FILM), {old: "another copy", self.FILM: "another file"})
+        self.assertEqual(self.of(self.ROW, old), {old: "another copy"})
+
+    def test_of_two_reasons_the_first_is_said(self) -> None:
+        changes: tuple[dict[str, Any], ...] = ({"reference": "81c0de"}, {"omit": True}, {"unreadable": "why"},
+                                               {"library": ()}, {"proposed": self.DAY}, {"day": self.DAY}, {})
+        reasons = ("another copy", "omit", "unreadable", "another file", "day proposed", "several episodes", "no number")
+        for i, first in enumerate(changes):
+            for j in range(i + 1, len(changes)):
+                with self.subTest(first=reasons[i], second=reasons[j]):
+                    row = dataclasses.replace(self.OPEN, **{**first, **changes[j]})
+                    self.assertEqual(self.of(row, self.FILM, tagged=["/l/[D-243.2].mkv"] if 3 in (i, j) else ()),
+                                     {self.FILM: reasons[i]})
+
+    def test_two_recordings_of_one_episode_are_both_taken_and_other_files_not_touched(self) -> None:
+        rows = [self.ROW, dataclasses.replace(self.ROW, recording="D-250.1", disc=250, title=1)]
+        films = tuple(Path("/encoded", name) for name in (
+            "[D-250.1] 3f9a21.mkv", self.FILM, "[D-243.2] 3f9a21.log", "[D-243.2] 3f9a21.mkv.UNFINISHED",
+            "[D-243.1] 3f9a21.mkv", "holiday.mkv"))
+        self.assertEqual(to_import(iter(rows), films, {}, self.REPLY, force=False),
+                         ImportSelection(((rows[0], films[1]), (rows[1], films[0])), ()))
+
+
+def rename_on_two_disks(there: Path) -> Callable[[Any, Any], None]:
+    """A stand-in for os.rename while the folder THERE is on another disk than the rest."""
+    real = os.rename
+
+    def rename(old: Any, new: Any) -> None:
+        if (there in Path(old).parents) != (there in Path(new).parents):
+            raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), str(old), None, str(new))
+        real(old, new)
+    return rename
+
+
+def killed(what: Callable[[], object]) -> int:
+    """Do WHAT in a child: the signal that ended it, 0 for none."""
+    child = os.fork()
+    if child == 0:
+        try:
+            what()
+        finally:
+            os._exit(0)
+    return os.WTERMSIG(os.waitpid(child, 0)[1])
+
+
+def die(*_: object, **__: object) -> NoReturn:
+    """What a kill does: no cleanup runs."""
+    os.kill(os.getpid(), signal.SIGKILL)
+    raise AssertionError("alive")
+
+
+class TestPlace(unittest.TestCase):
+    """place: an encoded film moves into the folder for new recordings, or stays whole where it was."""
+
+    NAME: Final = "S03E05 - 2017-01-23 [D-042.1] Quiz Night.mkv"
+    PART: Final = ".[D-042.1].part"
+
+    def setUp(self) -> None:
+        from unittest import mock
+        self.s = Path(new_scratch())
+        self.new, self.bin = self.s / "library" / ",new", self.s / "bin of the trash"
+        self.film = self.s / "encoded" / "[D-042.1] 3f9a21.mkv"
+        for folder in (self.new, self.bin, self.film.parent):
+            folder.mkdir(parents=True)
+        self.film.write_bytes(b"film" * 1000)
+        self.rename = os.rename
+        self.patch(os, "rename", rename_on_two_disks(self.s / "library"))
+        self.patch(sys.modules[__name__], "_to_trash", self.to_trash)
+        self.mock = mock
+
+    def patch(self, whose: object, name: str, stand_in: object) -> None:
+        from unittest import mock
+        patch = mock.patch.object(whose, name, stand_in)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def to_trash(self, path: Path) -> str:
+        os.replace(path, self.bin / path.name)
+        return ""
+
+    def place(self) -> str:
+        return place(self.film, self.new, self.NAME)
+
+    def refused(self, code: int) -> OSError:
+        """What place raised, of errno CODE: the film is as it was."""
+        before = self.film.read_bytes()
+        with self.assertRaises(OSError) as got:
+            self.place()
+        self.assertEqual((got.exception.errno, self.film.read_bytes(), os.listdir(self.bin)), (code, before, []))
+        return got.exception
+
+    def there(self) -> list[str]:
+        return sorted(os.listdir(self.new))
+
+    def one_disk(self) -> None:
+        self.patch(os, "rename", self.rename)
+
+    def test_on_one_disk_the_film_itself_moves(self) -> None:
+        self.one_disk()
+        file = self.film.stat().st_ino
+        self.assertEqual(self.place(), "")
+        self.assertEqual(((self.new / self.NAME).stat().st_ino, self.there(), self.film.exists(), os.listdir(self.bin)),
+                         (file, [self.NAME], False, []))
+
+    def test_on_another_disk_a_whole_copy_and_the_film_in_the_trash(self) -> None:
+        whole = self.film.read_bytes()
+        self.assertEqual(self.place(), "")
+        self.assertEqual(((self.new / self.NAME).read_bytes(), self.there()), (whole, [self.NAME]))
+        self.assertEqual((os.listdir(self.film.parent), (self.bin / self.film.name).read_bytes()), ([], whole))
+
+    def test_a_taken_name_is_never_overwritten(self) -> None:
+        taken = self.new / self.NAME
+        for disks in ("two disks", "one disk"):
+            for what, make in (("a film", lambda: taken.write_text("another film")), ("a mark", taken.touch),
+                               ("a link to nothing", lambda: taken.symlink_to("/no/such/film")), ("a folder", taken.mkdir)):
+                with self.subTest(disks=disks, what=what):
+                    make()
+                    before = taken.lstat()
+                    self.assertEqual(self.refused(errno.EEXIST).strerror, "that name is taken there")
+                    self.assertEqual(((taken.lstat().st_ino, taken.lstat().st_mtime_ns, taken.lstat().st_size), self.there()),
+                                     ((before.st_ino, before.st_mtime_ns, before.st_size), [self.NAME]))
+                    taken.rmdir() if what == "a folder" else taken.unlink()
+            self.one_disk()
+
+    def test_a_name_taken_while_the_film_is_copied_is_not_overwritten(self) -> None:
+        real = _copy_film
+
+        def copy(whole: Any, copy: Any, size: int) -> None:
+            real(whole, copy, size)
+            (self.new / self.NAME).write_text("another film")
+        self.patch(sys.modules[__name__], "_copy_film", copy)
+        self.refused(errno.EEXIST)
+        self.assertEqual(((self.new / self.NAME).read_text(), self.there()), ("another film", [self.NAME]))
+
+    def test_a_disk_that_does_not_tell_whether_the_name_is_taken_gets_nothing(self) -> None:
+        (self.new / self.NAME).write_text("another film")
+        real = os.lstat
+
+        def lstat(path: Any, **more: Any) -> os.stat_result:
+            if str(path) == str(self.new / self.NAME):
+                raise OSError(errno.ETIMEDOUT, os.strerror(errno.ETIMEDOUT))
+            return real(path, **more)
+        with self.mock.patch.object(os, "lstat", lstat):
+            self.refused(errno.ETIMEDOUT)
+        self.one_disk()
+        with self.mock.patch.object(os, "lstat", lstat):
+            self.refused(errno.ETIMEDOUT)
+        self.assertEqual((self.new / self.NAME).read_text(), "another film")
+
+    def test_what_ends_a_copy_leaves_the_film_and_no_part(self) -> None:
+        def full(whole: Any, copy: Any, _size: int) -> None:
+            copy.write(whole.read(1000))
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+        def cut_short(whole: Any, copy: Any, _size: int) -> None:
+            copy.write(whole.read(1000))
+
+        def written_anew(whole: Any, copy: Any, _size: int) -> None:
+            copy.write(whole.read())
+            self.film.write_bytes(b"MORE" * 1000)   # as long as before
+            os.utime(self.film, ns=(0, self.film.stat().st_mtime_ns + 1))
+
+        def grown(whole: Any, copy: Any, _size: int) -> None:
+            time_before = self.film.stat().st_mtime_ns
+            copy.write(whole.read())
+            self.film.write_bytes(b"film" * 1001)
+            os.utime(self.film, ns=(time_before, time_before))
+
+        def full_at_the_sync(_fd: int) -> None:
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        for whose, name, stand_in, code, why in (
+                (sys.modules[__name__], "_copy_film", full, errno.ENOSPC, "No space left on device"),
+                (os, "fsync", full_at_the_sync, errno.ENOSPC, "No space left on device"),
+                (sys.modules[__name__], "_copy_film", cut_short, errno.EIO, "only 1000 of its 4000 bytes arrived"),
+                (sys.modules[__name__], "_copy_film", written_anew, errno.EBUSY, "it was written anew while it was copied"),
+                (sys.modules[__name__], "_copy_film", grown, errno.EBUSY, "it was written anew while it was copied")):
+            with self.subTest(what=stand_in.__name__), self.mock.patch.object(whose, name, stand_in):
+                with self.assertRaises(OSError) as got:
+                    self.place()
+                self.assertEqual((got.exception.errno, got.exception.strerror), (code, why))
+                self.assertEqual((self.there(), self.film.exists(), os.listdir(self.bin)), ([], True, []))
+        with self.mock.patch.object(sys.modules[__name__], "_copy_film", self.mock.Mock(side_effect=KeyboardInterrupt)):
+            self.assertRaises(KeyboardInterrupt, self.place)
+        self.assertEqual((self.there(), self.film.exists()), ([], True))
+
+    def test_what_fails_behind_it_is_said_and_the_film_stays_too(self) -> None:
+        no_sync = OSError(errno.EIO, os.strerror(errno.EIO))
+        for name, stand_in, why in (("_to_trash", self.mock.Mock(return_value="trash [1]: no room"), "trash [1]: no room"),
+                                    ("_fsync_dir", self.mock.Mock(side_effect=no_sync),
+                                     f"{self.new} could not be synced: Input/output error")):
+            with self.subTest(what=name), self.mock.patch.object(sys.modules[__name__], name, stand_in):
+                self.assertEqual(self.place(), why)
+                self.assertEqual((self.there(), self.film.exists(), os.listdir(self.bin)), ([self.NAME], True, []))
+                (self.new / self.NAME).unlink()
+
+    def test_a_folder_that_is_not_there_takes_nothing(self) -> None:
+        self.new.rmdir()
+        self.refused(errno.ENOENT)
+
+    def test_a_kill_leaves_a_part_that_the_next_run_removes(self) -> None:
+        def half(whole: Any, copy: Any, _size: int) -> None:
+            copy.write(whole.read(1000))
+            copy.flush()
+            die()
+        for name, whose, stand_in in (("_copy_film", sys.modules[__name__], half), ("fsync", os, die)):
+            with self.subTest(at=name):
+                with self.mock.patch.object(whose, name, stand_in):
+                    self.assertEqual(killed(self.place), signal.SIGKILL)
+                self.assertEqual((self.there(), self.film.exists()), ([self.PART], True))
+                others = [".[D-042.1].txt", ".[holiday].part", "[D-042.1].part"]
+                for other in others:
+                    (self.new / other).touch()
+                _drop_parts(self.new, "D-{{disc}}.{{title}}")
+                self.assertEqual(self.there(), sorted(others))
+                for other in others:
+                    (self.new / other).unlink()
+
+    def test_a_part_that_is_still_there_is_written_over(self) -> None:
+        (self.new / self.PART).write_bytes(b"x" * 9000)
+        whole = self.film.read_bytes()
+        self.assertEqual(self.place(), "")
+        self.assertEqual(((self.new / self.NAME).read_bytes(), self.there()), (whole, [self.NAME]))
+
+    def test_a_terminal_shows_how_far_a_long_copy_is_and_nothing_else_does(self) -> None:
+        """2026-12-25: a library's disk behind a VPN took 32 MB in 0.00 s and had them 13 s later, 1 GB in 7 minutes."""
+        class Terminal(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+        with open(self.film, "wb") as film:
+            film.truncate(3 << 23)
+        real, clock, arrived = os.fsync, [1000.0], list[int]()
+
+        def fsync(fd: int) -> None:
+            real(fd)
+            arrived.append(os.fstat(fd).st_size >> 20)
+            clock[0] += 65.0
+        for out, shown in ((Terminal(), ["  Progress:  33.3%  8.0 MB / 24.0 MB  [1m 05s]",
+                                         "  Progress:  66.7%  16.0 MB / 24.0 MB  [2m 10s]",
+                                         "  Progress: 100.0%  24.0 MB / 24.0 MB  [3m 15s]"]), (io.StringIO(), [])):
+            with self.subTest(terminal=out.isatty()), open(self.film, "rb") as whole, open(self.new / "x", "wb") as copy:
+                arrived.clear()
+                clock[0] = 1000.0
+                with (self.mock.patch.object(os, "fsync", fsync), self.mock.patch.object(time, "time", lambda: clock[0]),
+                      contextlib.redirect_stdout(out)):
+                    _copy_film(whole, copy, 3 << 23)
+                self.assertEqual(arrived, [8, 16, 24])   # each block is there before the next one goes
+                drawn = out.getvalue().split("\r")
+                self.assertEqual([line.rstrip() for line in drawn if line.strip()], shown)
+                if shown:   # blanks over all of the last line, and the cursor back in front
+                    self.assertEqual(drawn[-2:], [" " * len(drawn[-3]), ""])
+
+
+class TestFilmName(unittest.TestCase):
+    """film_name: what a recording's film is called in the library."""
+
+    FORM: Final = "D-{{disc}}.{{title}}"
+    SHOW: Final = Series("Quiz Night", ("Mo-Quiz", "QN"))
+    ROW: Final = dataclasses.replace(TestWriteLists.ROW, recording="D-042.1", disc=42, title=1, menu="Mo-Quiz 23.1.17",
+                                     episodes=("S03E05",), folge=())
+
+    def name(self, show: Series | None = None, suffix: str = ".mkv", **change: Any) -> str:
+        return film_name(dataclasses.replace(self.ROW, **change), show or self.SHOW, self.FORM, suffix)
+
+    def test_the_number_the_day_the_recording_and_the_show(self) -> None:
+        for change, name in (
+                ({}, "S03E05 - 2017-01-23 [D-042.1] Quiz Night.mkv"),
+                ({"folge": ("Folge 788",)}, "S03E05 - 2017-01-23 [D-042.1] [Folge 788] Quiz Night.mkv"),
+                ({"episodes": ("S03E07", "S03E08"), "menu": "Mo-Quiz Publikum 27.2.17", "day": datetime.date(2017, 2, 27)},
+                 "S03E07-E08 - 2017-02-27 [D-042.1] Quiz Night Publikum.mkv"),
+                ({"episodes": ("S03E07", "S03E08"), "folge": ("Folge 1095", "Folge 1096")},
+                 "S03E07-E08 - 2017-01-23 [D-042.1] [Folge 1095+1096] Quiz Night.mkv"),
+                ({"episodes": (), "day": None, "disc": 42, "title": 2, "menu": "Mo Quiz"},
+                 "SxxExx - [D-042.2] Quiz Night.mkv"),
+                ({"episodes": (), "suffix": ".avi"}, "SxxExx - 2017-01-23 [D-042.1] Quiz Night.avi")):
+            with self.subTest(name=name):
+                self.assertEqual(self.name(**cast("dict[str, Any]", change)), name)
+
+    def test_the_menus_text_stands_behind_it_without_what_is_said_already(self) -> None:
+        for menu, rest in (
+                ("Quiz Night? - Das gro\u00dfe Zocker-Special", " Das gro\u00dfe Zocker-Special"),
+                ("Quiz Night - Kinder, Teil 2 (live)", " Kinder, Teil 2 (live)"), ("QN Best of....", " Best of"),
+                ("Mo-Quiz Folge 788 Zocker", " Zocker"), ("Quiz Night8.Folge 14.12.20", ""), ("Quiz Nigh 20.4.", ""),
+                ("Folge der Woche", " der Woche"), ("Quiz Night Folgen 1 und 2", " Folgen 1 und 2"),
+                ("QN Zocker 1/2 \"$x`%", " Zocker 1-2 x"), ("Mo Quiz U\u0308berraschung", " \u00dcberraschung"),
+                ("Quiz Night Die Quizgiganten", " Die Quizgiganten"), ("", ""), (" -\t? ", ""),
+                ("Quiz Night " + "Wort " * 20, " " + "Wort " * 11 + "Wort"), ("QN " + "x" * 59 + " y", " " + "x" * 59)):
+            with self.subTest(menu=menu):
+                self.assertEqual(self.name(menu=menu), f"S03E05 - 2017-01-23 [D-042.1] Quiz Night{rest}.mkv")
+
+    def test_only_its_own_recording_stands_in_brackets(self) -> None:
+        for change in ({"menu": "Quiz Night [Finale]"}, {"menu": "Quiz Night [D-9.1]"}, {"folge": ("Folge 1][D-9.1]",)}):
+            with self.subTest(change=change):
+                name = self.name(**cast("dict[str, Any]", change))
+                self.assertEqual(list(_files_named([HeldFile(name, (), ())], self.FORM)), ["D-042.1"], name)
+        self.assertEqual(self.name(menu="Quiz Night [Finale]"), "S03E05 - 2017-01-23 [D-042.1] Quiz Night Finale.mkv")
+
+    def test_no_shows_name_makes_a_folder(self) -> None:
+        self.assertEqual(self.name(Series("Gut/Besser", ("gut besser",)), menu="Gut/Besser  live"),
+                         "S03E05 - 2017-01-23 [D-042.1] Gut-Besser live.mkv")
+
+
 class _CatalogTest(_CopiesTest):
     """Copies, a config and a stand-in lookup for the tests of the verb `catalog`."""
 
@@ -29322,6 +30161,14 @@ class _CatalogTest(_CopiesTest):
         return subprocess.Popen([sys.executable, "-I", "-B", os.path.realpath(__file__), "-c", str(self.conf), *argv],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
                                 env=test_env(self.s))
+
+    def wait_for_child(self, run: subprocess.Popen[str]) -> None:
+        """Until the stand-in of RUN has left its number in S/child."""
+        child = Path(self.s) / "child"
+        end = time.monotonic() + 30
+        while not (child.exists() and child.read_text().endswith("\n")) and time.monotonic() < end:
+            self.assertIsNone(run.poll())
+            time.sleep(0.05)
 
 
 class TestCatalog(_CatalogTest):
@@ -29745,6 +30592,15 @@ class TestCatalogEncode(_CatalogTest):
         self.assertEqual(self.run_it("--ready", "quiz-night", "D-243.1")[1], ["Nothing to encode, 1 encoded already"])
         self.assertEqual(self.table.getvalue(), self.HEAD)
 
+    def test_a_film_that_leaves_for_the_library_during_the_lookup_is_not_encoded_again(self) -> None:
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        self.run_it("--ready", "quiz-night")
+        film = Path(f"{self.row(243).split(chr(9))[-1].strip()}.mkv")
+        film.write_text("a film")
+        write_fake_tool(self.s, "guide", f"mv '{film}' '{{S}}/library.mkv'\ncat '{{S}}'/\"$1.reply\"\n")
+        self.assertEqual(self.run_it("--ready", "quiz-night")[1], ["Nothing to encode, 1 encoded already"])
+        self.assertEqual((film.exists(), self.table.getvalue()), (False, self.HEAD))
+
     def test_recordings_are_named_as_a_person_types_them(self) -> None:
         for disc in (43, 44, 45):
             self.copy(f"0{disc} - DVD", text="Quiz Night 23.1.17")
@@ -29763,6 +30619,21 @@ class TestCatalogEncode(_CatalogTest):
         self.shows()
         self.assertIn("ERROR 265 [2]: the config's [series] has no show `quiz-night`: name it there, on a line such as "
                       "`quiz-night = Quiz Night | quiz night, qn`", self.stopped("--ready", "quiz-night"))
+
+    def test_a_show_is_named_by_the_file_of_its_list_too(self) -> None:
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        self.encoder("")
+        for form in ("--ready", "--encode"):
+            rc, out, _ = self.run_it(form, "quiz-night.tsv", "D-243.1")
+            self.assertEqual((rc, out[0].partition(":")[0]), (0, "1 to encode"))
+            self.assertIn("ERROR 265 [2]: the config's [series] has no show `cooking.tsv`: it has quiz-night",
+                          self.stopped(form, "cooking.tsv"))
+        self.assertEqual(self.run_it("--candidates", "quiz-night.tsv"),
+                         (0, ["D-243.1:0:45:00  2017-01-23  Quiz Night 23.1.17"], ""))
+        self.assertEqual(self.run_it("--candidates", "cooking.tsv"), (0, [], ""))
+        shows = {"quiz-night": Series("Quiz Night"), "files": Series("Files", ("Quiz-Night.tsv",))}
+        self.assertEqual((_show_named(shows, "quiz-night.tsv").name, _show_named(shows, "files.tsv").name),
+                         ("Files", "Files"), "a show's own word comes first")
 
     def test_nothing_of_a_show_is_encoded_while_the_library_cannot_be_asked(self) -> None:
         self.shows("quiz-night = Quiz Night", "cooking = Cooking Duel")
@@ -29831,9 +30702,10 @@ class TestCatalogEncode(_CatalogTest):
                 self.set(key, value)
                 self.assertIn(why, self.refused(form, "quiz-night"))
                 self.conf.write_text(before)
-        self.assertIn("ERROR 264 [2]: -F goes with --ready or --encode", self.refused("-F"))
-        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            self.catalog("--ready", "quiz-night", "--encode", "quiz-night")
+        self.assertIn("ERROR 264 [2]: -F goes with --ready, --encode or --import", self.refused("-F"))
+        for one, other in (("--ready", "--encode"), ("--encode", "--import"), ("--import", "--ready")):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.catalog(one, "quiz-night", other, "quiz-night")
 
     def test_the_rows_name_the_folder_behind_every_link(self) -> None:
         self.copy("243 - DVD", text="Quiz Night 23.1.17")
@@ -29943,14 +30815,6 @@ class TestCatalogEncode(_CatalogTest):
         else:
             self.fail("the lock outlived its encoder")
 
-    def wait_for_child(self, run: subprocess.Popen[str]) -> None:
-        """Until the stand-in of RUN has left its number in S/child."""
-        child = Path(self.s) / "child"
-        end = time.monotonic() + 30
-        while not (child.exists() and child.read_text().endswith("\n")) and time.monotonic() < end:
-            self.assertIsNone(run.poll())
-            time.sleep(0.05)
-
     def test_tab_offers_the_shows_and_their_recordings(self) -> None:
         self.shows("quiz-night = Quiz Night | mo-quiz", "cooking = Cooking Duel: the final")
         self.assertEqual(self.run_it("--candidates"), (0, ["quiz-night:Quiz Night", "cooking:Cooking Duel: the final"], ""))
@@ -29976,14 +30840,662 @@ class TestCatalogEncode(_CatalogTest):
             text = _read_text(os.path.join(home, ".zsh", "completions", "_my-nimbie"))
         case = text[text.index("\n                catalog)\n"):]
         case = case[:case.index(";;")]
-        for form in ("--ready", "--encode"):
+        for form in ("--ready", "--encode", "--import"):
             self.assertIn(f"'{form}[", case)
+            self.assertRegex(case, rf"\(I\)--\([a-z|]*\b{form[2:]}\b")
             self.assertIn(f"`{form} ", readme_or_skip(self))
         self.assertIn("'(-F --force)'{-F,--force}'[", case)
         self.assertIn(" catalog --candidates", case)
 
     def test_the_readme_tells_an_encoder_what_it_gets(self) -> None:
         self.assertIn(f"`{self.HEAD.strip().replace(chr(9), ' ')}`", " ".join(readme_or_skip(self).split()))
+
+
+class TestCatalogImport(_CatalogTest):
+    """`catalog --import`: what is encoded gets its name, is sorted, and is said to be where it is."""
+
+    NEW: Final = ",new"
+    FORM: Final = "D-{{disc}}.{{title}}"
+    COMMAND: Final = f"{shlex.quote(sys.executable)} sort 'Quiz Night'"
+    NAMES: Final = {"D-243.1": "S03E05 - 2017-01-23 [D-243.1] [Folge 788] Quiz Night.mkv",
+                    "D-243.2": "S03E07-E08 - 2017-02-27 [D-243.2] Quiz Night Publikum.mkv",
+                    "D-209.2": "SxxExx - [D-209.2] Quiz Night.mkv"}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.encoded, self.library = Path(self.s) / "encoded", Path(self.s) / "library"
+        self.quiz = self.library / "Quiz Night"
+        for folder in (self.encoded, self.quiz):
+            folder.mkdir(parents=True)
+        for key, value in (("encoded", str(self.encoded)), ("sort_folder", self.NEW),
+                           ("sort_episodes", f"{shlex.quote(sys.executable)} sort {{{{series}}}}")):
+            self.set(key, value)
+        self.shows("quiz-night = Quiz Night | mo-quiz", "cooking = Cooking Duel")
+        self.guide = {"Quiz Night": ["2017-01-23 S03E05 Folge 788", "2017-02-27 S03E07 Part one",
+                                     "2017-02-27 S03E08 Part two", "2017-03-06 S03E09 x", "2017-03-06 S03E11 y"],
+                      "Cooking Duel": []}
+        self.failing: dict[str, str] = {}
+        self.no_next = ""
+        self.asked: list[tuple[str, bool]] = []
+        self.sorted: list[list[str]] = []
+        self.sort_rc, self.sorter = 0, self.sort_all
+        self.while_asked: Callable[[], object] = lambda: None
+        self.discs({209: ("Extra", "Quiz Night"), 243: ("Mo-Quiz 23.1.17", ("Mo-Quiz Publikum 27.2.17", 5400))})
+        self.patch("known_episodes", self.lookup)
+        self.patch("run_on_terminal", self.terminal)
+        self.patch("_to_trash", self.to_trash)
+
+    def patch(self, name: str, stand_in: object, whose: object = None) -> None:
+        from unittest import mock
+        patch = mock.patch.object(whose or sys.modules[__name__], name, stand_in)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def discs(self, menus: Mapping[int, Sequence[str | tuple[str, int]]], answers: str = "") -> None:
+        """The catalog holds discs of these MENUS, their copies gone: for each title a name, maybe with its seconds."""
+        discs: dict[int, Disc] = {}
+        for n, menu in menus.items():
+            its = [entry if isinstance(entry, tuple) else (entry, 2700) for entry in menu]
+            discs[n] = Disc(n, None, "3f9a21", None, tuple((i, seconds) for i, (_, seconds) in enumerate(its, 1)),
+                            Menu("", tuple(MenuCell(i, name) for i, (name, _) in enumerate(its, 1))))
+        write_discs_file(self.folder, DiscsFile(self.FORM, discs))
+        self.answer(answers)
+
+    def film(self, recording: str, reference: str = "3f9a21", suffix: str = ".mkv") -> Path:
+        path = self.encoded / f"[{recording}] {reference}{suffix}"
+        path.write_text(f"the film {recording} {reference}")
+        return path
+
+    def held(self, path: str, text: str = "a film") -> Path:
+        """A file of the library, at PATH in the folder of Quiz Night."""
+        (self.quiz / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.quiz / path).write_text(text)
+        return self.quiz / path
+
+    def lookup(self, _command: str, series: str, ask_next: bool = False) -> SeriesReply:
+        """The stand-in lookup: it walks the folder of the show, as the real one does."""
+        self.asked.append((series, ask_next))
+        if series in self.failing:
+            return SeriesReply(self.failing[series])
+        show = self.library / series
+        rows = ["\t".join([*line.split(None, 2), "-"]) for line in self.guide[series]]
+        for path in sorted(path for path in show.rglob("[!.]*") if path.is_file() and path.stat().st_size):
+            day = re.search(r"\d{4}-\d\d-\d\d", path.name)
+            number = re.match(r"S\d+E\d+(-E\d+)?", path.name)
+            rows.append(f"{day[0] if day else '-'}\t{number[0] if number else '-'}\t-\t{path}")
+        self.while_asked()
+        rows = [f"# guide\tcomplete\t{show}/episodes.tsv\t-", *rows, f"# end\t{len(rows)}\t{series}",
+                "# result\tnext\tunavailable\t-\t-" if self.no_next else "# result\tnext\tnext\tS04E13\t-"]
+        return _series_reply("\n".join(rows), series, ask_next, self.no_next)
+
+    def terminal(self, argv: Sequence[str], who: str, meanwhile: str, stdin: IO[str] | None = None,
+                 keep: Sequence[int] = ()) -> tuple[int, bool]:
+        """The stand-in for the sort command on the terminal; it gets the lock."""
+        self.assertEqual((who, stdin, len(keep)), ("catalog", None, 1))
+        self.sorted.append(list(argv))
+        print("  (what the sorter says)")
+        self.sorter()
+        return self.sort_rc, False
+
+    def sort_all(self, but: str = "nothing") -> None:
+        """Take each film out of the folder for new recordings into its season, as a sorter does, BUT that one."""
+        for path in sorted((self.quiz / self.NEW).iterdir()):
+            if not path.name.startswith(".") and path.stat().st_size and but not in path.name:
+                name = path.name.replace("SxxExx", "S04E13", 1)
+                (self.quiz / name[:3].lower()).mkdir(exist_ok=True)
+                os.replace(path, self.quiz / name[:3].lower() / name)
+
+    def to_trash(self, path: Path) -> str:
+        (Path(self.s) / "bin of the trash").mkdir(exist_ok=True)
+        os.replace(path, Path(self.s) / "bin of the trash" / path.name)
+        return ""
+
+    def import_it(self, *argv: str) -> tuple[int, list[str], str]:
+        """`run_it` for an import of Quiz Night, without what each run says first."""
+        rc, out, said = self.run_it("--import", "quiz-night", *argv)
+        always = rf"Reading 0 finished copies in {re.escape(str(self.folder))} (Asking for the guides of 2 shows ?)?"
+        return rc, out, re.sub(always, "", said, count=1)
+
+    def there(self) -> list[str]:
+        """Every file in the encoder's folder and in the library, by its path from S on."""
+        return sorted(str(path.relative_to(self.s)) for folder in (self.encoded, self.library)
+                      for path in folder.rglob("*") if not path.is_dir())
+
+    def in_library(self, *recordings: str, folder: str = "s03") -> list[str]:
+        return sorted(f"library/Quiz Night/{folder}/{self.NAMES[recording]}" for recording in recordings)
+
+    # -- what is placed, and what waits --
+
+    def test_the_import_and_one_that_ends_the_wait(self) -> None:
+        for recording in ("D-243.1", "D-243.2", "D-209.2"):
+            self.film(recording)
+        one, two, three = (self.NAMES[recording] for recording in ("D-243.1", "D-243.2", "D-209.2"))
+        self.assertEqual(self.import_it(), (0, [
+            f"D-243.1  {one}", f"D-243.2  {two}", f"2 placed; sorting: {self.COMMAND}", "  (what the sorter says)",
+            f"D-243.1  arrived: s03/{one}", f"D-243.2  arrived: s03/{two}",
+            "2 arrived; 1 has no number yet (D-209.2): -F takes it too"], ""))
+        self.assertEqual(self.sorted, [[sys.executable, "sort", "Quiz Night"]])
+        self.assertEqual(self.there(), sorted(["encoded/[D-209.2] 3f9a21.mkv", *self.in_library("D-243.1", "D-243.2")]))
+        self.assertEqual((self.quiz / "s03" / one).read_text(), "the film D-243.1 3f9a21")
+        self.assertEqual(self.asked, [("Quiz Night", False), ("Cooking Duel", False), ("Quiz Night", False)])
+
+        self.asked.clear()
+        self.assertEqual(self.import_it("d-209.2", "-F"), (0, [
+            f"D-209.2  {three}", f"1 placed; sorting: {self.COMMAND}", "  (what the sorter says)",
+            f"D-209.2  arrived: s04/{three.replace('SxxExx', 'S04E13')}", "1 arrived"], ""))
+        self.assertEqual(self.asked, [("Quiz Night", True), ("Cooking Duel", False), ("Quiz Night", False)])
+        self.assertEqual(os.listdir(self.encoded), [])
+
+    def test_a_ctrl_c_ends_the_sorter_and_then_it_says_where_the_film_is(self) -> None:
+        # the config's own commands, started from the command line
+        name = self.NAMES["D-243.1"]
+        self.shows("quiz-night = Quiz Night | mo-quiz")
+        guide = write_fake_tool(self.s, "guide", f"""cd '{{S}}/library' || exit 1
+printf '# guide\\tcomplete\\t%s/episodes.tsv\\t-\\n2017-01-23\\tS03E05\\tFolge 788\\t-\\n' "$PWD/$1"
+find "$PWD/$1" -name '*.mkv' -exec printf '%s\\t-\\t-\\t%s\\n' - {{}} \\;
+printf '# end\\t%s\\t%s\\n' "$(($(find "$PWD/$1" -name '*.mkv' | wc -l) + 1))" "$1"
+""")
+        sorter = write_fake_tool(self.s, "sorter", f"""echo "sorter $*" >> '{{S}}/calls'
+cd '{{S}}/library'/"$1" && mkdir s03 && mv '{self.NEW}/{name}' s03/ && echo sorted
+echo $$ > '{{S}}/child'
+exec sleep 30
+""")
+        self.set("get_episode_infos", f"{guide} {{{{series}}}}")
+        self.set("sort_episodes", f"{sorter} {{{{series}}}} --sort-new")
+        self.film("D-243.1")
+        run = self.start("catalog", "--import", "quiz-night.tsv", "d-243.1")
+        self.wait_for_child(run)
+        os.killpg(run.pid, signal.SIGINT)
+        out, said = run.communicate(timeout=30)
+        self.assertEqual((run.returncode, "Traceback" in said), (1, False), out + said)
+        self.assertEqual(out.splitlines(), [f"D-243.1  {name}", f"1 placed; sorting: {sorter} 'Quiz Night' --sort-new",
+                                            "sorted", f"D-243.1  arrived: s03/{name}", "1 arrived"])
+        self.assertIn("catalog: Ctrl-C went to the command; when it has ended, this says where each film is", said)
+        self.assertEqual((calls(self.s), self.there()), (["sorter Quiz Night --sort-new"], self.in_library("D-243.1")))
+        self.assertFalse(outlives(self.s), "the sorter")
+
+    def test_the_readmes_example_is_what_a_run_does(self) -> None:
+        said = readme_or_skip(self).split("\n**Into the library.** ", 1)[1].split("\n**", 1)[0]
+        self.assertIn(f"\n    sort_folder = {self.NEW}\n", said)
+        self.guide["Quiz Night"] = ["2017-01-23 S03E05 the title"]
+        self.discs({42: ("Quiz Night 23.1.17", "Quiz Night")})
+        self.film("D-042.1")
+        self.film("D-042.2")
+        rc, out, _ = self.import_it("-F")
+        self.assertEqual((rc, out[-1]), (0, "2 arrived"))
+        for line in out[:2]:   # `D-042.1  <name>`
+            self.assertIn(f"\n    {line[9:]}", said)
+        self.assertIn("   becomes   S04E13 - [D-042.2] ", said)
+        self.assertTrue(out[-2].startswith("D-042.2  arrived: s04/S04E13 - [D-042.2] "), out[-2])
+        usage = subcommand_parsers(build_parser())["catalog"].format_help()
+        self.assertIn("my-nimbie catalog --import SERIES [RECORDING ...] [-F]", usage)
+
+    def test_only_the_recordings_named_are_moved_and_all_that_waits_is_sorted(self) -> None:
+        self.film("D-243.1")
+        self.film("D-243.2")
+        self.film("D-209.2")
+        self.held(f"{self.NEW}/S03E01 - 2017-01-02 - from somebody else.mkv")
+        rc, out, said = self.import_it("D-243.2")
+        self.assertEqual((rc, [line for line in out if line.startswith(("D-", "1 "))], said), (0, [
+            f"D-243.2  {self.NAMES['D-243.2']}", f"1 placed; sorting: {self.COMMAND}",
+            f"D-243.2  arrived: s03/{self.NAMES['D-243.2']}", "1 arrived"], ""))
+        self.assertEqual(self.there(), ["encoded/[D-209.2] 3f9a21.mkv", "encoded/[D-243.1] 3f9a21.mkv",
+                                        "library/Quiz Night/s03/S03E01 - 2017-01-02 - from somebody else.mkv",
+                                        *self.in_library("D-243.2")])
+
+    def test_the_run_after_a_stop_names_both_and_moves_nothing(self) -> None:
+        film = self.film("D-243.1")
+        self.held(f"s03/{self.NAMES['D-243.1']}")
+        before = self.there()
+        self.assertEqual(self.import_it(), (1, [f"0 placed; sorting: {self.COMMAND}", "  (what the sorter says)"],
+                                            "D-243.1 not placed: another file has its tag; keep one of them "
+                                            f"s03/{self.NAMES['D-243.1']} {film}"))
+        self.assertEqual(self.there(), before)
+
+    def test_what_waits_for_an_answer_is_named_and_is_no_failure(self) -> None:
+        # 27.2. is taken, so that 6.2. is the only day of its weekday between the two others
+        self.guide["Quiz Night"] = ["2017-01-30 S03E05 a", "2017-02-06 S03E06 b", "2017-02-13 S03E07 c",
+                                    "2017-03-06 S03E09 x", "2017-03-06 S03E11 y"]
+        self.discs({243: ("Quiz Night 30.1.17", "Quiz Night", "Quiz Night 13.2.17", "Quiz Night 6.3.17"),
+                    250: ("Quiz Night 7.3.17",)}, answers="D-250.1 omit\n")
+        for recording in ("D-243.2", "D-243.4", "D-250.1"):
+            self.film(recording)
+        before = self.there()
+        for argv in ((), ("-F",)):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.import_it(*argv), (0, [
+                    f"0 placed; sorting: {self.COMMAND}", "  (what the sorter says)", "1 omitted (D-250.1)"],
+                    "D-243.2 not placed: is it of 2017-02-06? The list proposes that day way on: write "
+                    "`D-243.2 2017-02-06` into answers.tsv if so, else its own day, then run this again "
+                    "D-243.4 not placed: which episode of 2017-03-06 is it? The guide has S03E09, S03E11 way on: "
+                    "write it into answers.tsv, such as `D-243.4 S03E09`, then run this again"))
+        self.assertEqual(self.there(), before)
+        # what the lines tell to type is taken
+        self.discs({243: ("Quiz Night 30.1.17", "Quiz Night", "Quiz Night 13.2.17", "Quiz Night 6.3.17")},
+                   answers="D-243.2 2017-02-06\nD-243.4 S03E09\n")
+        (self.encoded / "[D-250.1] 3f9a21.mkv").unlink()
+        self.assertEqual((self.import_it()[1][-1], os.listdir(self.encoded)), ("2 arrived", []))
+
+    def test_a_show_without_a_next_number_keeps_its_film(self) -> None:
+        self.film("D-209.2")
+        self.film("D-243.1")
+        self.no_next = "the broadcast has no date: name the season"
+        rc, out, said = self.import_it("-F")
+        self.assertEqual((rc, out[-1]), (1, "1 arrived"))
+        self.assertEqual(said, "D-209.2 not placed: Quiz Night has no next number why: the broadcast has no date: name "
+                         "the season way on: give its episode in answers.tsv, then run this again")
+        self.assertEqual(os.listdir(self.encoded), ["[D-209.2] 3f9a21.mkv"])
+        self.answer("D-209.2 S03E05\n")
+        self.assertEqual(self.import_it()[0], 0)
+        self.assertEqual(os.listdir(self.encoded), [])
+
+    def test_a_sorter_that_leaves_one(self) -> None:
+        self.film("D-243.1")
+        self.film("D-243.2")
+        self.sorter = lambda: self.sort_all(but="[D-243.2]")
+        rc, out, said = self.import_it()
+        self.assertEqual((rc, out[-2:]), (1, [f"D-243.1  arrived: s03/{self.NAMES['D-243.1']}", "1 arrived"]))
+        self.assertEqual(said, f"D-243.2 still waiting: {self.NAMES['D-243.2']} why: the sort command left it in "
+                         f"{self.quiz / self.NEW}, see above way on: put that right, then run this again")
+        self.sorter = self.sort_all   # the next run finds it there, places nothing and says that it arrived
+        self.assertEqual(self.import_it(), (0, [f"0 placed; sorting: {self.COMMAND}", "  (what the sorter says)",
+                                                f"D-243.2  arrived: s03/{self.NAMES['D-243.2']}", "1 arrived"], ""))
+
+    def test_a_film_that_waits_can_be_given_its_number_by_hand(self) -> None:
+        waits = self.held(f"{self.NEW}/{self.NAMES['D-209.2']}")
+        by_hand = waits.rename(waits.with_name(waits.name.replace("SxxExx", "S04E02"))).name
+        rc, out, said = self.import_it()
+        self.assertEqual((rc, out[-2:], said), (0, [f"D-209.2  arrived: s04/{by_hand}", "1 arrived"], ""))
+
+    def test_films_in_no_shows_list_are_named_in_one_line(self) -> None:
+        self.discs({231: ("Home video", "Holiday"), 243: ("Quiz Night 23.1.17", "Cooking Duel")})
+        for recording in ("D-231.2", "D-243.1", "D-243.2"):   # the last is another show's
+            self.film(recording)
+        (self.encoded / "holiday.mkv").write_text("no recording")
+        (self.encoded / "[D-7.1] notes.txt").write_text("no film")
+        rc, out, said = self.import_it()
+        self.assertEqual((rc, out[-1]), (0, "1 arrived"))
+        self.assertEqual(said, f"1 film in {self.encoded} is in no show's list: D-231.2")
+        self.film("D-300.1")
+        self.assertEqual(self.import_it()[2], f"2 films in {self.encoded} are in no show's list: D-231.2, D-300.1")
+
+    # -- nothing is moved --
+
+    def test_nothing_is_moved_while_the_lookup_fails(self) -> None:
+        self.film("D-243.1")
+        before = self.there()
+        self.failing["Quiz Night"] = "guide ended with 1: the show's folder is not there"
+        for argv in ((), ("-F",)):
+            self.assertEqual(self.import_it(*argv), (1, [], (
+                "Quiz Night: nothing of it can be imported now why: guide ended with 1: the show's folder is not there "
+                "way on: put that right and run the same command again")))
+        self.failing.clear()
+        self.set("get_episode_infos", "")
+        rc, out, said = self.import_it()
+        self.assertEqual((rc, out), (1, []))
+        self.assertTrue(said.endswith("Quiz Night: nothing of it can be imported now why: only [commands] "
+                                      "get_episode_infos tells what the library has, and it is not set"), said)
+        self.assertEqual((self.there(), self.sorted), (before, []))
+
+    def test_another_shows_failed_lookup_stops_nothing(self) -> None:
+        self.film("D-243.1")
+        self.failing["Cooking Duel"] = "no such show"
+        rc, out, said = self.import_it()
+        self.assertEqual((rc, out[-1]), (0, "1 arrived"))
+        self.assertIn("Cooking Duel: the lookup failed", said)
+
+    def test_a_line_that_may_be_the_omit_of_another_holds_everything(self) -> None:
+        self.film("D-243.1")
+        before = self.there()
+        self.answer("D-234.1 omit\n")
+        rc, out, said = self.import_it("-F")
+        self.assertEqual((rc, out, self.there(), self.sorted), (1, [], before, []))
+        self.assertTrue(said.endswith("Nothing is imported, as line 1 of answers.tsv may say omit of a recording that "
+                                      "would be"), said)
+
+    def test_the_librarys_disk_is_away(self) -> None:
+        self.film("D-243.1")
+        self.guide["Quiz Night"] = []
+        self.library.rename(Path(self.s) / "unplugged")
+        self.assertIn(f"ERROR 277 [1]: [catalog] sort_folder = `,new` cannot be found: the show's folder {self.quiz} "
+                      "is not there", self.stopped("--import", "quiz-night"))
+        self.assertEqual((self.there(), self.library.exists(), self.sorted),
+                         (["encoded/[D-243.1] 3f9a21.mkv"], False, []))
+
+    def test_a_lookup_that_names_no_folder_moves_nothing_into_this_one(self) -> None:
+        self.film("D-243.1")
+
+        def lookup(*asked: Any) -> SeriesReply:
+            return dataclasses.replace(self.lookup(*asked), folder=Path().parent)
+        self.patch("known_episodes", lookup)
+        self.assertIn("ERROR 277 [1]: [catalog] sort_folder = `,new` cannot be found: the lookup does not say which "
+                      "folder the show has", self.stopped("--import", "quiz-night"))
+        self.assertEqual((self.there(), os.path.exists(self.NEW)), (["encoded/[D-243.1] 3f9a21.mkv"], False))
+
+    def test_what_it_needs_is_checked_before_anything_is_read(self) -> None:
+        self.film("D-243.1")
+        for key, value, why in (
+                ("sort_episodes", "", "ERROR 267 [1]: [commands] sort_episodes is not set: it is the command that "
+                                      "sorts the new recordings of a show into its seasons"),
+                ("sort_episodes", "no-such-tool x", "ERROR 267 [1]: [commands] sort_episodes = `no-such-tool x`: there "
+                                                    "is no program `no-such-tool`"),
+                ("encoded", "", "ERROR 263 [1]: [target_dirs] encoded = `` is no folder: it names the one the encoder "
+                                "writes to"),
+                ("sort_folder", "", "ERROR 277 [1]: [catalog] sort_folder is not set: it names the folder"),
+                *(("sort_folder", name, f"ERROR 277 [1]: [catalog] sort_folder = `{name}` is not the plain name of a")
+                  for name in (".new", "..", ".", "a/b", "/library"))):
+            with self.subTest(key=key, value=value):
+                before = self.conf.read_text()
+                self.set(key, value)
+                self.assertIn(why, self.refused("--import", "quiz-night"))
+                self.conf.write_text(before)
+        self.assertEqual((self.asked, self.there(), sorted(self.files())),
+                         ([], ["encoded/[D-243.1] 3f9a21.mkv"], [".catalog/discs.json", "answers.tsv"]))
+
+    def test_a_folder_that_cannot_be_made_stops_it(self) -> None:
+        self.film("D-243.1")
+        self.held(self.NEW)
+        self.assertIn(f"ERROR 277 [1]: [catalog] sort_folder = `,new`: {self.quiz / self.NEW} cannot be made or read: "
+                      "File exists", self.stopped("--import", "quiz-night"))
+
+    def test_the_encoders_folder_is_the_one_that_is_sorted(self) -> None:
+        self.encoded = self.quiz / self.NEW
+        self.encoded.mkdir()
+        self.set("encoded", str(self.encoded))
+        film = self.film("D-243.1")
+        self.sorter = lambda: None
+        rc, _, said = self.import_it()
+        self.assertEqual((rc, os.listdir(self.encoded)), (1, [film.name]))
+        self.assertIn(f"D-243.1 not placed: {film} lies in the show's folder already way on: [target_dirs] encoded "
+                      "names another folder than the one that is sorted", said)
+
+    def test_a_film_of_another_copy_is_named_and_so_is_the_new_one(self) -> None:
+        old, new = self.film("D-243.1", "81c0de"), self.film("D-243.1")
+        rc, out, said = self.import_it()
+        self.assertEqual((rc, out, sorted(self.encoded.iterdir())), (
+            1, [f"0 placed; sorting: {self.COMMAND}", "  (what the sorter says)"], sorted((old, new))))
+        self.assertIn("D-243.1 not placed: [D-243.1] 81c0de.mkv is not named by the copy known now, 3f9a21 why: the "
+                      "disc was read again since, or the film was renamed way on: put it into the Trash; the film of "
+                      "that copy is `[D-243.1] 3f9a21.mkv`, which --encode makes", said)
+        self.assertIn(f"D-243.1 not placed: another file has its tag; keep one of them {new} {old}", said)
+
+    def test_two_films_with_one_tag_are_named_once_together(self) -> None:
+        one, two = self.film("D-243.1"), self.film("D-243.1", suffix=".mp4")
+        rc, _, said = self.import_it()
+        self.assertEqual((rc, said), (1, f"D-243.1 not placed: another file has its tag; keep one of them {one} {two}"))
+
+    def test_an_answer_that_does_not_count_holds_its_film_alone(self) -> None:
+        self.film("D-243.1")
+        self.film("D-243.2")
+        self.answer("D-243.1 2027-01-01\n")
+        rc, out, said = self.import_it()
+        self.assertEqual((rc, out[-1], os.listdir(self.encoded)), (1, "1 arrived", ["[D-243.1] 3f9a21.mkv"]))
+        self.assertRegex(said, r"D-243\.1 not placed: your answer does not count why: .*2027-01-01.* way on: put it "
+                         r"right in answers\.tsv, then run this again")
+
+    def test_marks_and_hidden_files_are_no_films(self) -> None:
+        (self.encoded / "[D-243.1] 3f9a21.mkv").touch()          # where a person took the film away
+        (self.encoded / "._[D-243.2] 3f9a21.mkv").write_text("a Mac's note on the film beside it")
+        self.assertEqual(self.import_it(), (0, [f"0 placed; sorting: {self.COMMAND}", "  (what the sorter says)"], ""))
+        self.film("D-243.2")
+        self.assertEqual(self.import_it()[0], 0)
+        self.assertEqual(self.there()[2:], self.in_library("D-243.2"))
+
+    def test_a_taken_name_and_a_failed_move_let_the_next_film_go(self) -> None:
+        film = self.film("D-243.1")
+        self.film("D-243.2")
+        mark = self.held(f"{self.NEW}/{self.NAMES['D-243.1']}", text="")   # empty: the lookup does not name it
+        rc, out, said = self.import_it()
+        self.assertEqual((rc, out[-1]), (1, "1 arrived"))
+        self.assertEqual(said, f"D-243.1 not placed: it stays {film} why: that name is taken there: {mark} way on: put "
+                         "that right, then run this again")
+        self.assertEqual((film.exists(), mark.stat().st_size), (True, 0))
+
+    def test_a_ctrl_c_while_a_film_is_copied_says_where_it_stopped(self) -> None:
+        """2026-12-25: a Ctrl-C ended the copy of a film with status 130 and not one word."""
+        from unittest import mock
+        film = self.film("D-243.1")
+        self.patch("rename", rename_on_two_disks(self.library), os)
+
+        def ctrl_c(whole: Any, copy: Any, _size: int) -> None:
+            copy.write(whole.read(3))
+            signal_handler(signal.SIGINT, None)
+        said = io.StringIO()
+        with (mock.patch.object(sys.modules[__name__], "_copy_film", ctrl_c), contextlib.redirect_stderr(said),
+              contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as got):
+            self.catalog("--import", "quiz-night")
+        self.assertEqual(got.exception.code, 130)
+        self.assertIn("\nInterrupted at D-243.1: run this again, before you change an answer\n", said.getvalue())
+        self.assertEqual((self.there(), self.sorted), ([f"encoded/{film.name}"], []))
+        self.assertEqual(self.import_it()[1][-1], "1 arrived")
+
+    def test_what_could_not_go_to_the_trash_is_said(self) -> None:
+        from unittest import mock
+        film = self.film("D-243.1")
+        self.patch("rename", rename_on_two_disks(self.library), os)
+        self.patch("_to_trash", mock.Mock(return_value="trash [1]: no room"))
+        rc, out, said = self.import_it()
+        self.assertEqual((rc, out[-1]), (1, "1 arrived"))
+        self.assertEqual(said, f"D-243.1 placed, and {film} is still there too why: trash [1]: no room way on: put "
+                         "that one into the Trash")
+        rc, _, said = self.import_it()
+        self.assertEqual(rc, 1)
+        self.assertTrue(said.startswith("D-243.1 not placed: another file has its tag; keep one of them "), said)
+
+    # -- after the sort --
+
+    def test_a_second_run_moves_nothing_and_sorts_again(self) -> None:
+        self.film("D-243.1")
+        self.assertEqual(self.import_it()[0], 0)
+        before = self.there()
+        self.asked.clear()
+        self.assertEqual(self.import_it(), (0, [f"0 placed; sorting: {self.COMMAND}", "  (what the sorter says)"], ""))
+        self.assertEqual((self.there(), len(self.sorted)), (before, 2))
+        self.assertEqual(self.asked, [("Quiz Night", False), ("Cooking Duel", False)], "nothing is looked for")
+
+    def test_what_the_sorter_says_with_its_status_is_not_believed(self) -> None:
+        self.film("D-243.1")
+        self.sorter = lambda: None    # exits 0 and moves nothing
+        rc, out, said = self.import_it()
+        self.assertEqual((rc, out[-1]), (1, "  (what the sorter says)"))
+        self.assertIn(f"D-243.1 still waiting: {self.NAMES['D-243.1']}", said)
+        self.sorter, self.sort_rc = self.sort_all, 1   # moves all and exits 1
+        rc, out, said = self.import_it()
+        self.assertEqual((rc, out[-1], said), (1, "1 arrived", "The sort command ended with 1"))
+
+    def test_a_film_that_the_sorter_loses(self) -> None:
+        self.film("D-243.1")
+        name = self.NAMES["D-243.1"]
+        self.sorter = (self.quiz / self.NEW / name).unlink
+        rc, _, said = self.import_it()
+        self.assertEqual((rc, said), (1, "D-243.1 nowhere: no file with its tag is waiting or in the library was: "
+                                      f"{self.quiz / self.NEW / name} way on: look into the Trash there, or encode it "
+                                      "again"))
+        self.sorter = self.sort_all
+        self.assertEqual(self.import_it()[0], 0, "no list is kept of it")
+
+        def copies_there(_folder: Path, known: Mapping[int, Disc]) -> dict[int, Disc]:
+            return {n: dataclasses.replace(disc, path=Path("/copies/VIDEO_TS")) for n, disc in known.items()}
+        self.patch("read_discs", copies_there)
+        self.assertEqual(self.run_it("--ready", "quiz-night", "D-243.1")[:2], (0, ["1 to encode"]))
+
+    def test_a_second_file_with_the_tag_is_named(self) -> None:
+        self.film("D-243.1")
+        name = self.NAMES["D-243.1"]
+        self.sorter = lambda: self.held(f"s03/{name}") and None   # it copies
+        self.assertEqual(self.import_it()[::2],
+                         (1, f"D-243.1 2 files have its tag; keep one of them ,new/{name} s03/{name}"))
+        (self.quiz / self.NEW / name).unlink()
+        self.sorter = lambda: self.held("specials/Quiz [D-243.1].mkv") and None
+        self.held(f"{self.NEW}/{name}")
+        (self.quiz / "s03" / name).unlink()
+        self.assertEqual(self.import_it()[::2],
+                         (1, f"D-243.1 2 files have its tag; keep one of them ,new/{name} specials/Quiz [D-243.1].mkv"))
+
+    def test_a_film_twice_in_the_lookup_and_there_once_arrived(self) -> None:
+        self.film("D-243.1")
+        gone, real = f"{self.quiz}/,new/{self.NAMES['D-243.1']}", self.lookup
+
+        def lookup(*asked: Any) -> SeriesReply:   # the film moved during its walk
+            reply = real(*asked)
+            return dataclasses.replace(reply, held=(HeldFile(gone, (), ()), *reply.held)) if self.sorted else reply
+        self.patch("known_episodes", lookup)
+        rc, out, said = self.import_it()
+        self.assertEqual((rc, out[-1], said), (0, "1 arrived", ""))
+
+    def test_not_known_is_said_where_nothing_can_be(self) -> None:
+        name = self.NAMES["D-243.1"]
+        was = (f"was: {self.quiz / self.NEW / name} way on: put that right and run `my-nimbie catalog`: `library` in "
+               f"its list tells")
+
+        def disk_away() -> None:
+            self.sort_all()
+            self.failing["Quiz Night"] = "guide ended with 1: the disk is not mounted"
+        self.sorter = disk_away
+        self.film("D-243.1")
+        rc, _, said = self.import_it()
+        self.assertEqual((rc, said), (1, "D-243.1 not known: the lookup does not tell where it is now why: guide ended "
+                                      f"with 1: the disk is not mounted {was}"))
+        self.failing.clear()
+
+        def names_one_away(*asked: Any) -> SeriesReply:
+            away = (HeldFile("/away/[D-243.1].mkv", (), ()),)
+            return dataclasses.replace(self.lookup(*asked), held=away if self.sorted[1:] else ())
+        self.patch("known_episodes", names_one_away)
+        (self.quiz / "s03" / name).unlink()
+        self.sorter = self.sort_all
+        self.film("D-243.1")
+        rc, _, said = self.import_it()
+        self.assertEqual((rc, said), (1, "D-243.1 not known: the lookup does not tell where it is now why: it names "
+                                      f"/away/[D-243.1].mkv, which is not there {was}"))
+
+    def test_a_film_that_a_sorter_moves_after_the_lookup_is_not_placed_again(self) -> None:
+        # placed by a run that was killed, then sorted by somebody else while this run asks
+        film = self.film("D-243.1")
+        self.held(f"{self.NEW}/{self.NAMES['D-243.1']}")
+        self.while_asked = self.sort_all
+        rc, out, said = self.import_it()
+        self.assertEqual((rc, out[0], film.exists()), (1, f"0 placed; sorting: {self.COMMAND}", True))
+        self.assertIn(f",new/{self.NAMES['D-243.1']} (gone by now) {film}", said)
+        self.assertEqual(self.there(), sorted([f"encoded/{film.name}", *self.in_library("D-243.1")]))
+
+    def test_a_film_that_is_another_shows_by_a_later_answer_waits_where_it_is(self) -> None:
+        name = self.NAMES["D-243.1"]
+        self.film("D-243.1")
+        self.sorter = lambda: None
+        self.import_it()
+        self.answer("D-243.1 Cooking Duel\n")
+        rc, out, said = self.import_it()
+        self.assertEqual((rc, out[0], said.startswith(f"D-243.1 still waiting: {name}")),
+                         (1, f"0 placed; sorting: {self.COMMAND}", True))
+        self.assertEqual(self.cells("cooking.tsv")["D-243.1"]["library"], "S03E05", "its other show's list has it")
+
+    # -- a run that is killed --
+
+    def test_the_run_after_a_kill_finishes_what_is_open(self) -> None:
+        real_rename = rename_on_two_disks(self.library)
+        self.patch("rename", real_rename, os)
+        name = self.NAMES["D-243.1"]
+
+        def renamed(old: Any, new: Any) -> None:
+            real_rename(old, new)
+            if str(new).endswith(name):
+                die()
+
+        def half(whole: Any, copy: Any, _size: int) -> None:
+            copy.write(whole.read(3))
+            copy.flush()
+            die()
+        for at, whose, function, stand_in in (("while copying", sys.modules[__name__], "_copy_film", half),
+                                              ("after the copy", os, "fsync", die),
+                                              ("after the rename", os, "rename", renamed)):
+            for sorted_since in (False, True) if stand_in is renamed else (False,):
+                with self.subTest(at=at, sorted_since=sorted_since):
+                    from unittest import mock
+                    film = self.film("D-243.1")
+                    with mock.patch.object(whose, function, stand_in):
+                        self.assertEqual(killed(self.import_it), signal.SIGKILL)
+                    self.assertTrue(film.exists())
+                    if sorted_since:
+                        self.sort_all()
+                    before = self.there()
+                    rc, out, said = self.import_it()
+                    if stand_in is renamed:   # both are named, and nothing is moved but by the sorter
+                        self.assertEqual((rc, out[0]), (1, f"0 placed; sorting: {self.COMMAND}"))
+                        self.assertIn("D-243.1 not placed: another file has its tag", said)
+                        self.assertEqual(out[-1] == "1 arrived", not sorted_since)
+                        self.assertEqual(self.there(), sorted([f"encoded/{film.name}", *self.in_library("D-243.1")]))
+                        film.unlink()
+                    else:
+                        self.assertIn(f"library/Quiz Night/{self.NEW}/.[D-243.1].part", before)
+                        self.assertEqual((rc, out[-1], said), (0, "1 arrived", ""))
+                        self.assertEqual(self.there(), self.in_library("D-243.1"))
+                    (self.quiz / "s03" / name).unlink()
+
+    def test_what_a_killed_run_placed_is_missed_when_the_sorter_loses_it(self) -> None:
+        name = self.NAMES["D-243.1"]
+        lies = self.held(f"{self.NEW}/{name}")
+        self.sorter = lies.unlink
+        rc, out, said = self.import_it()
+        self.assertEqual((rc, out[0]), (1, f"0 placed; sorting: {self.COMMAND}"))
+        self.assertIn(f"D-243.1 nowhere: no file with its tag is waiting or in the library was: {lies}", said)
+
+    def test_what_a_killed_run_left_half_goes_though_its_film_is_not_taken(self) -> None:
+        self.held(f"{self.NEW}/.[D-243.1].part")
+        note = self.held(f"{self.NEW}/.[holiday].part")
+        self.assertEqual(self.import_it()[0], 0)
+        self.assertEqual(self.there(), [str(note.relative_to(self.s))])
+
+    def test_dry_after_a_killed_run_changes_nothing(self) -> None:
+        from unittest import mock
+        self.film("D-243.1")
+        self.film("D-209.2")
+        dry = mock.patch.object(sys.modules[__name__], "dry_run", True)
+        with dry:
+            self.assertEqual(self.import_it(), (0, [
+                f"D-243.1  {self.NAMES['D-243.1']}", f"1 to place; then: {self.COMMAND}",
+                "  [DRY-RUN] No list was written, no film moved, nothing sorted",
+                "1 has no number yet (D-209.2): -F takes it too"], ""))
+        self.assertFalse((self.quiz / self.NEW).exists())
+        part = self.held(f"{self.NEW}/.[D-243.1].part")
+        before = self.there()
+        with dry:
+            self.assertEqual(self.import_it()[0], 0)
+        self.assertEqual((self.there(), part.exists(), self.sorted, sorted(self.files())),
+                         (before, True, [], [".catalog/discs.json", "answers.tsv"]))
+
+    def test_only_one_import_at_a_time(self) -> None:
+        self.film("D-243.1")
+        before = self.there()
+        with _held_alone(self.folder, "import.lock", "the other"):
+            self.assertIn("ERROR 262 [1]: another `my-nimbie catalog --import`, or the sort command it started, is at "
+                          f"work in {self.folder}: wait until it has ended", self.stopped("--import", "quiz-night"))
+        self.assertEqual((self.there(), self.asked), (before, []))
+        self.assertEqual(self.import_it()[0], 0)
+
+    def test_the_sorter_keeps_the_lock_when_its_import_is_killed(self) -> None:
+        real = self.terminal
+
+        def terminal(*args: Any, keep: Sequence[int]) -> tuple[int, bool]:
+            kept.append(os.dup(keep[0]))   # as a sorter that outlives it has it
+            return real(*args, keep=keep)
+        kept: list[int] = []
+        self.patch("run_on_terminal", terminal)
+        self.film("D-243.1")
+        self.assertEqual(self.import_it()[0], 0)
+        self.assertIn("ERROR 262 [1]:", self.stopped("--import", "quiz-night"))
+        os.close(kept[0])
+        self.assertEqual(self.import_it()[0], 0)
+        os.close(kept[1])
+
+    def test_a_ctrl_c_to_the_sorter_is_no_success(self) -> None:
+
+        def interrupted(*args: Any, keep: Sequence[int]) -> tuple[int, bool]:
+            return self.terminal(*args, keep=keep)[0], True
+        self.patch("run_on_terminal", interrupted)
+        self.film("D-243.1")
+        rc, out, _ = self.import_it()
+        self.assertEqual((rc, out[-1]), (1, "1 arrived"))
 
 
 class TestErrCodes(unittest.TestCase):
@@ -30794,11 +32306,12 @@ Create a template:
 Config sections:
   [nimbie]      device settings (mount_point, usb_vendor_id, ...)
   [commands]    per-flavor commands (on_load_RIP_DVD, on_load_READ_DVD, ...)
-  [target_dirs] output directories   (rip_dvd, rip_audiocd, read_dvd; encoded, for `catalog --encode`)
+  [target_dirs] output directories   (rip_dvd, rip_audiocd, read_dvd; encoded, for `catalog`'s encoder)
   [naming]      per-disc name pattern (name_prefix, name, name_postfix)
   [batch]       batch settings        (max_discs, mount_timeout, result_file, ...)
   [camera]      what `camera` films with (video_device, audio_device, video_size, framerate)
-  [catalog]     what `catalog` lists (min_minutes, recording_tag); it reads read_dvd's copies
+  [catalog]     what `catalog` lists (min_minutes, recording_tag) from read_dvd's copies, and the
+                folder that takes a show's new recordings (sort_folder)
   [series]      the shows `catalog` knows, a line each:
                 quiz-night = Quiz Night | quiz night, qn
                 (its list, its name in the library, other words the DVDs' menus use for it)
@@ -31248,7 +32761,8 @@ A Ctrl-C during `-- <command>` goes to the command; the film ends after it.""")
                         help=argparse.SUPPRESS,
                         usage="my-nimbie catalog\n"
                               "       my-nimbie catalog --ready SERIES [RECORDING ...] [-F]\n"
-                              "       my-nimbie catalog --encode SERIES [RECORDING ...] [-F]",
+                              "       my-nimbie catalog --encode SERIES [RECORDING ...] [-F]\n"
+                              "       my-nimbie catalog --import SERIES [RECORDING ...] [-F]",
                         description=f"""\
 Read the finished DVD copies in [target_dirs] read_dvd and list their recordings,
 one read-only list for each show of [series] beside the copies, such as
@@ -31263,30 +32777,42 @@ recording add up:
 A proposal is a guess, its note says why. To accept some, copy the columns
 recording and proposed into the file.
 
---ready and --encode do the same first, so an answer typed a moment ago counts,
-and then select what is not encoded yet and not in the library. SERIES is a show
-of [series], by its list or its name; RECORDING ... takes only these, such as
-D-042.2.
+--ready, --encode and --import do the same first, so an answer typed a moment ago
+counts. --ready and --encode then select what is not encoded yet and not in the
+library. SERIES is a show of [series], by its list or its name; RECORDING ...
+takes only these, such as D-042.2.
 
---dry reads and says the same, writes no list and starts no encoder; -V also names
-each recording, with its day, its episode, its menu's text and its note.
+--import moves each encoded film that has an episode number, under its name, into
+the show's folder for new recordings ([catalog] sort_folder), runs [commands]
+sort_episodes, and says where each film is then.
+
+--dry reads and says the same, writes no list, moves no film and starts neither
+encoder nor sort command; -V also names each recording, with its day, its episode,
+its menu's text and its note.
 
 Exit 0 done, also when nothing was to do; 1 a menu or an answer could not be
 read, a show could not be looked up or something could not be written; 2 usage;
-130 interrupted. --encode ends with its encoder's status.
+130 interrupted. --encode ends with its encoder's status. --import ends with 0
+when each film arrived or waits for an answer, with 1 when one did not arrive or
+was left for another reason, or a command failed.
 
 Examples:
   my-nimbie catalog
   my-nimbie catalog --ready quiz-night
-  my-nimbie catalog --encode quiz-night D-042.2 -F""")
+  my-nimbie catalog --encode quiz-night D-042.2 -F
+  my-nimbie catalog --import quiz-night""")
     catalog_form = _p.add_mutually_exclusive_group()
     catalog_form.add_argument("--ready", nargs="+", metavar=("SERIES", "RECORDING"),
                               help="then print the rows to encode as TSV, all else on stderr")
     catalog_form.add_argument("--encode", nargs="+", metavar=("SERIES", "RECORDING"),
                               help="then start [commands] encode with these rows")
+    catalog_form.add_argument("--import", nargs="+", metavar=("SERIES", "RECORDING"), dest="import_",
+                              help="name the encoded films and have them sorted into the library; never overwrites")
     catalog_form.add_argument("--candidates", nargs="?", const="", help=argparse.SUPPRESS)   # what Tab offers
     _p.add_argument("-F", "--force", action="store_true",
-                    help="also recordings that the library has, or may have while it cannot be asked")
+                    help="also recordings that the library has, or may have while it cannot be asked; with --import: "
+                         "also recordings without a number; they get the show's next one (not where the list waits "
+                         "for your answer)")
     _p.epilog = _GLOBAL_EPILOG
 
     reset_parser = sub.add_parser("reset",
