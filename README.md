@@ -751,6 +751,13 @@ waits, closes it again, and the rescue goes on: from the disc's other end, then 
 of the longest stretch not tried yet, again and again, and last at the edges of the bad spots.
 Should another disc lie in the drive then, the run stops (ERROR 275), as above.
 
+**A disc macOS does not mount** within `mount_timeout` goes to the rescue at once: it reads the
+raw disc. Its folder's name then lacks what only the mounted disc tells (`{{DVD_TITLE}}`).
+
+**A film behind the end of the disc:** the drive can show a disc as shorter than its own list of
+files says. What lies behind that end cannot be read this way; my-nimbie names the files, and
+`MISSING.txt` says how much it is and that wiping does not help there.
+
 **It ends** when nothing is left to try, or when it stood still for `rescue_limit` minutes in
 all (30; `--rescue-limit MIN`, `0` = no limit), counted as for `read_limit`, anew after the
 failed read. Ctrl-C ends it too, with the disc in the drive (WARNING 079 names the line that
@@ -763,7 +770,7 @@ goes on).
   told (both said);
 - when the reader failed for another reason than the disc, or ended with 0 and the check of the
   copy refused it;
-- for other flavors than `readdvd`, and for a disc macOS never mounted.
+- for other flavors than `readdvd`.
 
 It is meant for discs without copy protection. `dvd_rescue` set and not found stops a run
 before its first disc (ERROR 273).
@@ -1688,6 +1695,20 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
 - HandBrake takes the mark over. `--custom-anamorphic --pixel-aspect 64:45` (the pixel of a 16:9
   PAL DVD) sets it right: 718x574 is then shown as 1021x574.
 - Nothing in the files tells such a disc from a real 4:3 one: look at a picture.
+
+#### 2026-12-25 19:20  #FROM:a DVD-R (CMC MAG. AM3) of a DVD recorder with four recordings, in the HL-DT-ST BD-RE WH16NS58 through my-nimbie; `diskutil info -plist`, `drutil status` and `diskutil list` of macOS 26.6
+
+- **macOS can end a disc behind its third film though it holds a fourth:** `Size` is 1,240,064
+  sectors, exactly the end of the third title set, while `TotalSize` (the file system) is
+  1,702,032 and `drutil status` counts 1,701,776 used, in 18 tracks and one session. The fourth
+  title set starts at 1,292,992. Every shown sector was read without an error, and
+  `dvdbackup` failed at the fourth `.IFO` in all four reads, on two days.
+- **`ddrescue -s` past a device's end** ends there with exit status 0, and its list ends there too
+  (tried on a small image attached with `hdiutil`).
+- **`diskutil list`, `mount` and `hdiutil attach` can hang for minutes together,** seen while Time
+  Machine wrote its backup over the network and `backupd` and `diskimagesiod` stood in an
+  uninterruptible wait; whether the one causes the other is not proven. `drutil status` and reads
+  of the other disks went on. A disc loaded shortly before did not mount within 120 s.
 
 #### 2026-12-25 18:10  #FROM:a DVD-R (Intenso, 3.96 GB) with bad spots in its outer eighth, read by `ddrescue` 1.30 (`-J`) in the HL-DT-ST BD-RE WH16NS58 through my-nimbie; `diskutil info -plist` and `drutil status` of macOS 26.6
 
@@ -2914,7 +2935,8 @@ Two defenses were added to `cmd_batch()`:
    `diskutil mount /dev/<disc>` explicitly, bypassing Disk Arbitration entirely.
    This covers edge cases where caffeinate fails to start or is killed.
 
-**Now:** when a disc has not mounted within `mount_timeout`, `next` and `load` stop with it in
+**Now:** when a disc has not mounted within `mount_timeout`, its rescue reads it (`readdvd` with
+`dvd_rescue` set). Without one, `next` and `load` stop with it in
 the closed drive (rc 1); a `batch` drops it below the Nimbie, recorded `FAILED`, and stops
 at the third in a row, so a Mac that no longer mounts discs costs two drops, not a stack.
 A folder at the mount

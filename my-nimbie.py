@@ -4341,6 +4341,8 @@ def build_dir_name(config: configparser.ConfigParser, disc_nr: int, mount_point:
             media_type = "DVD"
         elif mount_point is None:
             media_type = "<DVD or CD>"
+        elif flavor == "readdvd" and not mounted(mount_point):   # its rescue reads the raw disc
+            media_type = "DVD"
         else:
             media_type = detect_media_type(mount_point)
 
@@ -6079,7 +6081,7 @@ def wait_for_mount(mount_point: str, timeout: float, poll_interval: float) -> bo
     start = time.time()
     manual_mount_tried = False
 
-    while time.time() - start < timeout:
+    while True:
         if interrupted:
             dbg("wait_for_mount: interrupted")
             return False
@@ -6089,15 +6091,15 @@ def wait_for_mount(mount_point: str, timeout: float, poll_interval: float) -> bo
             dbg(f"wait_for_mount: mounted after {time.time() - start:.1f}s")
             vrb(f"  Disc mounted at {mount_point}")
             return True
+        if time.time() - start >= timeout:   # after the look: the manual mount can hang past the end
+            dbg(f"wait_for_mount: timed out after {timeout}s")
+            return False
         # Halfway through timeout: try manual mount (display-sleep workaround)
         if not manual_mount_tried and time.time() - start >= timeout / 2:
             warn("  Disc not mounted yet — trying manual mount (display-sleep workaround)...")
             _force_mount_optical()
             manual_mount_tried = True
         time.sleep(poll_interval)
-
-    dbg(f"wait_for_mount: timed out after {timeout}s")
-    return False
 
 
 def unmounted_evidence(mount_point: str, timeout: float) -> str:
@@ -7367,11 +7369,11 @@ def _gap_line(x: DiscFile, lost: int, titles: Iterable[Title]) -> str:
 
 
 def missing_text(nr: int, why: str, files: Iterable[DiscFile], missing: tuple[Extent, ...], titles: tuple[Title, ...],
-                 sectors: int, again: str) -> str:
-    """MISSING.txt of disc #NR, a disc of SECTORS whose copy is not whole: WHY in
-    one phrase, what each title lost, the index and menu files with a gap, and
-    AGAIN, the command that goes on. That one only while a sector is MISSING:
-    otherwise wiping the disc cannot help."""
+                 sectors: int, again: str, shown: int) -> str:
+    """MISSING.txt of disc #NR, a disc of SECTORS, the drive SHOWN the first of them,
+    whose copy is not whole: WHY in one phrase, what each title lost, the index and
+    menu files with a gap, and AGAIN, the command that goes on. That one only while
+    a sector the drive shows is MISSING: otherwise wiping the disc cannot help."""
     listed = tuple(files)
     lines = [f"Disc #{nr}: {why}"]
     for x in lost_film(listed, missing, titles):
@@ -7384,7 +7386,9 @@ def missing_text(nr: int, why: str, files: Iterable[DiscFile], missing: tuple[Ex
     gone = sectors_in(missing)
     lines += ["", f"{gone} of {sectors} sectors missing "
                   f"({_format_size(gone * SECTOR)} of {_format_size(sectors * SECTOR)})."]
-    if gone:
+    if behind := sectors_in(gaps_in(missing, shown, max(0, sectors - shown))):
+        lines += [f"{behind} of them lie behind the end of the disc as the drive shows it:", "wiping does not help there."]
+    if gone > behind:
         lines += ["To go on: wipe the disc from the middle to the rim, put it alone into", "the hopper, then:",
                   f"  {again}"]
     return "\n".join(lines) + "\n"
@@ -7408,16 +7412,21 @@ def _raw_device(device: str) -> str:
 
 
 def _disc_sectors(device: str) -> int:
-    """The length of the disc at DEVICE; 0 when macOS does not tell it. `Size` is
-    the disc's; `TotalSize` is its file system's while that is mounted."""
+    """The length of the disc at DEVICE; 0 when macOS does not tell it, asked for
+    DRIVE_BUSY_S while `diskutil` hangs. `Size` is the disc's; `TotalSize` is its
+    file system's while that is mounted."""
     import plistlib, xml.parsers.expat
-    try:
-        r = run_tool("diskutil", "info", "-plist", device, timeout=RAW_DISC_S)
-        told: object = plistlib.loads(r.stdout.encode()).get("Size") if r.returncode == 0 else None
-    except (OSError, subprocess.SubprocessError, ValueError, xml.parsers.expat.ExpatError) as e:
-        dbg(f"_disc_sectors: {device}: {type(e).__name__}: {e}")
-        told = None
-    return told // SECTOR if isinstance(told, int) else 0
+    end = time.monotonic() + DRIVE_BUSY_S
+    while True:
+        try:
+            r = run_tool("diskutil", "info", "-plist", device, timeout=RAW_DISC_S)
+            told: object = plistlib.loads(r.stdout.encode()).get("Size") if r.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError, ValueError, xml.parsers.expat.ExpatError) as e:
+            dbg(f"_disc_sectors: {device}: {type(e).__name__}: {e}")
+            if isinstance(e, subprocess.TimeoutExpired) and time.monotonic() < end:
+                continue
+            told = None
+        return told // SECTOR if isinstance(told, int) else 0
 
 
 def raw_disc(nimbie: NimbieDevice, status: BatchStatus, nr: int, lost: bool,
@@ -7582,6 +7591,13 @@ class RescueDisc:
     @property
     def copy(self) -> str:
         return os.path.join(self.saved_in, "copy")
+
+    def reaches(self, sectors: int) -> bool:
+        """The image reaches to SECTORS at least, never shortened; whether it had to grow."""
+        with open(self.image, "ab") as f:
+            if short := os.fstat(f.fileno()).st_size < sectors * SECTOR:
+                f.truncate(sectors * SECTOR)
+        return short
 
     def got(self) -> RescueMap:
         """What ddrescue got of the disc so far; the image is as long as the disc."""
@@ -7817,8 +7833,7 @@ def rescue(nimbie: NimbieDevice, status: BatchStatus, disc: RescueDisc) -> Rescu
         os.makedirs(disc.saved_in, exist_ok=True)
         if not disc.saved:
             _replace_file(os.path.join(disc.saved_in, "disc-number"), f"{disc.nr}\n", 0o644)
-        with open(disc.image, "ab") as f:   # the reader stops at an image that ends before the disc does
-            f.truncate(raw.sectors * SECTOR)
+        disc.reaches(raw.sectors)   # the reader stops at an image that ends before the disc does
         _read_raw(nimbie, status, disc, raw, go_on, check)
         got = disc.got()
         if not got.read_bytes:
@@ -7830,6 +7845,13 @@ def rescue(nimbie: NimbieDevice, status: BatchStatus, disc: RescueDisc) -> Rescu
         if os.path.lexists(disc.copy):
             trash_dir(disc.copy)
         files = disc_files(disc.image, got.missing)
+        if disc.reaches(max((x.first + x.sectors for x in files), default=0)):
+            got = disc.got()   # disc 435: macOS ended the disc behind its third film, and the list names a fourth
+        hidden = tuple(x.name for x in files if x.first + x.sectors > raw.sectors
+                       and gaps_in(got.missing, x.first, x.sectors))
+        if hidden:
+            warn(f"Disc #{disc.nr}: {in_words(hidden, 'and')} lie{'s' * (len(hidden) == 1)} behind the end of the disc "
+                 "as the drive shows it: not read")
         size = sum(x.sectors for x in files) * SECTOR or raw.sectors * SECTOR
         status.update("rescuing")
         check("before the reader")
@@ -7846,8 +7868,8 @@ def rescue(nimbie: NimbieDevice, status: BatchStatus, disc: RescueDisc) -> Rescu
         if trouble := not_the_disc(rc, os.path.dirname(os.path.abspath(disc.folder)), disc.copy, size):
             raise RescueStopped(trouble)
         set_aside(disc.folder)
-        text = missing_text(disc.nr, why, files, got.missing, _copys_titles(disc.copy), raw.sectors,
-                            status.run.resume(disc.saved_in))
+        text = missing_text(disc.nr, why, files, got.missing, _copys_titles(disc.copy),
+                            os.path.getsize(disc.image) // SECTOR, status.run.resume(disc.saved_in), raw.sectors)
         listed = os.path.join(disc.copy, "MISSING.txt")
         _replace_file(listed, text, 0o644)
         return ended("gaps", f"{why}; see '{listed}'", size)
@@ -7983,20 +8005,24 @@ def _known_disc(nimbie: NimbieDevice, status: BatchStatus, disc: RescueDisc) -> 
 
 
 def read_disc(nimbie: NimbieDevice, status: BatchStatus, nr: int, on_load: str, dir_name: str, limit: float,
-              size: int, way: RescueWay | None) -> DiscRead:
+              size: int, way: RescueWay | None, unmounted: str = "") -> DiscRead:
     """Read disc #NR, SIZE bytes, in the closed drive into DIR_NAME: ON_LOAD, ended
     after standing still for LIMIT minutes, and the rescue of WAY when it failed
-    because of the disc. For a saved rescue no first read: it goes on, once the disc
-    is known to be its own."""
+    because of the disc. No first read for a disc that is not mounted (UNMOUNTED says
+    why), as ON_LOAD reads the mounted one, nor for a saved rescue: that goes on,
+    once the disc is known to be its own."""
     disc = None if way is None else RescueDisc(nr, dir_name, status.mount_point, on_load, limit, way.tool, way.limit,
                                                bool(way.saved))
     rc, elapsed = 1, 0.0
     if disc is None or not disc.saved:
-        rc, elapsed = run_command(on_load, status.mount_point, status.disc_nr, status.target_dir, dir_name,
-                                  status=status, limit_min=limit)
-        if rc == 0 or disc is None or not_the_disc(rc, status.target_dir, dir_name, size):
-            return DiscRead(rc, elapsed, "", size, "", "")
-        warn(f"Disc #{nr}: {read_failure(rc, limit, dir_name, size)}; the rescue starts")
+        if not unmounted:
+            rc, elapsed = run_command(on_load, status.mount_point, status.disc_nr, status.target_dir, dir_name,
+                                      status=status, limit_min=limit)
+            if rc == 0 or disc is None or not_the_disc(rc, status.target_dir, dir_name, size):
+                return DiscRead(rc, elapsed, "", size, "", "")
+        elif disc is None:
+            return DiscRead(rc, elapsed, unmounted, size, "", "")
+        warn(f"Disc #{nr}: {unmounted or read_failure(rc, limit, dir_name, size)}; the rescue starts")
     elif dry_run:
         msg(f"  [DRY-RUN] Would compare the disc with '{disc.image}' and go on with the rescue: "
             f"{_format_size(sectors_in(disc.got().missing) * SECTOR)} missing")
@@ -8004,7 +8030,7 @@ def read_disc(nimbie: NimbieDevice, status: BatchStatus, nr: int, on_load: str, 
     elif not _known_disc(nimbie, status, disc):
         return DiscRead(rc, elapsed, "the raw disc cannot be read", size, "", "none")
     done = rescue(nimbie, status, disc)
-    why = "" if done.end == "none" and not disc.saved else done.why   # then the first read's rc says it
+    why = unmounted if done.end == "none" and not disc.saved else done.why   # "": the first read's rc says it
     return DiscRead(0 if done.end == "whole" else rc, elapsed + done.elapsed, why, done.size or size,
                     done.why if done.end == "stopped" else "", done.end)
 
@@ -10225,6 +10251,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
                     pass
                 return
 
+        unmounted = ""   # why the disc in the drive is not mounted: only its rescue can read it then
         if not dry_run:
             if not mounted(mount_point):
                 status.update("waiting for mount")
@@ -10235,8 +10262,10 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
             # a rescue reads the raw disc: it need not be mounted
             if not saved and not wait_for_mount(mount_point, mount_timeout, poll_interval):
                 check_point("180", Place("D"), "during the wait for the mount")
-                stop("076", "the mount", Place("D"), unmounted_evidence(mount_point, mount_timeout))
-            dbg(f"cmd_next: {'the raw disc is enough' if saved else 'disc mounted successfully'}")
+                unmounted = unmounted_evidence(mount_point, mount_timeout)
+                if way is None:
+                    stop("076", "the mount", Place("D"), unmounted)
+            dbg(f"cmd_next: {'the raw disc is enough' if saved or unmounted else 'disc mounted successfully'}")
 
         # Clear DVD title cache for new disc
         _dvd_title_cache.clear()
@@ -10247,7 +10276,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
         msg(f"  Dir name:   {dir_name}")
 
         # Get source size before running command (for result tracking)
-        source_size = 0 if saved else _get_mount_size(mount_point)
+        source_size = 0 if saved or unmounted else _get_mount_size(mount_point)
 
         # An existing target folder stops the run, the disc in the drive; --force reads it again
         force_flag = getattr(args, "force", False)
@@ -10269,7 +10298,7 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
             dbg(f"cmd_next: running on_load command")
             check_point("181", Place("D"), "before the reader")
             read = read_disc(nimbie, status, disc_nr + (effective_offset or 0), on_load, dir_name, limit, source_size,
-                             way)
+                             way, unmounted)
             rc, elapsed, source_size = read.rc, read.elapsed, read.size
             dbg(f"cmd_next: on_load returned rc={rc}, elapsed={elapsed:.1f}s")
 
@@ -10618,6 +10647,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                     msg(f"  Disc #{index_val}: skipped (not read; taken off the tray).")
                     continue
 
+            unmounted = ""   # why the disc in the drive is not mounted: only its rescue can read it then
             if not dry_run:
                 if not mounted(mount_point):
                     status.update("waiting for mount", status.disc_nr)
@@ -10626,7 +10656,9 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
 
                 if not wait_for_mount(mount_point, mount_timeout, poll_interval):
                     check_point("188", Place("D"), "during the wait for the mount")
-                    why = unmounted_evidence(mount_point, mount_timeout)
+                    unmounted = unmounted_evidence(mount_point, mount_timeout)
+                if unmounted and way is None:
+                    why = unmounted
                     failed.append(index_val)
                     if 0 < stop_at <= len(failed):
                         stop("077", "the mount", Place("D"), why + in_a_row(failed))
@@ -10645,7 +10677,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             msg(f"  Dir name:   {dir_name}")
 
             # Get source size for result tracking (index_val already computed at top of loop)
-            source_size = _get_mount_size(mount_point)
+            source_size = 0 if unmounted else _get_mount_size(mount_point)
 
             # An existing target folder stops the run, the disc in the drive; --force reads it again
             force_flag = getattr(args, "force", False)
@@ -10665,7 +10697,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             else:
                 # Run command
                 check_point("191", Place("D"), "before the reader")
-                read = read_disc(nimbie, status, index_val, on_load, dir_name, limit, source_size, way)
+                read = read_disc(nimbie, status, index_val, on_load, dir_name, limit, source_size, way, unmounted)
                 rc, elapsed, source_size = read.rc, read.elapsed, read.size
 
                 # Validate: only a read that succeeded, so it cannot hide a failed one
@@ -22392,6 +22424,18 @@ class TestMountTimeout(unittest.TestCase):
             self.assertTrue(wait_for_mount(os.path.join(s, "mnt"), 60, 1))
         self.assertEqual(self._mounts(), ["diskutil mount /dev/disk4"])
 
+    def test_c_a_disc_that_mounts_while_the_mount_by_hand_hangs_counts(self) -> None:
+        # disc 457, 2026-12-25: `drutil status` hung for 129 s, past the end of the wait, and nobody looked again
+        from unittest import mock
+        s = scratch()
+
+        def hangs() -> bool:
+            time.sleep(100)
+            Path(s, "mounted").write_text(f"{s}/mnt\n")
+            return False
+        with FakeClock(), mock.patch.dict(globals(), _force_mount_optical=hangs):
+            self.assertTrue(wait_for_mount(os.path.join(s, "mnt"), 60, 1))
+
     def test_d_without_media_nothing_is_mounted_by_hand(self) -> None:
         with FakeClock():
             self.assertFalse(wait_for_mount(os.path.join(scratch(), "mnt"), 60, 1))
@@ -23526,9 +23570,9 @@ class TestMissingText(unittest.TestCase):
         sizes = [small] * (count - 1) + [sectors - small * (count - 1)]
         return [Extent(first + 10_000 * i, first + 10_000 * i + n - 1) for i, n in enumerate(sizes)]
 
-    def text(self, *missing: Extent, titles: tuple[Title, ...] = TITLES) -> str:
+    def text(self, *missing: Extent, titles: tuple[Title, ...] = TITLES, shown: int = 0) -> str:
         why = lost_in_all(lost_film(self.FILES, missing, titles), titles, missing, self.SECTORS)
-        return missing_text(43, why, self.FILES, missing, titles, self.SECTORS, self.AGAIN)
+        return missing_text(43, why, self.FILES, missing, titles, self.SECTORS, self.AGAIN, shown or self.SECTORS)
 
     def test_a_rescue_with_41_bad_spots_in_three_films(self) -> None:
         # the numbers of the trial: 2173 sectors in 41 places
@@ -23574,9 +23618,18 @@ the hopper, then:
     def test_sectors_of_no_file_cost_no_film(self) -> None:
         self.assertEqual(lost_film(self.FILES, [Extent(0, 299), Extent(1_296_000, 1_296_954)], self.TITLES), ())
 
+    def test_wiping_is_proposed_for_what_the_drive_shows_alone(self) -> None:
+        behind = Extent(1_200_000, self.SECTORS - 1)
+        both, alone = (self.text(*x, behind, shown=1_200_000) for x in ((Extent(5_000, 5_099),), ()))
+        for text in (both, alone):
+            self.assertIn("\n96955 of them lie behind the end of the disc as the drive shows it:\nwiping does not help "
+                          "there.\n", text)
+        self.assertIn("\nTo go on: wipe the disc ", both)
+        self.assertNotIn("To go on", alone)
+
     def test_with_nothing_missing_wiping_the_disc_is_not_proposed(self) -> None:
         self.assertEqual(missing_text(43, "the reader exited 139 on the image", self.FILES, (), self.TITLES,
-                                      self.SECTORS, self.AGAIN),
+                                      self.SECTORS, self.AGAIN, self.SECTORS),
                          "Disc #43: the reader exited 139 on the image\n\n"
                          "0 of 1296955 sectors missing (0 B of 2.5 GB).\n")
 
@@ -23677,6 +23730,20 @@ class TestRawDisc(_EjectRun):
         said = e.exception.stop.line()
         self.assertIn("stopped at drutil status: #44 in the closed drive", said)
         self.assertIn("timed out after 30.0 seconds", said)
+
+    def test_the_length_is_asked_again_while_the_disk_service_hangs(self) -> None:
+        # 2026-12-25 19:15: every `diskutil` hung for minutes while a network backup stood still
+        from unittest import mock
+        real, hung = run_tool, [0]
+
+        def hangs(name: str, *args: str, **kw: Any) -> subprocess.CompletedProcess[str]:
+            if name == "diskutil" and args[0] == "info" and hung[0] < 3:
+                hung[0] += 1
+                raise subprocess.TimeoutExpired([name, *args], 30.0)
+            return real(name, *args, **kw)
+        with mock.patch.dict(globals(), run_tool=hangs):
+            found, out = self.raw(self.shown("/dev/disk4"))
+        self.assertEqual((found, hung), (RawDisc(f"{scratch()}/rdisk4", 4194304), [3]), out)
 
     def test_a_disc_just_loaded_is_waited_for_and_its_tray_stays_shut(self) -> None:
         # 206 loads: macOS mounted the disc 6 s on average after the 5 s a load waits, 30 s at most
@@ -24638,6 +24705,46 @@ class TestRescueRun(_DamagedDisc):
         for x in self.files:   # the disc was still mounted
             self.assertEqual(os.stat(f"{self.folder}/mnt/VIDEO_TS/{x.name}").st_mtime, 1_000_000_000)
         self.assertNotIn("is not mounted", out)
+
+    def test_a_disc_that_does_not_mount_is_rescued_from_the_raw_disc(self) -> None:
+        # disc 457, 2026-12-25 19:12: not mounted within 120 s, and it was dropped without a try though `dvd_rescue` was set
+        for verb in ("batch", "next"):
+            for faults, end in (({}, "front 42"), ({"bad": [(300, 329)]}, "below 42" if verb == "batch" else None)):
+                with self.subTest(verb=verb, faults=faults):
+                    self.setUp()
+                    said = f"the disc did not mount at {self.s}/mnt within 1 s"
+                    rc, out = self.go(verb, "readdvd", "--offset", "41", hopper=[faults], mounts=False)
+                    self.assertEqual((rc, self.drops), (0 if end else 1, [end] if end else []), out)
+                    self.assertIn(f"WARNING: Disc #42: {said}; the rescue starts\n", out)
+                    self.assertEqual(self.names(), ["042 - DVD"] if not faults else ["042 - DVD.RESCUE"])
+                    if not faults:
+                        self.is_whole(f"{self.s}/out/042 - DVD", "mnt")
+                        self.assertIn("  Disc #42 is not mounted: its files keep the times of the copy\n", out)
+                    self.assertEqual(len(Path(self.s, "reads").read_text().splitlines()), 1)   # the image alone
+        with self.subTest("the drive shows no disc either"):
+            self.setUp()
+            said = f"the disc did not mount at {self.s}/mnt within 1 s"
+
+            def none(*_a: object) -> None:
+                return None
+            rc, out = self.go("batch", "--offset", "41", "readdvd", hopper=[{}], mounts=False, raw_disc=none)
+            self.assertEqual((rc, self.drops, self.names()), (0, ["below 42"], []), out)
+            self.assertIn(f"WARNING: Disc #42 cannot be read: {said}\n", out)
+
+    def test_a_film_behind_the_end_the_drive_shows_is_named(self) -> None:
+        # disc 435, 2026-12-25 19:07: macOS ended the disc behind its third film, its list of files names a fourth; every
+        # sector shown was read, and MISSING.txt said "0 of 1240064 sectors missing"
+        end = self.first("VTS_02_0.IFO")
+        Path(self.s, "plist").write_text(TestRawDisc.plist(f"<integer>{end * SECTOR}</integer>"))
+        rc, out = self.go("batch", "--offset", "41", "readdvd", hopper=[self.ONCE])
+        self.assertEqual((rc, self.drops), (0, ["below 42"]), out)
+        self.assertIn("WARNING: Disc #42: VTS_02_0.IFO, VTS_02_1.VOB and VTS_02_0.BUP lie behind the end of the disc as "
+                      "the drive shows it: not read\n", out)
+        text = Path(self.s, "out", "042 - DVD.RESCUE", "copy", "MISSING.txt").read_text()
+        hidden = max(x.first + x.sectors for x in self.files) - end
+        self.assertIn(f"\n{hidden} of {end + hidden} sectors missing (", text)
+        self.assertTrue(text.endswith(f"\n{hidden} of them lie behind the end of the disc as the drive shows it:\n"
+                                      "wiping does not help there.\n"), text)
 
     def test_b_a_batch_drops_the_disc_that_still_lacks_something(self) -> None:
         last = self.first("VTS_02_1.VOB") + self.FILM - 1
