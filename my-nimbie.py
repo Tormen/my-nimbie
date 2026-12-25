@@ -11473,6 +11473,58 @@ def to_encode(rows: Iterable[Row], there: Collection[str], force: bool) -> Selec
     return Selection(tuple(take), tuple(encoded), tuple(held))
 
 
+# Why an encoded film stays where it is: the lines of README's table, in its order
+_Stays = Literal["another copy", "omit", "unreadable", "another file", "day proposed", "several episodes", "no number",
+                 "no next number"]
+
+
+@dataclasses.dataclass(frozen=True)
+class ImportSelection:
+    """Encoded films, each with its recording, by what an import does with
+    them: TAKE, those it places, and those HELD where they are, each with the
+    reason."""
+    take: tuple[tuple[Row, Path], ...]
+    held: tuple[tuple[Row, Path, _Stays], ...]
+
+
+def to_import(rows: Iterable[Row], films: Collection[Path], tagged: Mapping[str, tuple[HeldFile, ...]],
+              reply: SeriesReply, force: bool) -> ImportSelection:
+    """What to do with each of the encoded FILMS of ROWS, a show's: it is held
+    for the first reason that fits, else taken. TAGGED are the files of all
+    shows by the recording in their names; one counts also when it is gone, as
+    a sorter may have moved it since. REPLY is what the lookup says of the show.
+    FORCE takes a recording without a number too, not one whose day a person has
+    to say. That the library has the day from another file holds nothing: this
+    one was encoded all the same."""
+    days = {entry.day for entry in reply.guide if entry.day is not None}
+    take: list[tuple[Row, Path]] = []
+    held: list[tuple[Row, Path, _Stays]] = []
+    for row in rows:
+        its = [film for film in films if f"[{row.recording}]" in film.name and film.suffix in _FILM_SUFFIXES]
+        for film in its:
+            if film.stem != _encoded_name(row):
+                held.append((row, film, "another copy"))
+            elif row.omit:
+                held.append((row, film, "omit"))
+            elif row.unreadable:
+                held.append((row, film, "unreadable"))
+            elif len(its) > 1 or tagged.get(row.recording):
+                held.append((row, film, "another file"))
+            elif row.episodes:
+                take.append((row, film))
+            elif row.proposed is not None:
+                held.append((row, film, "day proposed"))
+            elif row.day in days:   # else its number would be known
+                held.append((row, film, "several episodes"))
+            elif not force:
+                held.append((row, film, "no number"))
+            elif not reply.next:
+                held.append((row, film, "no next number"))
+            else:
+                take.append((row, film))
+    return ImportSelection(tuple(take), tuple(held))
+
+
 def _held_by(row: Row, force: bool) -> str:
     """Why ROW is not to be encoded; "" when it is. FORCE lets those pass that
     the library has, or may have while it could not be asked."""
@@ -26801,6 +26853,78 @@ class TestToEncode(unittest.TestCase):
         got = to_encode(iter(rows), {"[D-243.3] 3f9a21.mkv"}, force=False)
         self.assertEqual(got, Selection((rows[0], rows[4]), (rows[2],),
                                         ((rows[1], "you said omit"), (rows[3], "you said omit"))))
+
+
+class TestToImport(unittest.TestCase):
+    """to_import: which encoded films are placed, and the first reason of each that is not."""
+
+    ROW: Final = TestWriteLists.ROW
+    DAY: Final = datetime.date(2017, 2, 6)
+    OPEN: Final = dataclasses.replace(ROW, day=None, episodes=(), folge=())
+    REPLY: Final = SeriesReply("", "complete", Path("/library/quiz"), (Entry(DAY, "S18E43", ""), Entry(None, "S18E44", "")),
+                               next="S19E01")
+    FILM: Final = "[D-243.2] 3f9a21.mkv"
+
+    def of(self, row: Row, *names: str, tagged: Sequence[str] = (), force: bool = False,
+           reply: SeriesReply = REPLY) -> dict[str, str]:
+        """What becomes of the films NAMES, "taken" or the reason, while the files TAGGED are in the library."""
+        got = to_import([row], tuple(Path("/encoded", name) for name in names),
+                        _files_named([HeldFile(path, (), ()) for path in tagged], "D-{{disc}}.{{title}}"), reply, force)
+        self.assertEqual([its[0] for its in (*got.take, *got.held)], [row] * len(names))
+        return {**{film.name: "taken" for _, film in got.take}, **{film.name: why for _, film, why in got.held}}
+
+    def test_each_reason_holds_a_film_and_force_takes_what_has_no_number(self) -> None:
+        for row, change, reason, forced in (
+                (self.ROW, {}, "taken", ""), (self.ROW, {"omit": True}, "omit", ""),
+                (self.ROW, {"unreadable": "2027-01-01 is yet to come"}, "unreadable", ""),
+                (self.ROW, {"library": (HeldFile("/library/quiz/S18E41.mkv", (), ("S18E41",)),)}, "taken", ""),
+                (self.ROW, {"video_ts": None}, "taken", ""),
+                (self.OPEN, {"proposed": self.DAY}, "day proposed", ""), (self.OPEN, {"day": self.DAY}, "several episodes", ""),
+                (self.OPEN, {}, "no number", "taken"),
+                (self.OPEN, {"day": datetime.date(2017, 2, 7)}, "no number", "taken")):   # a day the guide lacks
+            row = dataclasses.replace(row, **cast("dict[str, Any]", change))
+            with self.subTest(change=change, day=row.day):
+                self.assertEqual((self.of(row, self.FILM), self.of(row, self.FILM, force=True)),
+                                 ({self.FILM: reason}, {self.FILM: forced or reason}))
+
+    def test_without_a_next_number_force_places_only_what_has_its_own(self) -> None:
+        reply = dataclasses.replace(self.REPLY, next="", no_next="the list ends in 2016")
+        self.assertEqual(self.of(self.OPEN, self.FILM, reply=reply, force=True), {self.FILM: "no next number"})
+        self.assertEqual(self.of(self.ROW, self.FILM, reply=reply, force=True), {self.FILM: "taken"})
+
+    def test_another_file_with_its_tag_holds_it_wherever_that_lies(self) -> None:
+        for path in ("/library/quiz/s18/S18E41 - [D-243.2].mkv", "/library/quiz/,new/S18E41 - [D-243.2].mkv",
+                     "/library/cooking/S01E01 - [D-243.2].avi", "/gone/[D-243.2].mkv"):   # none of them is there
+            with self.subTest(path=path):
+                self.assertEqual(self.of(self.ROW, self.FILM, tagged=[path]), {self.FILM: "another file"})
+                self.assertEqual(self.of(self.OPEN, self.FILM, tagged=[path], force=True), {self.FILM: "another file"})
+        self.assertEqual(self.of(self.ROW, self.FILM, tagged=["/library/[D-243.1].mkv"]), {self.FILM: "taken"})
+        other = "[D-243.2] 3f9a21.mp4"
+        self.assertEqual(self.of(self.ROW, self.FILM, other), dict.fromkeys((self.FILM, other), "another file"))
+
+    def test_a_disc_read_again_and_encoded_again_leaves_both_films(self) -> None:
+        old = "[D-243.2] 81c0de.mkv"
+        self.assertEqual(self.of(self.ROW, old, self.FILM), {old: "another copy", self.FILM: "another file"})
+        self.assertEqual(self.of(self.ROW, old), {old: "another copy"})
+
+    def test_of_two_reasons_the_first_is_said(self) -> None:
+        changes: tuple[dict[str, Any], ...] = ({"reference": "81c0de"}, {"omit": True}, {"unreadable": "why"},
+                                               {"library": ()}, {"proposed": self.DAY}, {"day": self.DAY}, {})
+        reasons = ("another copy", "omit", "unreadable", "another file", "day proposed", "several episodes", "no number")
+        for i, first in enumerate(changes):
+            for j in range(i + 1, len(changes)):
+                with self.subTest(first=reasons[i], second=reasons[j]):
+                    row = dataclasses.replace(self.OPEN, **{**first, **changes[j]})
+                    self.assertEqual(self.of(row, self.FILM, tagged=["/l/[D-243.2].mkv"] if 3 in (i, j) else ()),
+                                     {self.FILM: reasons[i]})
+
+    def test_two_recordings_of_one_episode_are_both_taken_and_other_files_not_touched(self) -> None:
+        rows = [self.ROW, dataclasses.replace(self.ROW, recording="D-250.1", disc=250, title=1)]
+        films = tuple(Path("/encoded", name) for name in (
+            "[D-250.1] 3f9a21.mkv", self.FILM, "[D-243.2] 3f9a21.log", "[D-243.2] 3f9a21.mkv.UNFINISHED",
+            "[D-243.1] 3f9a21.mkv", "holiday.mkv"))
+        self.assertEqual(to_import(iter(rows), films, {}, self.REPLY, force=False),
+                         ImportSelection(((rows[0], films[1]), (rows[1], films[0])), ()))
 
 
 class TestFilmName(unittest.TestCase):
