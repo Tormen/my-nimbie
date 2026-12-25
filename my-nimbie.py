@@ -11556,6 +11556,28 @@ def _drop_parts(folder: Path, form: str) -> None:
                 _say(f"{folder / name} is left of a killed import and cannot be removed: {e.strerror}")
 
 
+def _copy_film(whole: IO[bytes], copy: IO[bytes], size: int) -> None:
+    """Copy WHOLE, a film of SIZE bytes, to COPY; a terminal shows how far it is.
+    Each block is on its disk before the next one is read: a disk in the network
+    takes them all at once and sends them for minutes afterwards, in which nothing
+    could be shown and no Ctrl-C would end it."""
+    since = shown = time.time()
+    done, line = 0, ""
+    try:
+        while block := whole.read(1 << 23):
+            copy.write(block)
+            copy.flush()
+            os.fsync(copy.fileno())
+            done += len(block)
+            if time.time() - shown >= 1 and sys.stdout.isatty():
+                shown = time.time()
+                line = f"  Progress: {_progress_text(done, size, since)}".ljust(len(line))
+                print(f"\r{line}", end="", flush=True)
+    finally:
+        if line:
+            print(f"\r{' ' * len(line)}\r", end="", flush=True)
+
+
 def place(film: Path, folder: Path, name: str) -> str:
     """Move FILM, an encoder's, into FOLDER as NAME. "" when that is done; what
     could not be cleaned up behind it, in words, the film then being in both
@@ -11580,9 +11602,7 @@ def place(film: Path, folder: Path, name: str) -> str:
     part, before = folder / _part_of(film), film.stat()
     try:
         with open(film, "rb") as whole, open(part, "wb") as copy:
-            shutil.copyfileobj(whole, copy, 1 << 23)   # not copyfile: a Ctrl-C would wait for its end
-            copy.flush()
-            os.fsync(copy.fileno())
+            _copy_film(whole, copy, before.st_size)
         now, size = film.stat(), part.stat().st_size
         if (now.st_size, now.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
             raise OSError(errno.EBUSY, "it was written anew while it was copied", str(film))
@@ -27369,12 +27389,12 @@ class TestPlace(unittest.TestCase):
             self.one_disk()
 
     def test_a_name_taken_while_the_film_is_copied_is_not_overwritten(self) -> None:
-        real = shutil.copyfileobj
+        real = _copy_film
 
-        def copy(whole: Any, copy: Any, length: int) -> None:
-            real(whole, copy, length)
+        def copy(whole: Any, copy: Any, size: int) -> None:
+            real(whole, copy, size)
             (self.new / self.NAME).write_text("another film")
-        self.patch(shutil, "copyfileobj", copy)
+        self.patch(sys.modules[__name__], "_copy_film", copy)
         self.refused(errno.EEXIST)
         self.assertEqual(((self.new / self.NAME).read_text(), self.there()), ("another film", [self.NAME]))
 
@@ -27394,19 +27414,19 @@ class TestPlace(unittest.TestCase):
         self.assertEqual((self.new / self.NAME).read_text(), "another film")
 
     def test_what_ends_a_copy_leaves_the_film_and_no_part(self) -> None:
-        def full(whole: Any, copy: Any, _length: int) -> None:
+        def full(whole: Any, copy: Any, _size: int) -> None:
             copy.write(whole.read(1000))
             raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
 
-        def cut_short(whole: Any, copy: Any, _length: int) -> None:
+        def cut_short(whole: Any, copy: Any, _size: int) -> None:
             copy.write(whole.read(1000))
 
-        def written_anew(whole: Any, copy: Any, _length: int) -> None:
+        def written_anew(whole: Any, copy: Any, _size: int) -> None:
             copy.write(whole.read())
             self.film.write_bytes(b"MORE" * 1000)   # as long as before
             os.utime(self.film, ns=(0, self.film.stat().st_mtime_ns + 1))
 
-        def grown(whole: Any, copy: Any, _length: int) -> None:
+        def grown(whole: Any, copy: Any, _size: int) -> None:
             time_before = self.film.stat().st_mtime_ns
             copy.write(whole.read())
             self.film.write_bytes(b"film" * 1001)
@@ -27415,17 +27435,17 @@ class TestPlace(unittest.TestCase):
         def full_at_the_sync(_fd: int) -> None:
             raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
         for whose, name, stand_in, code, why in (
-                (shutil, "copyfileobj", full, errno.ENOSPC, "No space left on device"),
+                (sys.modules[__name__], "_copy_film", full, errno.ENOSPC, "No space left on device"),
                 (os, "fsync", full_at_the_sync, errno.ENOSPC, "No space left on device"),
-                (shutil, "copyfileobj", cut_short, errno.EIO, "only 1000 of its 4000 bytes arrived"),
-                (shutil, "copyfileobj", written_anew, errno.EBUSY, "it was written anew while it was copied"),
-                (shutil, "copyfileobj", grown, errno.EBUSY, "it was written anew while it was copied")):
+                (sys.modules[__name__], "_copy_film", cut_short, errno.EIO, "only 1000 of its 4000 bytes arrived"),
+                (sys.modules[__name__], "_copy_film", written_anew, errno.EBUSY, "it was written anew while it was copied"),
+                (sys.modules[__name__], "_copy_film", grown, errno.EBUSY, "it was written anew while it was copied")):
             with self.subTest(what=stand_in.__name__), self.mock.patch.object(whose, name, stand_in):
                 with self.assertRaises(OSError) as got:
                     self.place()
                 self.assertEqual((got.exception.errno, got.exception.strerror), (code, why))
                 self.assertEqual((self.there(), self.film.exists(), os.listdir(self.bin)), ([], True, []))
-        with self.mock.patch.object(shutil, "copyfileobj", self.mock.Mock(side_effect=KeyboardInterrupt)):
+        with self.mock.patch.object(sys.modules[__name__], "_copy_film", self.mock.Mock(side_effect=KeyboardInterrupt)):
             self.assertRaises(KeyboardInterrupt, self.place)
         self.assertEqual((self.there(), self.film.exists()), ([], True))
 
@@ -27444,11 +27464,11 @@ class TestPlace(unittest.TestCase):
         self.refused(errno.ENOENT)
 
     def test_a_kill_leaves_a_part_that_the_next_run_removes(self) -> None:
-        def half(whole: Any, copy: Any, _length: int) -> None:
+        def half(whole: Any, copy: Any, _size: int) -> None:
             copy.write(whole.read(1000))
             copy.flush()
             die()
-        for name, whose, stand_in in (("copyfileobj", shutil, half), ("fsync", os, die)):
+        for name, whose, stand_in in (("_copy_film", sys.modules[__name__], half), ("fsync", os, die)):
             with self.subTest(at=name):
                 with self.mock.patch.object(whose, name, stand_in):
                     self.assertEqual(killed(self.place), signal.SIGKILL)
@@ -27466,6 +27486,34 @@ class TestPlace(unittest.TestCase):
         whole = self.film.read_bytes()
         self.assertEqual(self.place(), "")
         self.assertEqual(((self.new / self.NAME).read_bytes(), self.there()), (whole, [self.NAME]))
+
+    def test_a_terminal_shows_how_far_a_long_copy_is_and_nothing_else_does(self) -> None:
+        """2026-12-25: a library's disk behind a VPN took 32 MB in 0.00 s and had them 13 s later, 1 GB in 7 minutes."""
+        class Terminal(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+        with open(self.film, "wb") as film:
+            film.truncate(3 << 23)
+        real, clock, arrived = os.fsync, [1000.0], list[int]()
+
+        def fsync(fd: int) -> None:
+            real(fd)
+            arrived.append(os.fstat(fd).st_size >> 20)
+            clock[0] += 65.0
+        for out, shown in ((Terminal(), ["  Progress:  33.3%  8.0 MB / 24.0 MB  [1m 05s]",
+                                         "  Progress:  66.7%  16.0 MB / 24.0 MB  [2m 10s]",
+                                         "  Progress: 100.0%  24.0 MB / 24.0 MB  [3m 15s]"]), (io.StringIO(), [])):
+            with self.subTest(terminal=out.isatty()), open(self.film, "rb") as whole, open(self.new / "x", "wb") as copy:
+                arrived.clear()
+                clock[0] = 1000.0
+                with (self.mock.patch.object(os, "fsync", fsync), self.mock.patch.object(time, "time", lambda: clock[0]),
+                      contextlib.redirect_stdout(out)):
+                    _copy_film(whole, copy, 3 << 23)
+                self.assertEqual(arrived, [8, 16, 24])   # each block is there before the next one goes
+                drawn = out.getvalue().split("\r")
+                self.assertEqual([line.rstrip() for line in drawn if line.strip()], shown)
+                if shown:   # blanks over all of the last line, and the cursor back in front
+                    self.assertEqual(drawn[-2:], [" " * len(drawn[-3]), ""])
 
 
 class TestFilmName(unittest.TestCase):
@@ -28825,11 +28873,11 @@ exec sleep 30
             if str(new).endswith(name):
                 die()
 
-        def half(whole: Any, copy: Any, _length: int) -> None:
+        def half(whole: Any, copy: Any, _size: int) -> None:
             copy.write(whole.read(3))
             copy.flush()
             die()
-        for at, whose, function, stand_in in (("while copying", shutil, "copyfileobj", half),
+        for at, whose, function, stand_in in (("while copying", sys.modules[__name__], "_copy_film", half),
                                               ("after the copy", os, "fsync", die),
                                               ("after the rename", os, "rename", renamed)):
             for sorted_since in (False, True) if stand_in is renamed else (False,):

@@ -365,6 +365,7 @@ place	TestPlace.test_a_folder_that_is_not_there_takes_nothing
 place	TestPlace.test_what_ends_a_copy_leaves_the_film_and_no_part	a full disk, a film written anew while it is copied, a short copy, a Ctrl-C
 place	TestPlace.test_what_fails_behind_it_is_said_and_the_film_stays_too	a folder that cannot be synced, a trash that fails
 place	TestPlace.test_a_part_that_is_still_there_is_written_over	
+_copy_film	TestPlace.test_a_terminal_shows_how_far_a_long_copy_is_and_nothing_else_does	a library's disk behind a VPN: 32 MB written in 0.00 s, there 13 s later
 _drop_parts	TestPlace.test_a_kill_leaves_a_part_that_the_next_run_removes	
 _import	TestCatalogImport.test_the_import_and_one_that_ends_the_wait	three films, one without a number, then -F
 cmd_catalog	TestCatalogImport.test_the_import_and_one_that_ends_the_wait	

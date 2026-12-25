@@ -571,11 +571,15 @@ show, as it always does. Then it says where each film is: `arrived`, `still wait
 folder, `nowhere`, or `not known` while the library cannot be asked. Whether Plex shows it
 already is said by the sort command.
 
-Nothing is overwritten, and nothing is put away for you: where a name is taken, or another
-file has a film's tag, the encoded film stays in its folder, all of them are named, and you
-choose. What waits is sorted all the same. After a stop run the command again, before you
-change an answer. Where the stop left a film in both places, it says so: put one into the
-Trash.
+To another disk a film is copied, which can take many minutes; a terminal shows how far it
+is. The one in the encoder's folder then goes into the Trash, where it takes room until you
+empty it.
+
+Nothing is overwritten, and no other film is put away for you: where a name is taken, or
+another file has a film's tag, the encoded film stays in its folder, all of them are named,
+and you choose. What waits is sorted all the same. After a stop run the command again,
+before you change an answer. Where the stop left a film in both places, it says so: put one
+into the Trash.
 
 The name in brackets is how a film is found again: keep it when you rename one. A film that
 waits is yours: write its number at the start of its name and run the command again. A film
