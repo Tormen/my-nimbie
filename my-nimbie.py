@@ -25108,12 +25108,8 @@ class TestExistingTarget(unittest.TestCase):
 
     @staticmethod
     def _folder(nr: int) -> str:
-        """#NR's target folder for the flavor readdvd, with a file in it."""
-        import contextlib, io
-        s = scratch()
-        with contextlib.redirect_stdout(io.StringIO()):
-            cfg = load_config(os.path.join(s, "conf"))
-        d = os.path.join(s, "out", build_dir_name(cfg, 1, os.path.join(s, "mnt"), "readdvd", {"idx_offset": nr - 1}))
+        """#NR's target folder, with a file in it: the `existing` case mounts a disc without a VIDEO_TS."""
+        d = os.path.join(scratch(), "out", f"{nr:03d} - CD")
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "x"), "w") as f:
             f.write("x\n")
