@@ -212,7 +212,6 @@ See also the vendor's [Operation manual](#operation-manual-the-vendors).
 | `empty [below]` | Once you emptied the front bin (plain `empty`) or the space below the Nimbie (`empty below`), with or without a batch running: sets its count to 0, prints old/new count and next pause, and resumes a batch paused for that full bin |
 | `cancel` | Cancel a running batch/next (sends SIGINT to the process) |
 | `reset` | Show the device state; bootloader recovery; `--check-gripper`, the marker's last exit |
-| `camera [--seconds N] [-- <command>]` | Film the Nimbie: a still, N seconds, or a command while it runs (see [Filming the Nimbie](#filming-the-nimbie)) |
 | `catalog` | List the recordings on the finished DVD copies, one list for each show, give them to an encoder, and bring its films into the library (see [Naming Recordings with `catalog`](#naming-recordings-with-catalog)) |
 
 ### Global Options
@@ -332,6 +331,7 @@ a path it is printed to stdout)
     #                           # the disc still gives with GNU
     #                           # ddrescue; empty: no rescue
     dvd_rescue =
+    film =                               # films every movement (see "Filming the Nimbie")
     # on_load_DEFAULT = ripdvd          # synonym for an existing flavor
     on_validate =                        # optional validation command
     get_episode_infos =                  # `catalog`'s lookup, e.g. my-plex --get-episode-infos {{series}}
@@ -386,16 +386,6 @@ Available variables in commands (`$VAR` or `${VAR}` syntax):
     mount_timeout = 60          # seconds to wait for disc to mount
     poll_interval = 2           # seconds between mount-point polls
     # result_file = $DATA_BASE_DIR/<user>/my-nimbie/result   (unset: that path)
-```
-
-**`[camera]`** -- what `camera` films with (devices by name prefix, plus capture mode):
-
-```ini
-[camera]
-    video_device = USB Camera                  # e.g. "OBSBOT Tiny 3 StreamCamera"
-    audio_device = Unknown USB Audio Device    # its microphone; empty: no sound
-    video_size = 1600x1200                     # e.g. 1920x1080 for OBSBOT Tiny 3; empty: avfoundation default
-    framerate = 5                              # e.g. 30 for OBSBOT Tiny 3; empty: avfoundation default
 ```
 
 **`[catalog]`** and **`[series]`** -- what `catalog` lists, and the shows it knows (see
@@ -890,67 +880,40 @@ lines around it for the condition.
 
 ## Filming the Nimbie
 
-`camera` films the machine with the Mac's USB camera and its microphone. It moves
-nothing and opens no USB, so it can film any other verb:
+`[commands] film` names a command that films while another one runs, e.g.
+[my-camera](https://github.com/Tormen/my-camera):
 
-| Call | Makes |
-|------|-------|
-| `my-nimbie camera` | a still, `<base>.jpg` (2 s in: lets exposure and autofocus settle) |
-| `my-nimbie camera --seconds N` | a film of N seconds, `<base>.mp4` |
-| `my-nimbie camera -- <command> [<arg>...]` | a film of the command, run on this terminal and ended 2 s after it; exits with the command's rc |
-
-`<base>` is `$DATA_BASE_DIR/<user>/my-nimbie/films/<YYYY-MM-DD>/<HHMMSS>` (`-2`, `-3`
-for a second film in the same second). A film's `<base>.times` gives its first
-frame's time to the millisecond, how that was found, the command, and when the
-command ran, in seconds of the film:
-
-```
-`my-nimbie load` ran from +1.9 s to +14.2 s of the film, rc 0
+```ini
+[commands]
+    film = my-camera film nimbie hopper --     # empty: nothing is filmed
 ```
 
-Beside it: `.log` (ffmpeg's output), `.devices` (the devices ffmpeg listed), `.job`
-(the script the app ran) and `.open` (the output of `open`).
+my-nimbie puts it in front of every movement of the mechanism (a load, an eject, a reject, the
+tray, the ACCEPT of `reset --check-gripper`), in a batch too: one film per movement, begun before
+it and ended after it. The reading of a disc is not filmed. Any command works that runs the
+command given behind it, as `time` or `nice` do.
 
-**Why an app:** macOS gives the camera and the microphone only to an app that
-declares them (`NSCameraUsageDescription`, `NSMicrophoneUsageDescription`) and that
-LaunchServices started. An ffmpeg started from a shell opens the camera, gets no
-frame and hangs, deaf to SIGTERM (2026-12-18, on the Mac with the camera). So `camera` writes
-`$DATA_BASE_DIR/<user>/my-nimbie/NimbieCam.app` (an Info.plist and a dash executable
-that runs the job it is given), signs it ad hoc (`codesign -s - --force --deep`) and
-starts it with `open -n -W <app> --args <job>`. It rebuilds the app and signs it again
-whenever one of its files differs or `codesign -v` fails, and says so. The first film
-of a new or rebuilt app asks on the Mac's screen to allow the camera and the
-microphone, so run that one at the Mac or over Screen Sharing.
+```
+$ my-nimbie load
+Loading next disc...
+  film: nimbie: pan 30 tilt -10 (preset 1 hopper) [read back: 30, -10; 0.4 s]
+  film: nimbie: /var/db/me/my-camera/films/2026-12-22/140210-nimbie.mp4 (18.2 MB, ...)
+  Disc loaded and mounted.
+```
 
-**Devices by name:** avfoundation numbers the devices as they appear, and the FaceTime
-camera's index swaps with the USB camera's. So the job lists the devices on every run
-and takes the first whose name starts with `[camera] video_device` and `audio_device`.
-The Logitech 046D:0991 shows up as `USB Camera VID:1133 PID:2449`, and its microphone
-as `Unknown USB Audio Device`; the OBSBOT Tiny 3 shows up as `OBSBOT Tiny 3 StreamCamera`.
-An empty `audio_device` films without sound. A name not found or an unsupported mode ends
-the run with ERROR 208, quoting ffmpeg's own reason line (so a long list of supported modes
-in `.log` never hides it).
+- **A film never stops a movement.** One that cannot be made, or has not begun within 30 s, is a
+  WARNING with the command's own reason, and the disc is loaded:
 
-**The recipe:** capture mode comes from `[camera] video_size` and `framerate` (defaults
-`1600x1200` and `5` for the Logitech; e.g. `1920x1080` and `30` for the OBSBOT Tiny 3;
-leave either empty to omit the flag), `uyvy422`, H.264 (`ultrafast`, CRF 20) and AAC at
-96 kb/s. Stills skip the first 2 s (`-ss 2 -frames:v 1`) so auto-exposure and autofocus
-settle at any framerate. vid-run6
-(2026-12-20 01:58, 200 s, `,archive/hardware-runs-2026-12-20.local/camera/vid-run6.log`)
-gave 999 frames at 1600x1200 5 fps and kept the 16 kHz sound without
-`-use_wallclock_as_timestamps`.
+  ```
+  WARNING: this load is not filmed [film rc 1]:
+    ERROR 012 [1]: nimbie: no camera whose name starts with "USB Camera"
+  ```
 
-**Timing:** ffmpeg's log names its input's `start:` in seconds of host uptime. That is
-the earliest stream's start; in vid-run6 the sound's, 0.07 s before the first video
-frame. `camera` turns it into wall-clock time through `CLOCK_UPTIME_RAW`. That
-avfoundation stamps frames with `mach_absolute_time` is an inference, so `camera` warns
-when the time it gets does not fall between NimbieCam's start and now.
-
-**Ending:** `camera` creates `<base>.stop` 2 s after the command ends. The job then sends
-ffmpeg a TERM, which finishes the file (ffmpeg's rc is then 255, printed as
-`ffmpeg [255]`), and kills it, with a log line, if it is still running 10 s later. The
-job also ends the film when the `my-nimbie` that started it has gone. A Ctrl-C during
-the command goes to the command, and the film ends after the command does.
+- **It ends with the movement**, also when that stops with an error or my-nimbie is killed: the
+  command that is filmed only waits for my-nimbie. A question asked within a movement, such as the
+  one at a disc that hangs, is filmed until it is answered.
+- **It costs time:** a movement waits until its film has begun, and my-nimbie until it has ended
+  (at most 60 s).
 
 ---
 
@@ -1542,7 +1505,7 @@ with its epoch. The device stayed on USB and ERROR never lit.
 - **Camera sync at 960x720, 15 fps:** avfoundation stamps the first frame 0.067 s and
   the rest with the host clock, so ffmpeg drops the sound unless
   `-use_wallclock_as_timestamps 1` and `-r 15` are given. At 1600x1200 and 5 fps the
-  sound stays without them: [Filming the Nimbie](#filming-the-nimbie), vid-run6.
+  sound stays without them (`,archive/hardware-runs-2026-12-20.local/camera/vid-run6.log`).
 
 #### 2026-12-19 00:48 to 00:58  #FROM:5 filmed runs with one unread disc (hopper, then tray, gripper, accept bin)
 

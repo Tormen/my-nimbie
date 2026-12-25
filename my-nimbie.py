@@ -536,12 +536,14 @@ import datetime
 import difflib
 import errno
 import fcntl
+import functools
 import grp
 import hashlib
 import io
 import json
 import math
 import pwd
+import queue
 import select
 import shlex
 import shutil
@@ -602,7 +604,6 @@ _my-nimbie() {
         'cancel:Cancel running batch/next (sends SIGINT to the process)'
         'reset:Show the device state; bootloader recovery'
         'monitor:Start real-time status monitor (USB state + hardware polling)'
-        'camera:Film the Nimbie: a still, --seconds N, or -- <command> while it runs'
         'catalog:List the recordings on the finished DVD copies, one list for each show'
         'probe:Send one read-only packet (--raw <hex>)'
     )
@@ -698,10 +699,6 @@ _my-nimbie() {
                 status)
                     _arguments -s : \
                         '(-V --verbose)'{-V,--verbose}'[Verbose output]'
-                    ;;
-                camera)
-                    _arguments -s : \
-                        '--seconds[Film N seconds instead of one still]:seconds:'
                     ;;
                 catalog)
                     # the form typed, its show behind it, then recordings; what there is, the tool says itself
@@ -947,6 +944,7 @@ DEFAULT_CONFIG = {
         "get_episode_infos": "",
         "encode": "",
         "sort_episodes": "",
+        "film": "",
     },
     "target_dirs": {
         "default":     "",
@@ -973,14 +971,6 @@ DEFAULT_CONFIG = {
         "mount_timeout":   "60",
         "poll_interval":   "2",
         # result_file, status_json, log_file: unset means the state paths, set_state_paths()
-    },
-    "camera": {
-        # the avfoundation device whose name STARTS WITH the value; empty audio: no sound
-        "video_device": "USB Camera",
-        "audio_device": "Unknown USB Audio Device",
-        # capture mode (empty: omit flag and let avfoundation pick)
-        "video_size": "1600x1200",
-        "framerate": "5",
     },
     "catalog": {
         "min_minutes": "2",
@@ -3946,6 +3936,11 @@ def generate_example_config():
     #                           # ddrescue; empty: no rescue
     dvd_rescue =
 
+    # Films every movement of the mechanism: a load, an eject, a reject, the tray. It is a
+    # command that runs the command given behind it and films meanwhile (README, "Filming the
+    # Nimbie"). A film that cannot be made is a WARNING, and the movement goes on.
+    film =                      # default: (empty), nothing is filmed
+
     # Optional: set a default for "batch" without a flavor.
     # Can be a full command or a flavor name (synonym):
     # on_load_DEFAULT = ripdvd
@@ -4078,18 +4073,6 @@ def generate_example_config():
     # Log file for -L / --log (tee of all stdout+stderr including subprocess output)
     # Auto-enabled with -D / -DD.  Watch with: tail -f <log_file>
     # log_file = """ + LOG_FILE_HELP + """
-
-[camera]
-    # `my-nimbie camera` films with the avfoundation devices whose names START WITH these
-    # (ffmpeg's index changes between runs; the name does not).  List them on the Mac with:
-    #   ffmpeg -f avfoundation -list_devices true -i ""
-    video_device = USB Camera   # default: USB Camera
-    # Empty: film without sound
-    audio_device = Unknown USB Audio Device   # default: Unknown USB Audio Device
-    # Capture mode (empty: let avfoundation pick).  Example for OBSBOT Tiny 3:
-    # video_size = 1920x1080, framerate = 30
-    video_size = 1600x1200      # default: 1600x1200
-    framerate = 5               # default: 5
 
 [catalog]
     # `my-nimbie catalog` lists the recordings on the copies in [target_dirs] read_dvd.
@@ -4759,6 +4742,103 @@ def usb_endpoint_type(attributes: int) -> int:
 # ---------------------------------------------------------------------------
 # USB HID communication
 # ---------------------------------------------------------------------------
+FILM_READY_S: Final = 30.0   # a film that has not begun by then is given up, and the movement goes on
+FILM_END_S: Final = 60.0     # a film that has not ended so long after its movement is stopped
+_MovesT = TypeVar("_MovesT", bound=Callable[..., Any])
+
+
+class _MovementFilm:
+    """[commands] film at work, in front of a command of this run's that says
+    `ready` once it is filmed and ends when its input closes, so also when this run
+    dies. It has a session of its own: a Ctrl-C at the terminal must not end the
+    film before the movement."""
+
+    def __init__(self, command: Sequence[str]) -> None:
+        """Starts it; an OSError when it cannot start."""
+        self._p = subprocess.Popen([*command, "sh", "-c", "echo ready; exec cat"], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+                                   text=True, errors="replace")
+        self._said: queue.SimpleQueue[str | None] = queue.SimpleQueue()   # its lines, then None
+        threading.Thread(target=self._listen, daemon=True).start()
+
+    def _listen(self) -> None:
+        assert self._p.stdout is not None
+        for line in self._p.stdout:
+            self._said.put(line.strip())
+        self._said.put(None)
+
+    def _lines(self, until: str | None, limit: float) -> tuple[list[str], bool]:
+        """What it says before the line UNTIL (None: its end), and whether that
+        came: not when it ended before, nor within LIMIT seconds."""
+        said: list[str] = []
+        end = time.monotonic() + limit
+        while True:
+            try:
+                line = self._said.get(timeout=max(0.0, end - time.monotonic()))
+            except queue.Empty:
+                return said, False
+            if line == until or line is None:
+                return said, line == until
+            if line:
+                said.append(line)
+
+    def _stop(self) -> int:
+        """Its exit status; it is ended first, with all it started, when it does
+        not end by itself."""
+        for ended_by in (None, signal.SIGTERM, signal.SIGKILL):
+            if ended_by is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(self._p.pid, ended_by)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                return self._p.wait(5 if ended_by else 1)
+        return self._p.wait()
+
+    @classmethod
+    def begun(cls, command: Sequence[str], what: str) -> _MovementFilm | None:
+        """The film of WHAT by COMMAND, once it runs. None, and why is a WARNING,
+        when it cannot start, ends at once or has not begun within FILM_READY_S."""
+        try:
+            film = cls(command)
+        except OSError as e:
+            warn(f"this {what} is not filmed: cannot start {command[0]}: {e.strerror}")
+            return None
+        said, ready = film._lines("ready", FILM_READY_S)
+        for line in said if ready else ():
+            msg(f"  film: {line}")
+        if ready:
+            return film
+        rc = film._stop()
+        why = next((line for line in said if "ERROR" in line), said[-1] if said else "it did not begin")
+        warn(f"this {what} is not filmed [film rc {rc}]:\n    {why}")
+        return None
+
+    def end(self, what: str) -> None:
+        """End the film of WHAT and say what it says of itself: where it is."""
+        assert self._p.stdin is not None
+        with contextlib.suppress(OSError):
+            self._p.stdin.close()
+        said, ended = self._lines(None, FILM_END_S)
+        rc = self._stop()
+        for line in said:
+            msg(f"  film: {line}")
+        if not ended:
+            warn(f"the film of this {what} had not ended after {FILM_END_S:g} s and was stopped")
+        elif rc:
+            warn(f"the film of this {what} failed [film rc {rc}]")
+
+
+def _filmed(what: str) -> Callable[[_MovesT], _MovesT]:
+    """Has a function that moves the mechanism, its first argument the
+    NimbieDevice, filmed as WHAT (NimbieDevice.filmed)."""
+    def deco(moves: _MovesT) -> _MovesT:
+        @functools.wraps(moves)
+        def filmed(nimbie: NimbieDevice, *args: Any, **kwargs: Any) -> Any:
+            with nimbie.filmed(what):
+                return moves(nimbie, *args, **kwargs)
+        return cast(_MovesT, filmed)
+    return deco
+
+
 class NimbieDevice:
     """Direct USB interface to Nimbie NB21 (NT21 autoloader controller).
 
@@ -4769,6 +4849,9 @@ class NimbieDevice:
     Command format: 8-byte packet, command in byte[2], param in byte[3].
     Responses: null-terminated ASCII strings ("OK", "{state}", "AT+code").
     """
+
+    film: Sequence[str] = ()   # [commands] film: every movement by this device is filmed by it
+    _in_film = False
 
     def __init__(self, vid: int = NIMBIE_VID, pid: int = NIMBIE_PID, *, ctx: Ctx) -> None:
         self.vid = vid
@@ -4783,6 +4866,24 @@ class NimbieDevice:
         # since get_state holds it across its send_and_read and its recovery.
         self._usb_lock = threading.RLock()
         self.moved = False   # a motion's packet was written (motion): `load` then clears the recorded stop
+
+    @contextlib.contextmanager
+    def filmed(self, what: str) -> Generator[None]:
+        """Films WHAT is done inside when FILM is set: begun before it and ended
+        after it, also when it stops. What is inside another film belongs to that
+        one. No film holds a movement up for longer than FILM_READY_S, nor stops it."""
+        if not self.film or self._in_film:
+            yield
+            return
+        self._in_film = True
+        film = None
+        try:
+            film = _MovementFilm.begun(self.film, what)
+            yield
+        finally:
+            self._in_film = False
+            if film is not None:
+                film.end(what)
 
     def connect(self) -> None:
         """Find and claim the Nimbie USB device."""
@@ -5080,6 +5181,7 @@ class NimbieDevice:
         self._drutil_drive_nr = "1"
         return self._drutil_drive_nr
 
+    @_filmed("opening of the tray")
     def open_tray(self, place: Place | None = None) -> None:
         """Open the drive's tray (drutil tray eject). With PLACE (the caller's
         stop, for a tray that does not open): TRAY_OPEN_OK, bit 5 reads 1 at two
@@ -5157,6 +5259,7 @@ class NimbieDevice:
                 return True
             time.sleep(0.5)
 
+    @_filmed("closing of the tray")
     def close_tray(self, place: Place | None = None) -> None:
         """Close the drive's tray (drutil tray close). bit 5 flips to 0 almost at
         once, while the motor takes about 4 s to seat the tray (2026-03-30: a
@@ -5318,6 +5421,7 @@ class NimbieDevice:
             stop("122", "the state read", Place("M", "?" if nr is None else nr), evidence)
         return state
 
+    @_filmed("load")
     def load_disc(self, nr: int | None, settle_s: float, flavor: str | None = None,
                   verb: str | None = None, run: RunLine | None = None) -> Loaded:
         """Place the next disc from the hopper on the tray and close it: Loaded
@@ -5626,6 +5730,7 @@ class NimbieDevice:
                 stop("138", verb, Place("G" if ok else "M", nr), evidence)
             time.sleep(1)
 
+    @_filmed("look at the tray")
     def recheck_no_media(self, nr: int | None, verb: str = "reject",
                          state: NimbieState | None = None, said: str = "Drive reports no media") -> str:
         """A disc #NR placed by this run is in the closed drive, yet `drutil
@@ -5785,6 +5890,7 @@ class NimbieDevice:
         dbg(f"_lift: {n} lifted: bit 3 reads 0, bit 4 reads 1 ({state['raw']})")
         return done
 
+    @_filmed("eject")
     def eject_accept(self, nr: int | None, read: bool, settle_s: float = 0.0, placed: bool = False) -> None:
         """#NR (None: `#?`) from the drive or the open tray to the front
         (accept) bin (_eject); READ when #NR was read, PLACED when this run
@@ -5792,6 +5898,7 @@ class NimbieDevice:
         dbg(f"eject_accept: #{'?' if nr is None else nr}")
         self._eject(nr, True, read, settle_s, placed=placed)
 
+    @_filmed("reject")
     def eject_reject(self, nr: int | None, read: bool, settle_s: float = 0.0,
                      placed: bool = False, unmount: Callable[[], None] | None = None) -> None:
         """#NR (None: `#?`) from the drive or the open tray to the lower
@@ -5901,10 +6008,13 @@ class NimbieDeviceDryRun(NimbieDevice):
 
 def _make_device(config: configparser.ConfigParser, ctx: Ctx) -> NimbieDevice:
     """The device a command talks to, writing what CTX allows: the dry-run
-    stand-in under --dry, else the configured Nimbie."""
+    stand-in under --dry, else the configured Nimbie, filmed by [commands] film."""
+    film = _command_words("film", config.get("commands", "film"), {})
     if dry_run:
         return NimbieDeviceDryRun(ctx=ctx)
-    return NimbieDevice(int(config.get("nimbie", "vid"), 16), int(config.get("nimbie", "pid"), 16), ctx=ctx)
+    nimbie = NimbieDevice(int(config.get("nimbie", "vid"), 16), int(config.get("nimbie", "pid"), 16), ctx=ctx)
+    nimbie.film = film
+    return nimbie
 
 
 # ---------------------------------------------------------------------------
@@ -8042,6 +8152,7 @@ def _c_marker(state: NimbieState) -> Marker | None:
     return new
 
 
+@_filmed("move of the tray")
 def _tray_move(nimbie: NimbieDevice, motion: Literal["OPEN", "CLOSE"], m: Marker | None, place: Place) -> None:
     """`drutil tray` (open_tray or close_tray with PLACE, and their stops) under
     M: M refreshed first (since now, this pid, MOTION, `looked` dropped,
@@ -8432,6 +8543,7 @@ def _check_gripper(nimbie: NimbieDevice, settle_s: float, result_file: str) -> N
     _accept(nimbie, m0, state, result_file)
 
 
+@_filmed("ACCEPT")
 def _accept(nimbie: NimbieDevice, m0: Marker | None, state: NimbieState, result_file: str) -> None:
     """d7's ACCEPT, under M0 (the marker before d7; none: a HAND `#?` written
     first, without `motion`): the marker refreshed (`motion=ACCEPT`), DIAG,
@@ -15364,9 +15476,9 @@ def _stopped_case(argv: list[str]) -> None:
     size = (mock.patch.object(sys.modules[__name__], "_get_mount_size", return_value=2)
             if argv[0] == "drop-args" or argv[0].startswith("empty-after-") else contextlib.nullcontext())
     with size, mock.patch.object(sys.modules[__name__], "usb_find", find), \
-            mock.patch.object(NimbieDevice, "load_disc", load), \
-            mock.patch.object(NimbieDevice, "eject_accept", drops[0]), \
-            mock.patch.object(NimbieDevice, "eject_reject", drops[1]), \
+            mock.patch.object(NimbieDevice, "load_disc", _filmed("load")(load)), \
+            mock.patch.object(NimbieDevice, "eject_accept", _filmed("eject")(drops[0])), \
+            mock.patch.object(NimbieDevice, "eject_reject", _filmed("reject")(drops[1])), \
             mock.patch.object(sys.modules[__name__], "UNMOUNT_TRY_S", 3.0), \
             mock.patch.object(sys.modules[__name__], "UNMOUNT_PAUSE_S", 0.1), \
             FakeClock() if clocked else contextlib.nullcontext():
@@ -20853,7 +20965,7 @@ class TestPoison(unittest.TestCase):
 
     def test_a_config_that_cannot_be_read_says_where(self) -> None:
         path = os.path.join(scratch(), "conf-twice")
-        for lines, line in (("[camera]\nframerate = 5\nframerate = 30\n", " 3]"), ("[camera]\nframerate\n", " 2]")):
+        for lines, line in (("[batch]\nmax_discs = 5\nmax_discs = 30\n", " 3]"), ("[batch]\nmax_discs\n", " 2]")):
             with open(path, "w") as f:
                 f.write(lines)
             r = self._child("--config", path, "status")
@@ -27416,253 +27528,129 @@ class TestZshCompletionInstall(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(home, ".zcompdump")), "unchanged: the dump stays")
 
 
-# `open -n -W <app> --args <job>` as LaunchServices runs it: the app's executable with the job
-_CAM_FAKE_OPEN: Final = """printf '%s\\n' "open $*" >> '{S}/calls'
-[ "$1 $2 $4" = "-n -W --args" ] || exit 9
-app=$3
-shift 4
-exec "$app/Contents/MacOS/NimbieCam" "$@"
-"""
-# ffmpeg on the Mac with the camera: its device list (the USB camera second, after the FaceTime one; the USB
-# microphone third), its input's `start:` in host uptime, then a still, N seconds or a film
-# that a TERM ends with rc 255
-_CAM_FAKE_FFMPEG: Final = """printf '%s\\n' "ffmpeg $*" >> '{S}/calls'
-case " $* " in
-  *" -list_devices true "*)
-    cat >&2 <<'EOF'
-[AVFoundation indev @ 0x1] AVFoundation video devices:
-[AVFoundation indev @ 0x1] [0] FaceTime HD Camera
-[AVFoundation indev @ 0x1] [1] USB Camera VID:1133 PID:2449
-[AVFoundation indev @ 0x1] [2] Capture screen 0
-[AVFoundation indev @ 0x1] [3] OBSBOT Tiny 3 StreamCamera
-[AVFoundation indev @ 0x1] AVFoundation audio devices:
-[AVFoundation indev @ 0x1] [0] MacBook Pro Microphone
-[AVFoundation indev @ 0x1] [1] ZoomAudioDevice
-[AVFoundation indev @ 0x1] [2] Unknown USB Audio Device
-EOF
-    exit 1 ;;
+# a [commands] film: runs the command behind it, and says in <scratch>/order when the film begins and
+# ends; as MODE says it refuses (no film can be made), hangs before the film begins, or loses it at the end
+_FAKE_FILM: Final = """mode=$(cat '{S}/film-mode' 2> /dev/null)
+case $mode in
+  refuse) echo 'looking'; echo 'ERROR 012 [1]: desk: it is not there'; echo '  - plugged in?'; exit 1 ;;
+  hang) sleep 60 ;;
 esac
-t=
-prev=
-for a; do
-  if [ "$prev" = -t ]; then t=$a; fi
-  prev=$a
-done
-last=$a
-up=$('{PY}' -c 'import time; print(time.clock_gettime(time.CLOCK_UPTIME_RAW))')
-printf "Input #0, avfoundation, from '1:2':\\n  Duration: N/A, start: %s, bitrate: N/A\\n" "$up" >&2
-case " $* " in
-  *" -frames:v "*) echo jpg > "$last"; exit 0 ;;
-esac
-if [ -n "$t" ]; then
-  sleep "$t"
-  echo mp4 > "$last"
-  exit 0
-fi
-trap 'echo mp4 > "$last"; exit 255' TERM
-while :; do
-  echo "frame=1" >&2
-  sleep 0.2
-done
+while [ "$1" != -- ]; do shift; done
+shift
+echo begin >> '{S}/order'
+echo "desk: it stands at hopper"
+"$@"; rc=$?
+echo end >> '{S}/order'
+[ "$mode" = lose ] && { echo 'WARNING: desk: the film ended early'; exit 1; }
+echo "desk: '{S}/a film.mp4'"
+exit $rc
 """
 
 
-class TestCamera(unittest.TestCase):
-    """`camera` builds and signs NimbieCam.app, finds the devices by name in ffmpeg's
-    list and films a still, N seconds or a command's run: through fakes of `open` and
-    `ffmpeg` (the real ones need the Mac's camera and screen) and the real codesign."""
+class TestMovementFilm(_LoadRun):
+    """[commands] film films each movement of the mechanism: begun before it and
+    ended after it, by hand and in a batch, and never in its way."""
 
-    def setUp(self) -> None:
-        self.s = new_scratch()
-        write_fake_tool(self.s, "open", _CAM_FAKE_OPEN)
-        write_fake_tool(self.s, "codesign", 'exec /usr/bin/codesign "$@"\n')
-        write_fake_tool(self.s, "ffmpeg", _CAM_FAKE_FFMPEG.replace("{PY}", sys.executable))
+    def _film(self, mode: str = "", command: str = "{S}/bin/film desk --") -> None:
+        """A scratch whose config films with COMMAND, the stand-in in MODE; drutil says in `order` when it moves the tray."""
+        new_scratch()
+        self._film_here(mode, command)
 
-    def _cam(self, *args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([sys.executable, "-B", os.path.realpath(__file__),
-                               "--config", os.path.join(self.s, "conf"), *args],
-                              capture_output=True, text=True, timeout=120, env=test_env(self.s))
+    def _film_here(self, mode: str = "", command: str = "{S}/bin/film desk --") -> None:
+        s = scratch()
+        write_fake_tool(s, "film", _FAKE_FILM)
+        write_fake_tool(s, "drutil", "case \" $* \" in *' tray '*) echo \"tray $4\" >> '{S}/order' ;; esac\n"
+                        + _FAKE_TOOLS["drutil"])
+        Path(s, "film-mode").write_text(mode)
+        path = Path(s, "conf")
+        text, n = re.subn(r"(?m)^    film =.*$", lambda _m: "    film = " + command.replace("{S}", s), path.read_text())
+        self.assertEqual(n, 1)
+        path.write_text(text)
 
-    def _films(self, ext: str) -> list[str]:
-        import glob
-        return sorted(glob.glob(os.path.join(self.s, "**", "films", "*", "*" + ext), recursive=True))
+    @staticmethod
+    def _order() -> list[str]:
+        path = Path(scratch(), "order")
+        return path.read_text().splitlines() if path.exists() else []
 
-    def _calls(self) -> str:
-        return _read_text(os.path.join(self.s, "calls"))
+    def _filmed_load(self) -> tuple[int, str]:
+        dev = IdleDev()
+        self._landing(dev)
+        self._mounted()
+        return self._load(dev)
 
-    def _app(self) -> str:
-        import glob
-        apps = glob.glob(os.path.join(self.s, "**", CAMERA_APP), recursive=True)
-        self.assertEqual(len(apps), 1, apps)
-        return apps[0]
+    def test_a_load_is_one_film_begun_before_the_tray_opens_and_ended_after_it_closed(self) -> None:
+        self._film()
+        rc, out = self._filmed_load()
+        self.assertEqual((rc, self._order()), (0, ["begin", "tray eject", "tray close", "end"]), out)
+        self.assertIn("\n  film: desk: it stands at hopper\n", out)
+        self.assertIn(f"\n  film: desk: '{scratch()}/a film.mp4'\n", out)
+        self.assertNotIn("ready", out)
 
-    def test_app_built_signed_then_quiet_and_rebuilt_when_it_differs(self) -> None:
-        r = self._cam("camera")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("camera: built ", r.stdout)
-        self.assertIn("(Info.plist missing; NimbieCam missing; signed ad hoc)", r.stdout)
-        app = self._app()
-        plist = _read_text(os.path.join(app, "Contents", "Info.plist"))
-        self.assertIn("<key>NSCameraUsageDescription</key>", plist)
-        self.assertIn("<key>NSMicrophoneUsageDescription</key>", plist)
-        v = run_tool("codesign", "-v", app)
-        self.assertEqual(v.returncode, 0, v.stderr)
-        r = self._cam("camera")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertNotIn("camera: built", r.stdout)
-        with open(os.path.join(app, "Contents", "Info.plist"), "a") as f:
-            f.write("<!-- edited -->\n")
-        r = self._cam("camera")
-        self.assertIn("(Info.plist differs; signed ad hoc)", r.stdout)
-        v = run_tool("codesign", "-v", app)
-        self.assertEqual(v.returncode, 0, v.stderr)
+    def test_no_film_that_can_be_made_is_one_warning_and_the_disc_is_loaded(self) -> None:
+        self._film("refuse")
+        rc, out = self._filmed_load()
+        self.assertEqual((rc, self._order()), (0, ["tray eject", "tray close"]), out)
+        self.assertIn("  WARNING: this load is not filmed [film rc 1]:\n    ERROR 012 [1]: desk: it is not there\n", out)
+        self.assertEqual(out.count("WARNING"), 1, out)
 
-    def test_still_takes_the_devices_by_name_not_by_index(self) -> None:
-        r = self._cam("camera")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        jpgs = self._films(".jpg")
-        self.assertEqual(len(jpgs), 1)
-        self.assertIn(f"  camera: {jpgs[0]} (0 KB, ffmpeg [0])", r.stdout)
-        self.assertIn(" -i 1:2 -ss 2 -frames:v 1 ", self._calls())
-        self.assertIn("devices: video 1 audio 2", _read_text(jpgs[0][:-4] + ".log"))
-        self.assertEqual(self._films(".times"), [], "a still has no times")
-
-    def test_command_film_exits_with_its_rc_and_keeps_its_flags(self) -> None:
-        r = self._cam("camera", "--", "sh", "-c", 'echo "arg:$1"; exit 3', "x", "-V")
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("arg:-V", r.stdout, "-V after -- is the command's, not my-nimbie's")
-        mp4s = self._films(".mp4")
-        self.assertEqual(len(mp4s), 1)
-        self.assertIn(f"  camera: {mp4s[0]} (0 KB, ffmpeg [255])", r.stdout)
-        self.assertRegex(r.stdout, r"camera: `sh -c 'echo \"arg:\$1\"; exit 3' x -V` ran from "
-                         r"\+\d+\.\d s to \+\d+\.\d s of the film, rc 3")
-        times = _read_text(mp4s[0][:-4] + ".times")
-        self.assertRegex(times, rf"(?m)^film: {re.escape(mp4s[0])}\nstart: \d{{4}}-\d\d-\d\dT[0-9:.]+ "
-                         r"\(ffmpeg's start: [0-9.]+ s of host uptime\)\ncommand: sh -c ")
-        self.assertNotIn(" -t ", self._calls())
-
-    def test_seconds_films_n_seconds(self) -> None:
-        r = self._cam("camera", "--seconds", "1")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(len(self._films(".mp4")), 1)
-        self.assertIn(" -t 1 -y ", self._calls())
-        self.assertNotIn("command:", _read_text(self._films(".times")[0]))
-
-    def test_usage_errors(self) -> None:
-        for args, code in ((("status", "--", "x"), "213"), (("camera", "--"), "214"),
-                           (("camera", "--seconds", "0"), "207"),
-                           (("camera", "--seconds", "1", "--", "true"), "215")):
-            r = self._cam(*args)
-            self.assertEqual(r.returncode, 2, f"{args}: {r.stdout}{r.stderr}")
-            self.assertIn(f"ERROR {code} [2]:", r.stderr, args)
-        self.assertNotIn("ffmpeg", self._calls(), "no film for a usage error")
-
-    def test_a_device_not_listed_names_the_list(self) -> None:
-        conf = os.path.join(self.s, "conf")
-        text = re.sub(r"(?m)^(    video_device =).*$", r"\g<1> Logitech", _read_text(conf))
-        with open(conf, "w") as f:
-            f.write(text)
-        r = self._cam("camera")
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("ERROR 208 [1]: camera: the film ended before its first frame", r.stderr)
-        self.assertIn('no video device whose name starts with "Logitech"; ffmpeg lists:', r.stderr)
-        self.assertIn("[1] USB Camera VID:1133 PID:2449", r.stderr)
-
-    def test_ff_start_uptime_reads_the_inputs_start(self) -> None:
-        # vid-run6.log (2026-12-20, filmed run); an earlier `start:` is not the input's
-        log = ("  Duration: N/A, start: 1.000000\nInput #0, avfoundation, from '0:1':\n"
-               "  Duration: N/A, start: 75732.538625, bitrate: N/A\n")
-        self.assertEqual(ff_start_uptime(log), 75732.538625)
-        self.assertIsNone(ff_start_uptime("Input #0, avfoundation, from '0:1':\n"))
-
-    def test_completion_offers_camera_and_its_seconds(self) -> None:
+    def test_a_film_that_does_not_begin_or_cannot_start_does_not_hold_the_load(self) -> None:
         from unittest import mock
-        with tempfile.TemporaryDirectory() as home:
-            with mock.patch.dict(os.environ, {"HOME": home}):
-                _install_zsh_completions()
-            comp = _read_text(os.path.join(home, ".zsh", "completions", "_my-nimbie"))
-        self.assertIn("'camera:Film the Nimbie: a still, --seconds N, or -- <command> while it runs'", comp)
-        self.assertRegex(comp, r"camera\)\n\s+_arguments -s : \\\n\s+'--seconds\[")
+        self._film("hang")
+        with mock.patch.object(sys.modules[__name__], "FILM_READY_S", 0.5):
+            rc, out = self._filmed_load()
+        self.assertEqual((rc, self._order()), (0, ["tray eject", "tray close"]), out)
+        self.assertIn("  WARNING: this load is not filmed [film rc -15]:\n    it did not begin\n", out)
+        self._film(command="{S}/none")
+        rc, out = self._filmed_load()
+        self.assertEqual((rc, self._order()), (0, ["tray eject", "tray close"]), out)
+        self.assertIn(f"  WARNING: this load is not filmed: cannot start {scratch()}/none: No such file", out)
 
-    def test_mode_config_keys_and_still_by_time(self) -> None:
-        conf = os.path.join(self.s, "conf")
-        base_conf = _read_text(conf)
-        obsbot = re.sub(r"(?m)^(    video_device =).*$", r"\g<1> OBSBOT Tiny 3 StreamCamera", base_conf)
-        obsbot = re.sub(r"(?m)^(    audio_device =).*$", r"\g<1>", obsbot)
-        obsbot = re.sub(r"(?m)^(    video_size =).*$", r"\g<1> 1920x1080", obsbot)
-        obsbot = re.sub(r"(?m)^(    framerate =).*$", r"\g<1> 30", obsbot)
-        with open(conf, "w") as f:
-            f.write(obsbot)
-        r = self._cam("camera")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("-framerate 30 -video_size 1920x1080 -pixel_format uyvy422 -i 3:none -ss 2 -frames:v 1 ",
-                      self._calls())
-        r = self._cam("camera", "--seconds", "1")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("-framerate 30 -video_size 1920x1080 -pixel_format uyvy422 -i 3:none -c:v libx264 ",
-                      self._calls())
-        # empty video_size / framerate omit those flags
-        with open(os.path.join(self.s, "calls"), "w"):
-            pass
-        empty_mode = re.sub(r"(?m)^(    video_size =).*$", r"\g<1>", obsbot)
-        empty_mode = re.sub(r"(?m)^(    framerate =).*$", r"\g<1>", empty_mode)
-        with open(conf, "w") as f:
-            f.write(empty_mode)
-        r = self._cam("camera")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertNotIn("-video_size", self._calls())
-        self.assertNotIn("-framerate", self._calls())
-        # invalid values are usage/config errors before starting ffmpeg
-        for key, val, code in (("video_size", "1080p", "228"), ("framerate", "0", "229")):
-            bad = re.sub(rf"(?m)^(    {key} =).*$", rf"\g<1> {val}", empty_mode)
-            with open(conf, "w") as f:
-                f.write(bad)
-            r = self._cam("camera")
-            self.assertEqual(r.returncode, 2, f"{key}={val}: {r.stdout}{r.stderr}")
-            self.assertIn(f"ERROR {code} [2]:", r.stderr)
+    def test_a_film_lost_at_its_end_is_said_and_the_load_counts(self) -> None:
+        self._film("lose")
+        rc, out = self._filmed_load()
+        self.assertEqual((rc, self._order()[-1]), (0, "end"), out)
+        self.assertIn("  film: WARNING: desk: the film ended early\n"
+                      "  WARNING: the film of this load failed [film rc 1]\n", out)
 
-    def test_error_208_quotes_ffmpeg_reason_past_supported_modes_list(self) -> None:
-        modes = "\n".join(f"[avfoundation @ 0x1]   {w}x{h}@[{fps}.000000 {fps}.000000]fps"
-                          for w, h in ((640, 360), (1280, 720), (1920, 1080), (3840, 2160))
-                          for fps in (15, 20, 24, 25, 30, 60))
-        bad_ff = f"""case " $* " in
-  *" -list_devices true "*)
-    cat >&2 <<'EOF'
-[AVFoundation indev @ 0x1] AVFoundation video devices:
-[AVFoundation indev @ 0x1] [0] FaceTime HD Camera
-[AVFoundation indev @ 0x1] [1] OBSBOT Tiny 3 StreamCamera
-[AVFoundation indev @ 0x1] AVFoundation audio devices:
-EOF
-    exit 1 ;;
-esac
-cat >&2 <<'EOF'
-[avfoundation @ 0x1] Selected video size (1600x1200) is not supported by the device.
-[avfoundation @ 0x1] Supported modes:
-{modes}
-[in#0 @ 0x2] Error opening input: Input/output error
-Error opening input file 1:none.
-Error opening input files: Input/output error
-EOF
-exit 251
-"""
-        write_fake_tool(self.s, "ffmpeg", bad_ff)
-        conf = os.path.join(self.s, "conf")
-        text = re.sub(r"(?m)^(    video_device =).*$", r"\g<1> OBSBOT Tiny 3 StreamCamera", _read_text(conf))
-        text = re.sub(r"(?m)^(    audio_device =).*$", r"\g<1>", text)
-        with open(conf, "w") as f:
-            f.write(text)
-        r = self._cam("camera")
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        flat = " ".join(r.stderr.split())
-        self.assertIn("ERROR 208 [1]: camera: the film ended before its first frame: "
-                      "Selected video size (1600x1200) is not supported by the device.", flat)
-        self.assertEqual(
-            ff_error_reason("[avfoundation @ 0x1] Selected framerate (5.000000) is not supported by the device.\n"
-                            "[avfoundation @ 0x1] Supported modes:\n"),
-            "Selected framerate (5.000000) is not supported by the device.")
-        self.assertEqual(
-            ff_error_reason("[in#0 @ 0x2] Error opening input: Operation not permitted\n"),
-            "Error opening input: Operation not permitted")
+    def test_a_load_that_stops_ends_its_film_and_the_tray_verb_has_one_of_its_own(self) -> None:
+        self._film()
+        dev = IdleDev()
+        dev.script(CMD_PLACE_DISC, FakeRead(b"OK"), FakeRead(b"AT+E09"))
+        rc, out = self._load(dev)
+        self.assertEqual((rc, self._order()), (1, ["begin", "tray eject", "end"]), out)
+        self._film()
+        rc, out = self._main(["open-tray"], IdleDev())
+        self.assertEqual((rc, self._order()), (0, ["begin", "tray eject", "end"]), out)
+
+    def test_a_film_ends_when_my_nimbie_is_killed_within_the_movement(self) -> None:
+        self._film()
+        self._settle_0()
+        child = self._child("load")
+        end = _real_monotonic() + 60
+        while "tray eject" not in self._order() and _real_monotonic() < end:
+            _real_sleep(0.05)
+        os.killpg(child.pid, signal.SIGKILL)
+        while "end" not in self._order() and _real_monotonic() < end:
+            _real_sleep(0.05)
+        self.assertEqual(self._order(), ["begin", "tray eject", "end"], child_output(scratch()))
+
+    def test_a_batch_films_each_movement_and_no_read(self) -> None:
+        TestUnreadable._ready("2", TestUnreadable.READER + "echo read >> '{S}/order'\n")   # pyright: ignore[reportPrivateUsage]
+        self._film_here()
+        rc, out = TestStop._child("empty-after-2", "batch")   # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc, 0, out[-1500:])
+        self.assertEqual(self._order(), ["begin", "end", "read", "begin", "end",   # a load, its read, the drop in front
+                                         "begin", "end", "begin", "end",   # #2 cannot be read: it drops below
+                                         "begin", "end"], out)   # the load that found the hopper empty
+
+    def test_nothing_is_filmed_without_the_key_or_under_dry(self) -> None:
+        self._film(command="")
+        rc, out = self._filmed_load()
+        self.assertEqual((rc, self._order()), (0, ["tray eject", "tray close"]), out)
+        self.assertNotIn("film", out)
+        self._film()
+        rc, out = self._main(["--dry", "load"], IdleDev(), real=True)
+        self.assertEqual((rc, self._order()), (0, []), out)
 
 
 def _write_index(video_ts: Path, title_set: int, titles: Sequence[tuple[int, Sequence[tuple[int, int]]]]) -> None:
@@ -30971,7 +30959,7 @@ class TestCatalogEncode(_CatalogTest):
         with tempfile.TemporaryDirectory() as home:
             with mock.patch.dict(os.environ, {"HOME": home}):
                 _install_zsh_completions()
-            text = _read_text(os.path.join(home, ".zsh", "completions", "_my-nimbie"))
+            text = Path(home, ".zsh", "completions", "_my-nimbie").read_text(encoding="utf-8")
         case = text[text.index("\n                catalog)\n"):]
         case = case[:case.index(";;")]
         for form in ("--ready", "--encode", "--import"):
@@ -32063,356 +32051,6 @@ def cmd_monitor(_nimbie: NimbieDevice | None, config: configparser.ConfigParser,
     msg("")
 
 
-# ---- camera: films the Nimbie -------------------------------------------------------------------
-# macOS gives camera and microphone only to a bundle that names them in its Info.plist: ffmpeg run
-# from a terminal or a session's shell never gets a frame. So the films are made by a job script
-# that NimbieCam.app (`open`ed, never a child of my-nimbie) runs; files beside the film carry the
-# traffic: <base>.job (the script), .log (its and ffmpeg's output), .devices (ffmpeg's device
-# list), .stop (my-nimbie asks the film to end), .ended (ffmpeg's rc, "none": it never started).
-
-CAMERA_APP: Final = "NimbieCam.app"
-CAMERA_APP_FILES: Final[dict[str, tuple[str, int]]] = {
-    "Contents/Info.plist": ("""\
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>NimbieCam</string>
-<key>CFBundleIdentifier</key><string>local.nimbiecam</string>
-<key>CFBundleName</key><string>NimbieCam</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>LSUIElement</key><true/>
-<key>NSCameraUsageDescription</key><string>Films the Nimbie disc loader.</string>
-<key>NSMicrophoneUsageDescription</key><string>Hears the Nimbie disc loader.</string>
-</dict></plist>
-""", 0o644),
-    "Contents/MacOS/NimbieCam": ('#!/bin/dash\nexec /bin/dash "$1"\n', 0o755),
-}
-# Capture input defaults (README, "Filming the Nimbie"): [camera] video_size and framerate
-# pick the camera's mode; pixel format uyvy422 is supported across AVFoundation cameras.
-CAMERA_PIXEL_FORMAT: Final = "uyvy422"
-CAMERA_FILM: Final = "-c:v libx264 -preset ultrafast -crf 20 -pix_fmt yuv420p -c:a aac -b:a 96k"
-CAMERA_STILL_SECONDS: Final = 2   # lets exposure and autofocus settle at any framerate
-
-
-def _camera_input_args(video_size: str, framerate: str) -> str:
-    """ffmpeg's avfoundation input flags from `[camera] video_size` and `framerate`
-    (either may be empty to omit it and let avfoundation pick)."""
-    parts: list[str] = []
-    if framerate:
-        parts += ["-framerate", framerate]
-    if video_size:
-        parts += ["-video_size", video_size]
-    parts += ["-pixel_format", CAMERA_PIXEL_FORMAT]
-    return " ".join(parts)
-
-
-def camera_app() -> str:
-    """The helper app, <state dir>/NimbieCam.app: written when a file of it is
-    missing or differs, and signed ad hoc then or when its signature does not
-    verify, each time saying so in two lines with the reasons. A rebuilt app is a
-    new app to macOS: its first film asks again for camera and microphone."""
-    app = os.path.join(os.path.dirname(STATUS_FILE), CAMERA_APP)
-    reasons: list[str] = []
-    for rel, (content, mode) in CAMERA_APP_FILES.items():
-        path = os.path.join(app, rel)
-        try:
-            with open(path, encoding="utf-8") as f:
-                same = f.read() == content and (os.stat(path).st_mode & 0o777) == mode
-            why = "" if same else f"{os.path.basename(rel)} differs"
-        except (OSError, ValueError):
-            why = f"{os.path.basename(rel)} missing"
-        if why:
-            reasons.append(why)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            _replace_file(path, content, mode)
-    if not reasons:
-        r = run_tool("codesign", "-v", app)
-        if r.returncode == 0:
-            return app
-        reasons.append(f"codesign -v [{r.returncode}]: {(r.stderr.strip().splitlines() or [''])[-1]}")
-    r = run_tool("codesign", "-s", "-", "--force", "--deep", app)
-    if r.returncode != 0:
-        err("206", f"codesign could not sign {app} [{r.returncode}]: {r.stderr.strip()}")
-    msg(f"  camera: built {app}")
-    msg(f"    ({'; '.join(reasons)}; signed ad hoc)")
-    return app
-
-
-def camera_job(base: str, video: str, audio: str, video_size: str, framerate: str,
-               seconds: int | None, out: str) -> str:
-    """The dash script NimbieCam.app runs: picks the devices whose names start
-    with VIDEO and AUDIO (empty: no sound) from ffmpeg's list, captures with
-    VIDEO_SIZE and FRAMERATE (either empty to omit), and films into OUT --
-    a still at CAMERA_STILL_SECONDS in when OUT ends in .jpg, else an mp4 of
-    SECONDS or, without, until <base>.stop exists or this my-nimbie is gone --
-    and writes ffmpeg's rc into <base>.ended ("none": it never started). A TERM
-    ends the film cleanly; an ffmpeg still running 10 s after it is killed."""
-    q = shlex.quote
-    inp = _camera_input_args(video_size, framerate)
-    if out.endswith(".jpg"):
-        enc = f"-ss {CAMERA_STILL_SECONDS} -frames:v 1 -update 1 -q:v 2"
-    else:
-        enc = CAMERA_FILM + (f" -t {seconds}" if seconds is not None else "")
-    return f"""#!/bin/dash
-# my-nimbie camera's job: run by {CAMERA_APP}, which macOS lets use the camera
-FF={q(tool_path("ffmpeg"))}
-B={q(base)}
-PARENT={os.getpid()}
-VIDEO={q(video)}
-AUDIO={q(audio)}
-exec >> "$B.log" 2>&1 < /dev/null
-end() {{
-	printf '%s\\n' "$1" > "$B.ended.tmp"
-	mv "$B.ended.tmp" "$B.ended"
-	exit 0
-}}
-pick() {{   # $1 video|audio, $2 a name prefix: the index of the first device named so
-	awk -v kind="$1" -v want="$2" '
-		/AVFoundation video devices:/ {{ sec = "video"; next }}
-		/AVFoundation audio devices:/ {{ sec = "audio"; next }}
-		sec == kind && match($0, /\\] \\[[0-9]+\\] /) {{
-			if (index(substr($0, RSTART + RLENGTH), want) == 1) {{
-				print substr($0, RSTART + 3, RLENGTH - 5)
-				exit
-			}}
-		}}' "$B.devices"
-}}
-LC_ALL=C "$FF" -hide_banner -f avfoundation -list_devices true -i "" > "$B.devices" 2>&1
-V=$(pick video "$VIDEO")
-if [ -z "$V" ]; then
-	printf 'no video device whose name starts with "%s"; ffmpeg lists:\\n' "$VIDEO"
-	cat "$B.devices"
-	end none
-fi
-A=none
-if [ -n "$AUDIO" ]; then
-	A=$(pick audio "$AUDIO")
-	if [ -z "$A" ]; then
-		printf 'no audio device whose name starts with "%s"; ffmpeg lists:\\n' "$AUDIO"
-		cat "$B.devices"
-		end none
-	fi
-fi
-printf 'devices: video %s audio %s\\n' "$V" "$A"
-"$FF" -nostdin -hide_banner -f avfoundation {inp} -i "$V:$A" {enc} -y {q(out)} &
-F=$!
-(
-	# a TERM, not an INT: a background job of a script ignores SIGINT
-	while [ ! -e "$B.stop" ] && kill -0 "$PARENT" 2>/dev/null && kill -0 "$F" 2>/dev/null; do
-		sleep 0.2
-	done
-	kill -TERM "$F" 2>/dev/null
-	n=0
-	while kill -0 "$F" 2>/dev/null; do
-		n=$((n + 1))
-		if [ "$n" -ge 50 ]; then
-			echo "ffmpeg hung 10 s after its TERM: killed"
-			kill -9 "$F" 2>/dev/null
-			break
-		fi
-		sleep 0.2
-	done
-) &
-W=$!
-wait "$F"
-rc=$?
-kill "$W" 2>/dev/null
-end "$rc"
-"""
-
-
-_FF_START = re.compile(r"Input #0, avfoundation\b[^\n]*\n(?:[^\n]*\n)*?[^\n]*\bstart: ([0-9]+(?:\.[0-9]+)?)")
-
-
-def ff_start_uptime(log: str) -> float | None:
-    """The first frame's stamp in ffmpeg's LOG: the `start: X` that follows
-    `Input #0, avfoundation`, in seconds of the host's uptime clock
-    (mach_absolute_time, which avfoundation stamps frames with). None: the log
-    names it not yet."""
-    m = _FF_START.search(log)
-    return float(m.group(1)) if m else None
-
-
-_FF_PREFIX = re.compile(r"^\[[^\]]+ @ 0x[0-9a-fA-F]+\]\s*")
-_FF_AVFOUNDATION = re.compile(r"^\[avfoundation\b[^\]]*\]\s*(.+)$", re.IGNORECASE)
-_FF_MODE_LINE = re.compile(
-    r"^(?:Supported (?:modes|pixel formats):|\d+x\d+@|[a-z0-9_]+$|Overriding selected "
-    r"|Configuration of .* falling back|AVFoundation (?:video|audio) devices:|\[\d+\] )"
-)
-
-
-def ff_error_reason(log: str) -> str | None:
-    """The first line of ffmpeg's LOG that explains why the capture failed
-    (ignoring the `Supported modes:` list that pushes it out of _camera_tail's
-    15-line tail), or None when the log names none."""
-    lines = [ln.strip() for ln in log.replace("\r", "\n").splitlines() if ln.strip()]
-    for ln in lines:
-        if ln.startswith(("no video device whose name starts with ", "no audio device whose name starts with ")):
-            return ln.split("; ffmpeg lists:", 1)[0]
-    for ln in lines:
-        m = _FF_AVFOUNDATION.match(ln)
-        if m:
-            msg_part = m.group(1).strip()
-            if msg_part and not _FF_MODE_LINE.match(msg_part):
-                return msg_part
-    for ln in lines:
-        body = _FF_PREFIX.sub("", ln).strip()
-        if body.startswith(("Error ", "Invalid ", "Unrecognized ", "Option ", "No such ", "Cannot ")):
-            return body
-    return None
-
-
-def _camera_tail(base: str) -> None:
-    """The last lines of the job's log and of `open`'s output, on stderr: an
-    error's evidence. ffmpeg's progress (\\r-separated) counts as lines."""
-    for ext in (".log", ".open"):
-        try:
-            with open(base + ext, encoding="utf-8", errors="replace") as f:
-                lines = f.read().replace("\r", "\n").splitlines()
-        except OSError:
-            continue
-        lines = [x for x in lines if x.strip()][-15:]
-        if lines:
-            print(f"  {base}{ext}, last {len(lines)} lines:", file=sys.stderr)
-            for x in lines:
-                print(f"    | {x[:94]}", file=sys.stderr)
-
-
-def _read_text(path: str) -> str:
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            return f.read()
-    except OSError:
-        return ""
-
-
-
-
-def _camera_wait_frame(base: str, opener: subprocess.Popen[bytes], opened: float) -> tuple[float, str]:
-    """Wait for the film's first frame: its epoch second and how it was found
-    (ffmpeg's stamp, or the moment its input opened when the log names none).
-    ERROR 208 when the job ends first, 209 when none comes in 120 s."""
-    said = False
-    input_seen: float | None = None
-    while True:
-        text = _read_text(base + ".log")
-        now, uptime = time.time(), time.clock_gettime(time.CLOCK_UPTIME_RAW)
-        raw = ff_start_uptime(text)
-        if raw is not None:
-            return now - (uptime - raw), f"ffmpeg's start: {raw} s of host uptime"
-        if "Input #0" in text:
-            input_seen = input_seen or now
-            if now - input_seen > 2:
-                return input_seen, "ffmpeg's log names no start: when its input opened"
-        elif os.path.exists(base + ".ended") or opener.poll() is not None:
-            text = _read_text(base + ".log")   # re-read after .ended so the final error line is seen
-            _camera_tail(base)
-            reason = ff_error_reason(text)
-            why = f": {reason}" if reason else ""
-            err("208", f"camera: the film ended before its first frame{why} (job {base}.job, ended "
-                f"[{_read_text(base + '.ended').strip() or '-'}], open [{opener.poll()}])", rc=1)
-        if now - opened > 120:
-            _camera_tail(base)
-            err("209", "camera: no frame 120 s after NimbieCam started; a dialog on this Mac's "
-                "screen may still ask to allow the camera", rc=1)
-        if not said and now - opened > 3:
-            msg("  camera: waiting for the camera -- a first film asks on this Mac's screen")
-            msg("    to allow camera and microphone for NimbieCam")
-            said = True
-        time.sleep(0.2)
-
-
-def _touch(path: str) -> None:
-    with open(path, "a"):
-        pass
-
-
-def cmd_camera(config: configparser.ConfigParser, args: argparse.Namespace) -> int:
-    """`camera`: a still (no flag), a film of --seconds N, or a film of
-    `-- <command>` run on this terminal, ending 2 s after it; the command's rc
-    (0 for a still or a film of N seconds). Into <state dir>/films/<day>/, a
-    film with <base>.times: when it starts and when the command ran."""
-    run: list[str] | None = args.run
-    seconds: int | None = args.seconds
-    if seconds is not None and run:
-        err("215", "camera: --seconds with -- <command>: the command's run is the film's length; "
-            "give one of them", rc=2)
-    if seconds is not None and seconds < 1:
-        err("207", f"camera: --seconds {seconds}: a film lasts 1 second or more", rc=2)
-    video = config.get("camera", "video_device", fallback="").strip()
-    audio = config.get("camera", "audio_device", fallback="").strip()
-    video_size = config.get("camera", "video_size", fallback="").strip()
-    framerate = config.get("camera", "framerate", fallback="").strip()
-    if not video:
-        err("216", "camera: [camera] video_device is empty: name the camera (`my-nimbie help config`)",
-            rc=2)
-    if video_size and not re.fullmatch(r"[1-9][0-9]*x[1-9][0-9]*", video_size):
-        err("228", f"camera: [camera] video_size {video_size!r}: expected WIDTHxHEIGHT (e.g. 1920x1080) or empty",
-            rc=2)
-    if framerate and not (re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", framerate) and float(framerate) > 0):
-        err("229", f"camera: [camera] framerate {framerate!r}: expected a positive number (e.g. 30) or empty",
-            rc=2)
-    app = camera_app()
-    now = datetime.datetime.now()
-    day = os.path.join(os.path.dirname(STATUS_FILE), "films", now.strftime("%Y-%m-%d"))
-    os.makedirs(day, exist_ok=True)
-    base = os.path.join(day, now.strftime("%H%M%S"))
-    n = 1
-    while os.path.exists(f"{base}{'' if n == 1 else f'-{n}'}.job"):
-        n += 1
-    base = f"{base}{'' if n == 1 else f'-{n}'}"
-    still = seconds is None and not run
-    out = base + (".jpg" if still else ".mp4")
-    _replace_file(base + ".job", camera_job(base, video, audio, video_size, framerate, seconds, out), 0o755)
-    opened = time.time()
-    opener = start_tool("open", "-n", "-W", app, "--args", base + ".job", log=base + ".open")
-    rc = 0
-    span = ""
-    start, how = opened, ""
-    try:
-        start, how = _camera_wait_frame(base, opener, opened)
-        if not opened - 1 <= start <= time.time() + 1:
-            warn(f"camera: the first frame at {start - opened:+.1f} s from NimbieCam's start "
-                 f"({how}): not between its start and now, the film's times may be off")
-        deadline = time.time() + (seconds or 0) + 30
-        if run:
-            a = time.time() - start
-            rc, _ = run_on_terminal(run, "camera", "the film goes on until it ends")
-            b = time.time() - start
-            span = f"`{shlex.join(run)}` ran from +{a:.1f} s to +{b:.1f} s of the film, rc {rc}"
-            time.sleep(2)
-            _touch(base + ".stop")
-            deadline = time.time() + 30
-        while not os.path.exists(base + ".ended"):
-            if time.time() > deadline:
-                _camera_tail(base)
-                err("211", f"camera: ffmpeg did not end in time (job {base}.job)", rc=1)
-            time.sleep(0.2)
-    finally:
-        _touch(base + ".stop")   # the job ends its film when this my-nimbie stops, too
-    try:
-        opener.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        pass
-    ended = _read_text(base + ".ended").strip()
-    size = os.path.getsize(out) if os.path.exists(out) else 0
-    if size == 0:
-        _camera_tail(base)
-        err("212", f"camera: ffmpeg wrote no {out} (ffmpeg [{ended}])", rc=1)
-    if not still:
-        lines = [f"film: {out}",
-                 f"start: {datetime.datetime.fromtimestamp(start).isoformat(timespec='milliseconds')}"
-                 f" ({how})"]
-        if run:
-            lines += [f"command: {shlex.join(run)}", span]
-        _replace_file(base + ".times", "\n".join(lines) + "\n", 0o644)
-    shown = f"{size / 1e6:.1f} MB" if size >= 1e6 else f"{size // 1000} KB"
-    msg(f"  camera: {out} ({shown}, ffmpeg [{ended}])")
-    if span:
-        msg(f"  camera: {span}")
-    return rc
-
-
 # a plain string: an f-string would turn each {{NAME}} into {NAME}
 NAMING_VARS_HELP: Final = """\
 Placeholders in [naming] and in --prefix, --name, --postfix, upper or lower case:
@@ -32443,7 +32081,6 @@ Config sections:
   [target_dirs] output directories   (rip_dvd, rip_audiocd, read_dvd; encoded, for `catalog`'s encoder)
   [naming]      per-disc name pattern (name_prefix, name, name_postfix)
   [batch]       batch settings        (max_discs, mount_timeout, result_file, ...)
-  [camera]      what `camera` films with (video_device, audio_device, video_size, framerate)
   [catalog]     what `catalog` lists (min_minutes, recording_tag) from read_dvd's copies, and the
                 folder that takes a show's new recordings (sort_folder)
   [series]      the shows `catalog` knows, a line each:
@@ -32517,7 +32154,6 @@ COMMANDS: (can also be used as --command)
   Status & monitoring:
     status        The running batch and its bins, or the device state (also: no command)
     monitor       Continuous live stream of batch progress
-    camera        Film the Nimbie: a still, --seconds N, or -- <command> while it runs
 
   Finished DVD copies:
     catalog       List their recordings, one list for each show: the day, the episode
@@ -32559,7 +32195,6 @@ EXAMPLES:
   my-nimbie load                          Load next disc from hopper
   my-nimbie eject go                      The disc in the drive to the front bin, UNVERIFIED
   my-nimbie                               The running batch and its bins, or the device state
-  my-nimbie camera -- my-nimbie load      Film the Nimbie while it loads a disc
 
   my-nimbie batch                         List flavors, or run DEFAULT command if configured
   my-nimbie batch readdvd --offset 349    Read DVDs, numbering from 350
@@ -32863,33 +32498,6 @@ differs from the read before it, one per bit, with the phase and progress.
 
 The status_json path can be configured in the config file under [batch] status_json.""")
 
-    _p = sub.add_parser("camera",
-                        formatter_class=_NimbieFormatter,
-                        help=argparse.SUPPRESS,
-                        usage="my-nimbie camera [--seconds N] [-- <command> [<arg>...]]",
-                        description=f"""\
-Film the Nimbie with the Mac's USB camera, with sound; moves nothing, opens no USB.
-
-  camera                  a still: <base>.jpg ({CAMERA_STILL_SECONDS} s in; lets exposure and autofocus settle)
-  camera --seconds N      a film of N seconds: <base>.mp4
-  camera -- <command>     a film of <command> run on this terminal, ending 2 s after
-                          it; exits with the command's rc. <base>.times says when the
-                          film starts and from when to when the command ran in it
-
-<base> is {STATE_DIR_HELP}/films/<YYYY-MM-DD>/<HHMMSS>; beside it .log (ffmpeg's
-output) and .devices (the devices ffmpeg lists). Mode from [camera] video_size and
-framerate (default 1600x1200 at 5 fps), H.264 + AAC.
-
-macOS gives the camera only to an app that asks for it, so the film is made by
-{STATE_DIR_HELP}/{CAMERA_APP}, which camera builds and signs ad hoc itself
-(again whenever it differs). Its first film asks on this Mac's screen to allow
-camera and microphone. The devices are found by name: [camera] video_device and
-audio_device, the first whose name starts with the value (`my-nimbie help config`).
-A Ctrl-C during `-- <command>` goes to the command; the film ends after it.""")
-    _p.add_argument("--seconds", type=int, metavar="N", help="film N seconds (no command)")
-    _p.set_defaults(run=None)
-    _p.epilog = _GLOBAL_EPILOG
-
     _p = sub.add_parser("catalog",
                         formatter_class=_NimbieFormatter,
                         help=argparse.SUPPRESS,
@@ -32900,7 +32508,7 @@ A Ctrl-C during `-- <command>` goes to the command; the film ends after it.""")
                         description=f"""\
 Read the finished DVD copies in [target_dirs] read_dvd and list their recordings,
 one read-only list for each show of [series] beside the copies, such as
-quiz-night.tsv, and unknown.tsv. No drive, disc or camera is needed.
+quiz-night.tsv, and unknown.tsv. No drive and no disc is needed.
 
 Your answers go into {ANSWERS_FILE} beside the lists; several lines for one
 recording add up:
@@ -33275,12 +32883,6 @@ def _main() -> None:
     # Pre-process argv: normalize command-flags to subcommands, expand -DD → --deepdbg
     argv = list(sys.argv[1:])
 
-    # 0. Everything after the first `--` is camera's command, untouched by the steps below
-    run: list[str] | None = None
-    if "--" in argv:
-        cut = argv.index("--")
-        argv, run = argv[:cut], argv[cut + 1:]
-
     # 1a. Convert --help/-h at position 0 to "help" subcommand.
     #     Subcommand-internal --help (e.g. "batch --help") stays for argparse auto-help.
     if argv and argv[0] in ("--help", "-h"):
@@ -33358,15 +32960,6 @@ def _main() -> None:
     final_argv = hoisted + rest
 
     args = parser.parse_args(final_argv)
-    if run is not None:
-        if args.command != "camera":
-            err("213", f"`--` is camera's: `{args.command or 'my-nimbie'}` takes no command after it "
-                "(`my-nimbie camera -- <command>`)", rc=2)
-        if not run:
-            err("214", "camera: nothing after `--`: name the command to film "
-                "(`my-nimbie camera -- my-nimbie status`)", rc=2)
-        args.run = run
-
     if args.deepdbg:
         args.debug = max(args.debug, 2)
     debug = args.debug >= 1
@@ -33467,13 +33060,6 @@ def _main() -> None:
         return
     if args.command == "empty":
         cmd_empty(None, config, args)
-        return
-
-    # camera -- no USB, no lock: it films, and moves only what its command moves
-    if args.command == "camera":
-        rc = cmd_camera(config, args)
-        if rc:
-            sys.exit(rc)
         return
 
     # catalog -- no USB, no run lock: it reads the copies and has a lock of its own beside them
