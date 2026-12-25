@@ -11362,6 +11362,15 @@ def _made_here(path: Path) -> bool:
         return False
 
 
+def _to_trash(path: Path) -> str:
+    """Move PATH to the trash: "", or why it is not there."""
+    try:
+        r = run_tool("trash", str(path))
+    except OSError as e:
+        return f"trash: {e.strerror}"
+    return "" if r.returncode == 0 else f"trash [{r.returncode}]: {' '.join(r.stderr.split())}"
+
+
 def write_lists(folder: Path, lists: Mapping[str, Sequence[Row]]) -> tuple[str, ...]:
     """Bring the files in FOLDER up to date with LISTS, `lists_of`'s: read-only
     files. A list that is no longer one goes to the trash. Gives the names of
@@ -11387,12 +11396,7 @@ def write_lists(folder: Path, lists: Mapping[str, Sequence[Row]]) -> tuple[str, 
         if dry_run:
             _say(f"[DRY-RUN] Would move {path.name} to the trash: no recording belongs in it any more")
             continue
-        try:
-            r = run_tool("trash", str(path))
-            why = "" if r.returncode == 0 else f"trash [{r.returncode}]: {' '.join(r.stderr.split())}"
-        except OSError as e:
-            why = f"trash: {e.strerror}"
-        if why:
+        if why := _to_trash(path):
             left.append(path.name)
             _say(f"{path} is an old list and could not go to the trash: {why}")
         else:
