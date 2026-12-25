@@ -556,7 +556,8 @@ the absolute folder that holds `VIDEO_TS`, `title` the title in it to encode, `l
 `H:MM:SS`, how long that runs, and `output` the absolute path of the film to write, without
 its suffix: `.mkv`, `.mp4`, `.m4v` or `.avi`. Until the film is whole, it has another name,
 such as `<output>.mkv.UNFINISHED`. An encoder also gets the descriptor of a lock that it
-holds until it ends, so a second one is refused.
+holds until it ends, so a second one is refused. The copy of a damaged disc can have holes:
+an encoder has to read on behind them, as HandBrake does with `--no-dvdnav`.
 
 **Into the library.** `--import SERIES` gives each encoded film of the series its name,
 moves it into the show's folder for new recordings and runs your sort command, which puts
@@ -1702,6 +1703,16 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
 - **`eject go` 6 s after `close-tray`** said the drive shows no disc (ERROR 136): `drutil
   status` still read No Media. 40 s later the same command ejected the disc.
 - **Next** (the owner): the front feet go back down, and rims are looked at before a disc goes in.
+
+#### 2026-12-25 05:14  #FROM:`HandBrakeCLI` 1.12.0 on rescued copies with holes, on a damaged copy of a disc, and on seven intact ones
+
+- **HandBrake ends a film at the first hole** (zeros in a `.VOB`) with exit status 5, `demux error!
+  00 00 00`: 1:37 min of a title of 43:13 whose copy lacks 200 sectors, 45:13 of one of 48:45 whose last 64 MB are zeros.
+- **With `--no-dvdnav` it reads on behind the hole,** exit status 0: 43:12 of the 43:13 min, and 43:41
+  of 44:03 where 3,000 sectors are missing, which is the 22 s that `ddrescue`'s list says. It then
+  does not say that something is missing: compare the film's length with the title's.
+- **On seven intact discs both ways gave the same picture,** byte for byte.
+- When a write of the film is refused, it ends at once with exit status 4.
 
 #### 2026-12-25 04:55  #FROM:`dvdbackup` 0.4.2 and `ddrescue` 1.30 on an image of a whole DVD-Video disc (3.8 GB, made with `mkisofs -dvd-video` of a good copy), chosen sectors made unreadable, the files compared with the originals
 
