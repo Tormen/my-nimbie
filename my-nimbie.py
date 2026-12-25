@@ -7149,12 +7149,15 @@ def _map_rows(path: str) -> list[_MapRow]:
     return rows
 
 
+def _map_text(rows: Iterable[_MapRow]) -> str:
+    """ROWS as a list of ddrescue's, its position back at the beginning: resumed in
+    the middle of a stretch, ddrescue gives all of it up at its first error."""
+    return "0x00000000  +  1\n" + "".join(f"0x{r.at:08X}  0x{r.end - r.at:08X}  {r.state}\n" for r in rows)
+
+
 def _write_map(path: str, rows: Iterable[_MapRow]) -> None:
-    """Write ROWS as ddrescue's list PATH, its position back at the beginning:
-    resumed in the middle of a stretch, ddrescue gives all of it up at its first
-    error."""
-    text = "".join(f"0x{r.at:08X}  0x{r.end - r.at:08X}  {r.state}\n" for r in rows)
-    _replace_file(path, f"0x00000000  +  1\n{text}", os.stat(path).st_mode & 0o7777)
+    """Write ROWS as ddrescue's list PATH."""
+    _replace_file(path, _map_text(rows), os.stat(path).st_mode & 0o7777)
 
 
 def _with_state(rows: Iterable[_MapRow], part: Extent, state: str) -> list[_MapRow]:
@@ -7527,7 +7530,9 @@ def compare_disc(disc: RescueDisc, raw: RawDisc, check: Callable[[str], None]) -
     return compared.places
 
 
-RESCUE_STARTS: Final = 6        # a place that loses the drive ends each start of ddrescue: so many for one disc
+RESCUE_STARTS: Final = 8        # a place that loses the drive ends a start of ddrescue: so many over the whole disc
+WORTH_A_START: Final = 512      # sectors in a row not tried yet that a start of their own is made for
+VAIN_JUMPS: Final = 3           # so many such starts in a row that brought less end them
 NOT_LISTED: Final = "the disc's list of files was not read, so what is missing cannot be told"
 
 
@@ -7558,6 +7563,11 @@ class RescueDisc:
     @property
     def map_file(self) -> str:
         return os.path.join(self.saved_in, "disc.map")
+
+    @property
+    def parts_file(self) -> str:
+        """Which parts of the disc one start of ddrescue reads; there while it runs."""
+        return os.path.join(self.saved_in, "disc.parts")
 
     @property
     def copy(self) -> str:
@@ -7653,26 +7663,57 @@ def _no_room(disc: RescueDisc, size: int) -> str:
     return "" if free >= need else f"'{target}' has room for {_format_size(free)}, a rescue needs {_format_size(need)}"
 
 
-def _ddrescue(disc: RescueDisc, raw: RawDisc, back: bool) -> str:
-    """The command of one start of ddrescue, from the disc's end with BACK. `-J`
-    ends it at once when the drive is lost: without it all the rest would be marked
-    as bad. `yes q`: asked what to do about a list it cannot write, it ends instead
-    of waiting for ever."""
+def stretch_to_enter(path: str, sectors: int) -> Extent | None:
+    """The longest stretch of a disc of SECTORS that ddrescue has not tried, by its
+    list PATH, when it is worth a start of its own and does not reach the disc's end.
+    A piece longer than a cluster that failed as a whole counts as not tried: from
+    the disc's end ddrescue takes 1024 sectors at a time, and one bad one is enough.
+    The list says so then, for that start."""
+    rows = _map_rows(path)
+    for r in tuple(rows):
+        if r.state == "*" and r.end - r.at > CLUSTER * SECTOR:
+            rows = _with_state(rows, Extent(r.at // SECTOR, r.end // SECTOR - 1), "?")
+    parts = [Extent(r.at // SECTOR, r.end // SECTOR - 1) for r in rows if r.state == "?" and r.end < sectors * SECTOR]
+    longest = max(parts, key=lambda p: p.last - p.first, default=None)
+    if longest is None or sectors_in((longest,)) < WORTH_A_START:
+        return None
+    _write_map(path, rows)
+    return longest
+
+
+def _ddrescue(disc: RescueDisc, raw: RawDisc, back: bool, only: tuple[Extent, ...]) -> str:
+    """The command of one start of ddrescue, from the disc's end with BACK; with
+    ONLY, it copies these parts of the disc and leaves their bad spots for a later
+    start. `-J` ends it at once when the drive is lost: without it all the rest
+    would be marked as bad. `yes q`: asked what to do about a list it cannot write,
+    it ends instead of waiting for ever."""
     way = "-R -c 1024" if back else f"-c {CLUSTER}"   # a drive jumps back before every piece
-    return (f"yes q | {disc.tool} -J -b {SECTOR} {way} -r 2 -s {raw.sectors * SECTOR} --mapfile-interval=15 "
+    what = "-r 2"
+    if only:
+        rows = [_MapRow(0, raw.sectors * SECTOR, "?")]
+        for part in only:
+            rows = _with_state(rows, part, "+")
+        _replace_file(disc.parts_file, _map_text(rows), 0o644)
+        what = f"-N -n -m {shlex.quote(disc.parts_file)}"
+    return (f"yes q | {disc.tool} -J -b {SECTOR} {way} {what} -s {raw.sectors * SECTOR} --mapfile-interval=15 "
             f"{shlex.join([raw.device, disc.image, disc.map_file])} > /dev/null")
 
 
 def _read_raw(nimbie: NimbieDevice, status: BatchStatus, disc: RescueDisc, raw: RawDisc, go_on: str,
               check: Callable[[str], None]) -> None:
-    """Read what DISC's image lacks from the RAW disc: at most RESCUE_STARTS starts
-    of ddrescue, each second one from the disc's other end, so that two of them read
-    all before and all behind a place that loses the drive. Returns once all was
-    tried, or the limit ended it (one count over all starts), or the drive shows no
-    disc any more; RescueStopped when ddrescue ended for another reason than the disc."""
+    """Read what DISC's image lacks from the RAW disc, one start of ddrescue after
+    the other, for a place that loses the drive ends one. The first is over the
+    whole disc from its beginning, the next from its end. What then lies untried
+    between two such places is entered in the middle of its longest stretch: more of
+    them often lie close together at both its ends, and not within. After VAIN_JUMPS
+    of these, or none left to enter, the whole disc again, from either end in turn,
+    RESCUE_STARTS in all. Returns once all was tried, or that was it, or the limit
+    ended it (one count over all starts), or the drive shows no disc any more;
+    RescueStopped when ddrescue ended for another reason than the disc."""
     size = raw.sectors * SECTOR
     pace = _ReadPace(disc.limit, size, time.monotonic())
-    most = 0
+    most = whole = vain = 0    # whole: the starts over the whole disc; vain: the last ones into a middle that were
+    lost: bool | None = None   # whether the last start lost the drive; None before the first
 
     def have() -> int:
         nonlocal most
@@ -7680,33 +7721,50 @@ def _read_raw(nimbie: NimbieDevice, status: BatchStatus, disc: RescueDisc, raw: 
             most = max(most, disc.got().read_bytes)
         return most
 
-    for start in range(RESCUE_STARTS):
-        missing = sectors_in(disc.got().missing) * SECTOR
+    while whole < RESCUE_STARTS:
+        got = disc.got()
+        missing = sectors_in(got.missing) * SECTOR
         if not missing:
             return
-        if start:
-            found = raw_disc(nimbie, status, disc.nr, True, check)
+        if lost is not None:
+            found = raw_disc(nimbie, status, disc.nr, lost, check)
             if found is None:
                 return
             raw = found
-            compare_disc(disc, raw, check)   # its tray was open
+            if lost:
+                compare_disc(disc, raw, check)   # its tray was open
         status.update("rescuing")
         check("before ddrescue")
-        back = start % 2 == 1
-        cluster = begin_again(disc.map_file, back) if os.path.lexists(disc.map_file) else None
-        run = CommandRun(size=size, have=have, pace=pace, again=go_on, what="rescue",
-                         says=(f"Going on with the rescue: {_format_size(missing)} of {_format_size(size)} missing"
-                               if start or disc.saved else f"Rescuing the raw disc into '{disc.saved_in}'"))
+        cluster, back, only, says = None, False, (), f"Going on with the rescue: {_format_size(missing)} of {_format_size(size)} missing"
+        if os.path.lexists(disc.map_file):
+            # after the whole disc from its beginning and its end, which an earlier rescue may have done; not later
+            gap = stretch_to_enter(disc.map_file, raw.sectors) if whole in (0, 2) and vain < VAIN_JUMPS else None
+            back = gap is None and whole % 2 == 1
+            cluster = begin_again(disc.map_file, back)
+            if gap and cluster:
+                only = (cluster, Extent((gap.first + gap.last + 1) // 2 // CLUSTER * CLUSTER, gap.last))
+                says += f", from the middle of {_format_size(sectors_in((gap,)) * SECTOR)} not tried yet"
+        if lost is None and not disc.saved:
+            says = f"Rescuing the raw disc into '{disc.saved_in}'"
+        run = CommandRun(size=size, have=have, pace=pace, again=go_on, what="rescue", says=says)
         try:
-            rc, _ = run_command(_ddrescue(disc, raw, back), disc.mount_point, status.disc_nr, status.target_dir,
+            rc, _ = run_command(_ddrescue(disc, raw, back, only), disc.mount_point, status.disc_nr, status.target_dir,
                                 disc.saved_in, run=run)
         finally:
             if cluster is not None:
                 mark_read(disc.map_file, cluster)
-        if rc in (0, READER_TOO_LONG):
+            Path(disc.parts_file).unlink(missing_ok=True)
+        if rc == READER_TOO_LONG or (rc == 0 and not only):
             return
+        lost = rc != 0
+        if not only:
+            whole += 1
+        elif disc.got().read_bytes >= got.read_bytes + WORTH_A_START * SECTOR:
+            vain = 0
+        else:
+            vain += 1
         said = next((x for x in reversed(run.said) if x.startswith("ddrescue: ")), f"ddrescue exited {rc}")
-        if not re.search(r"input file|read error", said, re.I):
+        if lost and not re.search(r"input file|read error", said, re.I):
             raise RescueStopped(said)
 
 
@@ -23731,6 +23789,12 @@ with open(scratch + '/starts', 'a') as f:
 with open(scratch + '/starts') as f:
     nr = len(f.readlines())
 state, good, dead, reads, rested = ['?'] * n, None, False, 0, False
+ours = [True] * n   # -m: the parts of the disc this start may read
+if '-m' in argv:
+    with open(argv[argv.index('-m') + 1]) as f:
+        for at, size, what in [x.split() for x in f][1:]:
+            at, size = int(at, 16) // SEC, int(size, 16) // SEC
+            ours[at:at + size] = [what == '+'] * size
 
 def end(text):
     if not fault.get('no list'):
@@ -23806,13 +23870,13 @@ except OSError as e:
 out = open(image, 'r+b')
 pieces = []
 for i in range(n):
-    if state[i] == '?' and pieces and sum(pieces[-1]) == i and pieces[-1][1] < per:
+    if state[i] == '?' and ours[i] and pieces and sum(pieces[-1]) == i and pieces[-1][1] < per:
         pieces[-1][1] += 1
-    elif state[i] == '?':
+    elif state[i] == '?' and ours[i]:
         pieces.append([i, 1])
 for first, size in reversed(pieces) if back else pieces:
     get(first, size)
-for _ in range(1 + int(argv[argv.index('-r') + 1])):
+for _ in range(0 if '-N' in argv else 1 + int(argv[argv.index('-r') + 1])):
     failed = [i for i in range(n) if state[i] != '+']
     for i in reversed(failed) if back else failed:
         get(i, 1)
@@ -24088,13 +24152,36 @@ the hopper, then:
                     end, out = self.rescued()
                     self.assertEqual(end.end, "gaps", out)
                     missing = self.image_holds_what_the_list_says().missing
-                    behind = tuple(Extent(a, b) for a, b in first_bad)
-                    self.assertEqual(missing[:len(behind)], behind)
-                    self.assertLessEqual(sectors_in(missing), sectors_in((place, *behind)) + 2 * CLUSTER, missing)
-                    self.assertLessEqual(len(self.starts()), RESCUE_STARTS)
-                    self.assertEqual([" -R -c 1024 " in x for x in self.starts()],
-                                     [bool(k % 2) for k in range(len(self.starts()))])
-                    self.assertEqual(self.lost, [False] + [True] * (len(self.starts()) - 1))
+                    if first_bad:
+                        self.assertLess(missing[0].last, CLUSTER, missing)
+                    beside = WORTH_A_START if first_bad else 3 * CLUSTER   # what no start of its own was made for
+                    self.assertLessEqual(sectors_in(missing), sectors_in((place,)) + beside, missing)
+                    self.assertLessEqual(len(self.starts()), RESCUE_STARTS + 2 * VAIN_JUMPS)
+                    self.assertEqual([" -R -c 1024 " in x for x in self.starts()[:2]], [False, True])
+                    self.assertEqual(self.lost[:2], [False, True])
+
+    def test_places_close_together_at_both_ends_of_a_stretch_that_is_well(self) -> None:
+        # disc 394, 2026-12-25: five starts from its two ends brought 35 MB in 32 minutes, for each met the next bad
+        # place; the first one from the middle of the 370 MB between them brought 48.5 MB in one
+        self.build(9000)
+        spots = [(1000 + 40 * k, 1000 + 40 * k) for k in range(9)] + [(8900 - 40 * k, 8900 - 40 * k) for k in range(9)]
+        self.faults(lost=spots, gone=True)
+        end, out = self.rescued()
+        self.assertEqual(end.end, "gaps", out)
+        missing = self.image_holds_what_the_list_says().missing
+        self.assertLess(sectors_in(missing), 2048, missing)   # without the middle: about 5,800
+        self.assertEqual([x for x in missing if x.first < 7500 and x.last > 2000], [])
+        self.assertRegex(out, r"  Going on with the rescue: .* missing, from the middle of 1\d\.\d MB not tried yet\n")
+        self.assertFalse(os.path.exists(f"{self.saved}/disc.parts"))
+
+    def test_a_start_that_met_no_bad_place_leaves_the_tray_shut(self) -> None:
+        self.build(4000)
+        self.faults(lost=[(1000, 1000), (3900, 3900)])
+        self.rescued()
+        ways = ["middle" if " -m " in x else "end" if "-R" in x else "beginning" for x in self.starts()]
+        self.assertEqual(ways[:4], ["beginning", "end", "middle", "middle"])
+        # the first one from a middle met the place near the end, the second one none
+        self.assertEqual(self.lost[:5], [False, True, True, True, False])
 
     def test_another_disc_laid_in_while_the_tray_was_open_adds_nothing(self) -> None:
         real = self.look

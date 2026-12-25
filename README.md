@@ -747,8 +747,9 @@ that in.
 starts (080), so nothing is mixed; `--force` puts it into the Trash, with `<folder>`.
 
 **The drive loses the disc at a bad spot,** though it lies in it: my-nimbie opens the tray,
-waits, closes it again, and the rescue goes on from the disc's other end, up to five times for
-one disc. Should another disc lie in the drive then, the run stops (ERROR 275), as above.
+waits, closes it again, and the rescue goes on: from the disc's other end, then from the middle
+of the longest stretch not tried yet, again and again, and last at the edges of the bad spots.
+Should another disc lie in the drive then, the run stops (ERROR 275), as above.
 
 **It ends** when nothing is left to try, or when it stood still for `rescue_limit` minutes in
 all (30; `--rescue-limit MIN`, `0` = no limit), counted as for `read_limit`, anew after the
@@ -1688,6 +1689,21 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
   PAL DVD) sets it right: 718x574 is then shown as 1021x574.
 - Nothing in the files tells such a disc from a real 4:3 one: look at a picture.
 
+#### 2026-12-25 18:10  #FROM:a DVD-R (Intenso, 3.96 GB) with bad spots in its outer eighth, read by `ddrescue` 1.30 (`-J`) in the HL-DT-ST BD-RE WH16NS58 through my-nimbie; `diskutil info -plist` and `drutil status` of macOS 26.6
+
+- **At a bad spot the drive loses the whole disc:** a read stands for minutes, cannot be ended
+  meanwhile, not by a signal either, and then the drive says "No Media Inserted". The tray out and
+  in once brought the disc back each time my-nimbie did it.
+- **The spots lie in heaps.** From the front and from the end each start met the next one after
+  1 to 25 MB: five starts brought 35 MB in 32 minutes. The first start from the middle of the
+  370 MB between them brought 48.5 MB in one minute.
+- **The length of the disc is `Size`** in `diskutil info -plist` (3,957,260,288 bytes), mounted or
+  not. `TotalSize` is that of the file system while it is mounted (3,956,701,184), 273 sectors less.
+- **`drutil status` may print nothing at all, exit status 0,** right after the tray went in.
+- Another disc, whose copy had lacked 47,616 sectors, was read whole on another day in the same
+  drive without being cleaned; why is not known.
+- `drutil tray close` 4 seconds after `drutil tray eject` did nothing once: the tray stayed out.
+
 #### 2026-12-25 05:14  #FROM:`HandBrakeCLI` 1.12.0 on rescued copies with holes, on a damaged copy of a disc, and on seven intact ones
 
 - **HandBrake ends a film at the first hole** (zeros in a `.VOB`) with exit status 5, `demux error!
@@ -1703,7 +1719,7 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
 
 - **`dvdbackup` reads an image with holes to its end** (it takes the zeros as they are), and its
   copy lacks exactly what ddrescue's list says: 200 and 3,000 sectors in two films, or the 40 of a
-  spot that loses the drive at every start (6 starts, every second one from the end).
+  spot that loses the drive at every start.
 - **It wrote the `.IFO`'s bytes into both files,** the `.IFO` and its spare, the `.BUP`. So a
   hole in the `.IFO` is in both files of the copy though the disc's `.BUP` is whole, and a hole in
   the `.BUP` alone is in neither, though `MISSING.txt` names it.
