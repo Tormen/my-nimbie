@@ -11529,6 +11529,69 @@ def to_import(rows: Iterable[Row], films: Collection[Path], tagged: Mapping[str,
     return ImportSelection(tuple(take), tuple(held))
 
 
+def _part_of(film: Path) -> str:
+    """The name of the copy of FILM, an encoder's, until it is whole: the dot in
+    front hides it from a sorter and from the lookup."""
+    return f".{film.stem.split()[0]}.part"
+
+
+def _drop_parts(folder: Path, form: str) -> None:
+    """Remove the copies that a killed import left in FOLDER, their recordings
+    named by FORM. One that cannot be removed is said."""
+    for name in os.listdir(folder):
+        part = re.fullmatch(r"\.\[([^][]+)\]\.part", name)
+        if part is not None and recording_named(form, part[1]) is not None:
+            try:
+                os.unlink(folder / name)
+            except OSError as e:
+                _say(f"{folder / name} is left of a killed import and cannot be removed: {e.strerror}")
+
+
+def place(film: Path, folder: Path, name: str) -> str:
+    """Move FILM, an encoder's, into FOLDER as NAME. "" when that is done; what
+    could not be cleaned up behind it, in words, the film then being in both
+    places; an OSError, with FILM where it was and nothing of it at NAME, when
+    it was not moved. Nothing is overwritten: a rename would do so, on every
+    disk, and so the name is looked at just before. That is enough while the
+    caller holds the lock of the only program that gives such names."""
+    target = folder / name
+
+    def refuse_a_taken_name() -> None:
+        with contextlib.suppress(FileNotFoundError):
+            os.lstat(target)   # not lexists: it calls a name free when the disk does not answer
+            raise FileExistsError(errno.EEXIST, "that name is taken there", str(target))
+
+    refuse_a_taken_name()
+    try:
+        os.rename(film, target)
+        return ""
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+    part, before = folder / _part_of(film), film.stat()
+    try:
+        with open(film, "rb") as whole, open(part, "wb") as copy:
+            shutil.copyfileobj(whole, copy, 1 << 23)   # not copyfile: a Ctrl-C would wait for its end
+            copy.flush()
+            os.fsync(copy.fileno())
+        now, size = film.stat(), part.stat().st_size
+        if (now.st_size, now.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+            raise OSError(errno.EBUSY, "it was written anew while it was copied", str(film))
+        if size != before.st_size:
+            raise OSError(errno.EIO, f"only {size} of its {before.st_size} bytes arrived", str(part))
+        refuse_a_taken_name()
+        os.rename(part, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(part)
+        raise
+    try:
+        _fsync_dir(str(folder))
+    except OSError as e:
+        return f"{folder} could not be synced: {e.strerror}"
+    return _to_trash(film)
+
+
 def _held_by(row: Row, force: bool) -> str:
     """Why ROW is not to be encoded; "" when it is. FORCE lets those pass that
     the library has, or may have while it could not be asked."""
@@ -26929,6 +26992,207 @@ class TestToImport(unittest.TestCase):
             "[D-243.1] 3f9a21.mkv", "holiday.mkv"))
         self.assertEqual(to_import(iter(rows), films, {}, self.REPLY, force=False),
                          ImportSelection(((rows[0], films[1]), (rows[1], films[0])), ()))
+
+
+def rename_on_two_disks(there: Path) -> Callable[[Any, Any], None]:
+    """A stand-in for os.rename while the folder THERE is on another disk than the rest."""
+    real = os.rename
+
+    def rename(old: Any, new: Any) -> None:
+        if (there in Path(old).parents) != (there in Path(new).parents):
+            raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), str(old), None, str(new))
+        real(old, new)
+    return rename
+
+
+def killed(what: Callable[[], object]) -> int:
+    """Do WHAT in a child: the signal that ended it, 0 for none."""
+    child = os.fork()
+    if child == 0:
+        try:
+            what()
+        finally:
+            os._exit(0)
+    return os.WTERMSIG(os.waitpid(child, 0)[1])
+
+
+def die(*_: object, **__: object) -> NoReturn:
+    """What a kill does: no cleanup runs."""
+    os.kill(os.getpid(), signal.SIGKILL)
+    raise AssertionError("alive")
+
+
+class TestPlace(unittest.TestCase):
+    """place: an encoded film moves into the folder for new recordings, or stays whole where it was."""
+
+    NAME: Final = "S03E05 - 2017-01-23 [D-042.1] Quiz Night.mkv"
+    PART: Final = ".[D-042.1].part"
+
+    def setUp(self) -> None:
+        from unittest import mock
+        self.s = Path(new_scratch())
+        self.new, self.bin = self.s / "library" / ",new", self.s / "bin of the trash"
+        self.film = self.s / "encoded" / "[D-042.1] 3f9a21.mkv"
+        for folder in (self.new, self.bin, self.film.parent):
+            folder.mkdir(parents=True)
+        self.film.write_bytes(b"film" * 1000)
+        self.rename = os.rename
+        self.patch(os, "rename", rename_on_two_disks(self.s / "library"))
+        self.patch(sys.modules[__name__], "_to_trash", self.to_trash)
+        self.mock = mock
+
+    def patch(self, whose: object, name: str, stand_in: object) -> None:
+        from unittest import mock
+        patch = mock.patch.object(whose, name, stand_in)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def to_trash(self, path: Path) -> str:
+        os.replace(path, self.bin / path.name)
+        return ""
+
+    def place(self) -> str:
+        return place(self.film, self.new, self.NAME)
+
+    def refused(self, code: int) -> OSError:
+        """What place raised, of errno CODE: the film is as it was."""
+        before = self.film.read_bytes()
+        with self.assertRaises(OSError) as got:
+            self.place()
+        self.assertEqual((got.exception.errno, self.film.read_bytes(), os.listdir(self.bin)), (code, before, []))
+        return got.exception
+
+    def there(self) -> list[str]:
+        return sorted(os.listdir(self.new))
+
+    def one_disk(self) -> None:
+        self.patch(os, "rename", self.rename)
+
+    def test_on_one_disk_the_film_itself_moves(self) -> None:
+        self.one_disk()
+        file = self.film.stat().st_ino
+        self.assertEqual(self.place(), "")
+        self.assertEqual(((self.new / self.NAME).stat().st_ino, self.there(), self.film.exists(), os.listdir(self.bin)),
+                         (file, [self.NAME], False, []))
+
+    def test_on_another_disk_a_whole_copy_and_the_film_in_the_trash(self) -> None:
+        whole = self.film.read_bytes()
+        self.assertEqual(self.place(), "")
+        self.assertEqual(((self.new / self.NAME).read_bytes(), self.there()), (whole, [self.NAME]))
+        self.assertEqual((os.listdir(self.film.parent), (self.bin / self.film.name).read_bytes()), ([], whole))
+
+    def test_a_taken_name_is_never_overwritten(self) -> None:
+        taken = self.new / self.NAME
+        for disks in ("two disks", "one disk"):
+            for what, make in (("a film", lambda: taken.write_text("another film")), ("a mark", taken.touch),
+                               ("a link to nothing", lambda: taken.symlink_to("/no/such/film")), ("a folder", taken.mkdir)):
+                with self.subTest(disks=disks, what=what):
+                    make()
+                    before = taken.lstat()
+                    self.assertEqual(self.refused(errno.EEXIST).strerror, "that name is taken there")
+                    self.assertEqual(((taken.lstat().st_ino, taken.lstat().st_mtime_ns, taken.lstat().st_size), self.there()),
+                                     ((before.st_ino, before.st_mtime_ns, before.st_size), [self.NAME]))
+                    taken.rmdir() if what == "a folder" else taken.unlink()
+            self.one_disk()
+
+    def test_a_name_taken_while_the_film_is_copied_is_not_overwritten(self) -> None:
+        real = shutil.copyfileobj
+
+        def copy(whole: Any, copy: Any, length: int) -> None:
+            real(whole, copy, length)
+            (self.new / self.NAME).write_text("another film")
+        self.patch(shutil, "copyfileobj", copy)
+        self.refused(errno.EEXIST)
+        self.assertEqual(((self.new / self.NAME).read_text(), self.there()), ("another film", [self.NAME]))
+
+    def test_a_disk_that_does_not_tell_whether_the_name_is_taken_gets_nothing(self) -> None:
+        (self.new / self.NAME).write_text("another film")
+        real = os.lstat
+
+        def lstat(path: Any, **more: Any) -> os.stat_result:
+            if str(path) == str(self.new / self.NAME):
+                raise OSError(errno.ETIMEDOUT, os.strerror(errno.ETIMEDOUT))
+            return real(path, **more)
+        with self.mock.patch.object(os, "lstat", lstat):
+            self.refused(errno.ETIMEDOUT)
+        self.one_disk()
+        with self.mock.patch.object(os, "lstat", lstat):
+            self.refused(errno.ETIMEDOUT)
+        self.assertEqual((self.new / self.NAME).read_text(), "another film")
+
+    def test_what_ends_a_copy_leaves_the_film_and_no_part(self) -> None:
+        def full(whole: Any, copy: Any, _length: int) -> None:
+            copy.write(whole.read(1000))
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+        def cut_short(whole: Any, copy: Any, _length: int) -> None:
+            copy.write(whole.read(1000))
+
+        def written_anew(whole: Any, copy: Any, _length: int) -> None:
+            copy.write(whole.read())
+            self.film.write_bytes(b"MORE" * 1000)   # as long as before
+            os.utime(self.film, ns=(0, self.film.stat().st_mtime_ns + 1))
+
+        def grown(whole: Any, copy: Any, _length: int) -> None:
+            time_before = self.film.stat().st_mtime_ns
+            copy.write(whole.read())
+            self.film.write_bytes(b"film" * 1001)
+            os.utime(self.film, ns=(time_before, time_before))
+
+        def full_at_the_sync(_fd: int) -> None:
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        for whose, name, stand_in, code, why in (
+                (shutil, "copyfileobj", full, errno.ENOSPC, "No space left on device"),
+                (os, "fsync", full_at_the_sync, errno.ENOSPC, "No space left on device"),
+                (shutil, "copyfileobj", cut_short, errno.EIO, "only 1000 of its 4000 bytes arrived"),
+                (shutil, "copyfileobj", written_anew, errno.EBUSY, "it was written anew while it was copied"),
+                (shutil, "copyfileobj", grown, errno.EBUSY, "it was written anew while it was copied")):
+            with self.subTest(what=stand_in.__name__), self.mock.patch.object(whose, name, stand_in):
+                with self.assertRaises(OSError) as got:
+                    self.place()
+                self.assertEqual((got.exception.errno, got.exception.strerror), (code, why))
+                self.assertEqual((self.there(), self.film.exists(), os.listdir(self.bin)), ([], True, []))
+        with self.mock.patch.object(shutil, "copyfileobj", self.mock.Mock(side_effect=KeyboardInterrupt)):
+            self.assertRaises(KeyboardInterrupt, self.place)
+        self.assertEqual((self.there(), self.film.exists()), ([], True))
+
+    def test_what_fails_behind_it_is_said_and_the_film_stays_too(self) -> None:
+        no_sync = OSError(errno.EIO, os.strerror(errno.EIO))
+        for name, stand_in, why in (("_to_trash", self.mock.Mock(return_value="trash [1]: no room"), "trash [1]: no room"),
+                                    ("_fsync_dir", self.mock.Mock(side_effect=no_sync),
+                                     f"{self.new} could not be synced: Input/output error")):
+            with self.subTest(what=name), self.mock.patch.object(sys.modules[__name__], name, stand_in):
+                self.assertEqual(self.place(), why)
+                self.assertEqual((self.there(), self.film.exists(), os.listdir(self.bin)), ([self.NAME], True, []))
+                (self.new / self.NAME).unlink()
+
+    def test_a_folder_that_is_not_there_takes_nothing(self) -> None:
+        self.new.rmdir()
+        self.refused(errno.ENOENT)
+
+    def test_a_kill_leaves_a_part_that_the_next_run_removes(self) -> None:
+        def half(whole: Any, copy: Any, _length: int) -> None:
+            copy.write(whole.read(1000))
+            copy.flush()
+            die()
+        for name, whose, stand_in in (("copyfileobj", shutil, half), ("fsync", os, die)):
+            with self.subTest(at=name):
+                with self.mock.patch.object(whose, name, stand_in):
+                    self.assertEqual(killed(self.place), signal.SIGKILL)
+                self.assertEqual((self.there(), self.film.exists()), ([self.PART], True))
+                others = [".[D-042.1].txt", ".[holiday].part", "[D-042.1].part"]
+                for other in others:
+                    (self.new / other).touch()
+                _drop_parts(self.new, "D-{{disc}}.{{title}}")
+                self.assertEqual(self.there(), sorted(others))
+                for other in others:
+                    (self.new / other).unlink()
+
+    def test_a_part_that_is_still_there_is_written_over(self) -> None:
+        (self.new / self.PART).write_bytes(b"x" * 9000)
+        whole = self.film.read_bytes()
+        self.assertEqual(self.place(), "")
+        self.assertEqual(((self.new / self.NAME).read_bytes(), self.there()), (whole, [self.NAME]))
 
 
 class TestFilmName(unittest.TestCase):
