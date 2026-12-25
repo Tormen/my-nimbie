@@ -673,7 +673,8 @@ batch, after a crash or a Ctrl-C too, goes on counting where the last one stoppe
 
 A `batch` without `--max` reads until the hopper is empty, so discs can be added on
 top while it runs: once a disc has dropped and the tray is closed, the reader runs for
-minutes and no wheel turns. With `front_bin_capacity` discs in the front bin (30;
+minutes and no wheel turns. That holds for the hopper's last disc too: once it is out, the
+batch looks at the hopper again. With `front_bin_capacity` discs in the front bin (30;
 `--front-bin N`) it pauses with nothing in the drive, `PAUSED: the front bin is full`,
 until the bin is emptied: `y` at its terminal (`q` ends the batch), or `my-nimbie empty`
 (or `my-nimbie unpause`) from another one. Each of them sets the count to 0. A bin emptied
@@ -780,19 +781,20 @@ A `batch` that ends normally closes with `Batch ended: <why>`, then
 `Processed: <n>`: the number of disc lines it wrote to the result file. `<why>` is
 `--max N reached`, `max_discs N reached (config)`, `the hopper looks empty`, or
 `q typed while the front bin was full` (or the space below the Nimbie) at a bin's
-pause. The batch decides "empty" from bit 1 alone, and a disc lying flat in the
-hopper reads 0 too, so the line before it names the raw bits and says to look:
+pause. The batch decides "empty" from bit 1 alone, read once the hopper's last disc
+is out of the drive, and a disc lying flat in the hopper reads 0 too, so the line
+before it names the raw bits and says to look:
 
 ```
-  #208: bit 1 reads 0 (0001011xx) after #208 landed: the hopper looks
+  #208: bit 1 reads 0 (0000001xx) after #208 was out: the hopper looks
   empty; a disc lying flat reads 0 too: look
 ```
 
 When the load for the next disc finds bit 1 at 0 with the tray out, no disc is
 placed and the line reads `at #209: bit 1 reads 0 (0000011xx) with the tray out:
 the hopper looks empty, no disc placed; ...`. Under `--dry` it reads `#3: [DRY-RUN]
-the demo hopper is empty after #3`. `next` ends with the same `#208: ... landed` line
-when bit 1 reads 0 after its disc.
+the demo hopper is empty after #3`. `next` ends with the line `#208: bit 1 reads 0 (...)
+after #208 landed: ...` when bit 1 read 0 once its disc lay on the tray.
 
 A `batch` or `next` that stops on an error ends with the summary, then its stop, last:
 `ERROR <code> [<rc>]: stopped at <what>: <where the disc is>`, what is known, a `-` line

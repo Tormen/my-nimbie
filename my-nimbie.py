@@ -4647,12 +4647,13 @@ def drutil_media() -> str:
 FLAT_TOO: Final = "a disc lying flat reads 0 too: look"
 
 
-def landed_last(nr: int, raw: str) -> str:
+def landed_last(nr: int, raw: str, when: Literal["landed", "was out"] = "landed") -> str:
     """The line after #NR, the disc bit 1 calls the hopper's last; RAW is the
-    state that said so, "" from the dry device, which reads none: no bit named."""
+    state that said so, read once #NR had landed on the tray or was out of the
+    drive (WHEN); "" from the dry device, which reads none: no bit named."""
     if not raw:
         return f"  #{nr}: [DRY-RUN] the demo hopper is empty after #{nr}"
-    return f"  #{nr}: bit 1 reads 0 ({raw}) after #{nr} landed: the hopper looks empty; {FLAT_TOO}"
+    return f"  #{nr}: bit 1 reads 0 ({raw}) after #{nr} {when}: the hopper looks empty; {FLAT_TOO}"
 
 
 def hopper_empty(raw: str) -> NoReturn:
@@ -10473,10 +10474,13 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         why = ""   # the summary's `Batch ended: <why>`; every break of the loop below sets it
 
         while True:
-            if loaded.hopper != "more":   # "last": the disc just read was the hopper's last by bit 1
-                msg(landed_last(index_val, loaded.raw))
-                why = "the hopper looks empty"
-                break
+            if loaded.hopper != "more":   # "last" by bit 1 when it landed: a read ago, and the hopper may be filled since
+                now = nimbie.read_or_stop(index_val) if loaded.raw else None   # None: the dry device
+                if now is None or not now["disc_available"]:
+                    msg(landed_last(index_val, now["raw"] if now else "", "was out"))
+                    why = "the hopper looks empty"
+                    break
+                msg(f"  Hopper: bit 1 reads 1 ({now['raw']}): discs were added since #{index_val} was loaded; the batch goes on")
 
             _wait_if_paused(status)
 
@@ -23040,7 +23044,7 @@ case " $(cat '{S}/bad') " in *" $1 "*) exit 2 ;; esac
     def test_i_the_hoppers_last_disc_unreadable_ends_the_batch(self) -> None:
         rc, out = self._batch("1", mode="drop-args")   # load_disc returns "last"
         self.assertEqual((rc, self._drops()), (0, ["below 1"]), out[-1500:])
-        self.assertIn("\n  #1: bit 1 reads 0 (0001011xx) after #1 landed: the hopper looks empty; "
+        self.assertIn("\n  #1: bit 1 reads 0 (000000000) after #1 was out: the hopper looks empty; "
                       "a disc lying flat reads 0 too: look\n", out)
         self.assertIn("\n  Batch ended: the hopper looks empty (flavor: ", out)
 
@@ -24358,12 +24362,13 @@ class TestRescueRun(_DamagedDisc):
         if there and mounts:
             Path(self.s, "mounted").write_text(f"{self.s}/mnt\n")
 
-    def go(self, *argv: str, hopper: Sequence[Mapping[str, object]] = (), mounts: bool = True,
-           **patched: Any) -> tuple[int, str]:
+    def go(self, *argv: str, hopper: Sequence[Mapping[str, object]] = (), added: Sequence[Mapping[str, object]] = (),
+           mounts: bool = True, **patched: Any) -> tuple[int, str]:
         """my-nimbie ARGV over a HOPPER of discs, each by its faults and, unless
-        MOUNTS is False, mounted once it is loaded: its rc and output."""
+        MOUNTS is False, mounted once it is loaded, with the discs ADDED while
+        the hopper's last one is read: its rc and output."""
         from unittest import mock
-        left = list(hopper)
+        left, later = list(hopper), list(added)
         Path(self.s, "calls").touch()
 
         def load(*_a: object) -> Loaded:
@@ -24372,7 +24377,11 @@ class TestRescueRun(_DamagedDisc):
             self.comes_back_now()
             self.faults(**left.pop(0))
             self.in_drive(True, mounts)
-            return LOADED if left else Loaded("last", "0001011xx")
+            if left:
+                return LOADED
+            left.extend(later)   # laid in once this one has landed
+            later.clear()
+            return Loaded("last", "0001011xx")
 
         def drop(where: str) -> Callable[..., None]:
             def dropped(_d: NimbieDevice, nr: int | None, _read: bool = False, *_a: object, **_kw: object) -> None:
@@ -24403,7 +24412,8 @@ class TestRescueRun(_DamagedDisc):
         stand_ins: dict[str, Any] = {
             "READER_POLL_S": 0.01, "_to_trash": trashed, "person_here": lambda: False, "_get_mount_size": mount_size,
             "end_stopped": killed, "_start_status_json_collector": nothing, **patched}
-        with fake_usb(FakeDev()), mock.patch.multiple(NimbieDevice, load_disc=load, eject_accept=drop("front"),
+        hopper_bit = IdleDev(fn=lambda _d, bits: bits[0] + ("1" if left else "0") + bits[2:])
+        with fake_usb(hopper_bit), mock.patch.multiple(NimbieDevice, load_disc=load, eject_accept=drop("front"),
                                                       eject_reject=drop("below")), \
                 mock.patch.multiple(sys.modules[__name__], **stand_ins), \
                 mock.patch.object(sys, "argv", ["my-nimbie", "--config", f"{self.s}/conf", *argv]), \
@@ -24440,6 +24450,16 @@ class TestRescueRun(_DamagedDisc):
         """The line that goes on with #43's rescue."""
         return shlex.join(["my-nimbie", "--config", f"{self.s}/conf", "next", "readdvd", *flags,
                            "--resume", self.saved])
+
+    def test_discs_added_while_the_hoppers_last_one_is_read_are_read_by_the_same_batch(self) -> None:
+        # real case 2026-12-25: disc 391 landed as the only one, three more were laid in during its read, and the
+        # batch ended with "the hopper looks empty" while `my-nimbie status` said "Disc available: True"
+        rc, out = self.go("batch", "--offset", "41", "readdvd", hopper=[{}], added=[{}, {}, {}])
+        self.assertEqual((rc, self.drops), (0, ["front 42", "front 43", "front 44", "front 45"]), out)
+        self.assertEqual(out.count("\n  Hopper: bit 1 reads 1 (010000000): discs were added since #42 was loaded; "
+                                   "the batch goes on\n"), 1, out)
+        self.assertIn("\n  #45: bit 1 reads 0 (000000000) after #45 was out: the hopper looks empty; ", out)
+        self.assertEqual(out.count("Batch ended: the hopper looks empty"), 1, out)
 
     def test_a_batch_whose_middle_disc_gives_all_of_it_to_the_rescue(self) -> None:
         rc, out = self.go("batch", "--offset", "41", "readdvd", hopper=[{}, self.ONCE, {}])
