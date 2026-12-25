@@ -7184,6 +7184,73 @@ def raw_disc(nimbie: NimbieDevice, status: BatchStatus, nr: int, lost: bool,
     return RawDisc(_raw_device(devices[0]), sectors)
 
 
+SAME_PLACES: Final = 32       # places of a saved rescue compared with the disc in the drive
+SAME_DISC_S: Final = 120.0    # after this long no further place is read: a damaged disc answers slowly
+
+
+@dataclasses.dataclass(frozen=True)
+class Compared:
+    """A disc beside the image of a saved rescue: how many PLACES hold the same,
+    and the first sector where the two DIFFER, None when none does."""
+    places: int
+    differs: int | None
+
+
+def _sector(f: IO[bytes], at: int) -> bytes:
+    """Sector AT of F, b"" when it does not read."""
+    try:
+        f.seek(at * SECTOR)
+        data = f.read(SECTOR)
+    except OSError:
+        return b""
+    return data if len(data) == SECTOR else b""
+
+
+def same_disc(disc: RawDisc, image: str, got: RescueMap, check: Callable[[str], None]) -> Compared:
+    """Whether DISC is the one whose rescue holds GOT in IMAGE: up to SAME_PLACES
+    sectors, spread evenly over all that was read, are read from the disc again
+    and compared. One of zeros tells nothing, and one that no longer reads neither:
+    both are passed over. A disc of another length differs at its end. The disc is
+    read in a thread: one that does not answer holds up neither the limit
+    (SAME_DISC_S) nor CHECK, the caller's look at a stop request."""
+    saved = os.path.getsize(image) // SECTOR
+    if disc.sectors != saved:
+        return Compared(0, min(disc.sectors, saved))
+    read = got.read_bytes // SECTOR
+    end = time.monotonic() + SAME_DISC_S
+    same: list[int] = []
+    differs: list[int] = []
+
+    def compare() -> None:
+        try:
+            with open(disc.device, "rb", buffering=0) as raw, open(image, "rb") as f:
+                for nth in sorted({i * read // SAME_PLACES for i in range(SAME_PLACES)}) if read else ():
+                    at = nth
+                    for gap in got.missing:   # the NTH of the sectors read, counted past the gaps
+                        if gap.first > at:
+                            break
+                        at += gap.last - gap.first + 1
+                    if time.monotonic() >= end:
+                        return
+                    was = _sector(f, at)
+                    now = _sector(raw, at) if any(was) else b""
+                    if now and now != was:
+                        differs.append(at)
+                        return
+                    if now:
+                        same.append(at)
+        except OSError as e:
+            dbg(f"same_disc: {disc.device} or {image} does not open: {e.strerror}")
+
+    look = threading.Thread(target=compare, name="same-disc", daemon=True)
+    look.start()
+    while look.is_alive() and time.monotonic() < end:
+        check("while the disc was compared with the saved rescue")
+        look.join(0.1)
+    dbg(f"same_disc: {len(same)} places the same, differs at {differs}")
+    return Compared(len(same), differs[0] if differs else None)
+
+
 # ---------------------------------------------------------------------------
 # Resolve batch flavor → on_load key + target_dir
 # ---------------------------------------------------------------------------
@@ -22237,6 +22304,85 @@ class TestRawDisc(_EjectRun):
                 found, out = self.raw(media, length=length)
                 self.assertIsNone(found)
                 self.assertEqual(out, f"  WARNING: Disc #44: the raw disc cannot be read: {why}\n")
+
+
+class TestSameDisc(unittest.TestCase):
+    """same_disc: whether the disc in the drive is the one of a saved rescue."""
+
+    SECTORS: Final = 4000
+
+    def setUp(self) -> None:
+        s = new_scratch()
+        self.image, self.raw = os.path.join(s, "disc.iso"), os.path.join(s, "rdisk4")
+
+    @staticmethod
+    def film(seed: int, zeros: Extent | None = None) -> bytes:
+        """A disc of SECTORS, each unlike every other and unlike another SEED's; the sectors ZEROS are empty."""
+        part = [f"{seed} {i}".encode().ljust(SECTOR, b".") for i in range(TestSameDisc.SECTORS)]
+        if zeros is not None:
+            part[zeros.first:zeros.last + 1] = [bytes(SECTOR)] * (zeros.last - zeros.first + 1)
+        return b"".join(part)
+
+    def compared(self, image: bytes, raw: bytes, *missing: Extent) -> Compared:
+        """same_disc of the disc RAW beside IMAGE, in which MISSING lacks (it is made zeros here)."""
+        saved = bytearray(image)
+        for gap in missing:
+            saved[gap.first * SECTOR:(gap.last + 1) * SECTOR] = bytes((gap.last - gap.first + 1) * SECTOR)
+        Path(self.image).write_bytes(saved)
+        Path(self.raw).write_bytes(raw)
+        got = RescueMap(missing, (self.SECTORS - sectors_in(missing)) * SECTOR)
+        return same_disc(RawDisc(self.raw, len(raw) // SECTOR), self.image, got, lambda _when: None)
+
+    def test_the_same_disc_is_the_same_at_every_place(self) -> None:
+        self.assertEqual(self.compared(self.film(1), self.film(1), Extent(100, 300), Extent(3990, 3999)),
+                         Compared(32, None))
+
+    def test_another_film_of_the_same_length_differs(self) -> None:
+        self.assertEqual(self.compared(self.film(1), self.film(2), Extent(0, 299)), Compared(0, 300))
+        half = self.film(1)[:2000 * SECTOR] + self.film(2)[2000 * SECTOR:]   # the same up to there
+        self.assertEqual(self.compared(self.film(1), half), Compared(16, 2000))
+
+    def test_the_same_film_on_a_shorter_disc_differs_at_its_end(self) -> None:
+        self.assertEqual(self.compared(self.film(1), self.film(1)[:3900 * SECTOR]), Compared(0, 3900))
+        self.assertEqual(self.compared(self.film(1), self.film(1) + bytes(SECTOR)), Compared(0, 4000))
+
+    def test_a_rescue_that_only_holds_the_discs_beginning_goes_on(self) -> None:
+        self.assertEqual(self.compared(self.film(1), self.film(1), Extent(200, 3999)), Compared(32, None))
+
+    def test_five_sectors_are_five_places(self) -> None:
+        self.assertEqual(self.compared(self.film(1), self.film(1), Extent(0, 1999), Extent(2005, 3999)),
+                         Compared(5, None))
+        self.assertEqual(self.compared(self.film(1), self.film(2), Extent(0, 3999)), Compared(0, None))
+
+    def test_places_of_zeros_and_places_that_no_longer_read_tell_nothing(self) -> None:
+        # disc 435: the first index file, read once, does not read any more; and the end of the disc is empty
+        real = _sector
+
+        def worn(f: IO[bytes], at: int) -> bytes:
+            return b"" if f.name == self.raw and at < 500 else real(f, at)
+        from unittest import mock
+        film = self.film(1, zeros=Extent(3500, 3999))
+        with mock.patch.object(sys.modules[__name__], "_sector", worn):
+            self.assertEqual(self.compared(film, film), Compared(24, None))
+
+    def test_a_disc_that_does_not_answer_is_not_waited_for(self) -> None:
+        import contextlib
+        from unittest import mock
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        real = _sector
+
+        def stuck(f: IO[bytes], at: int) -> bytes:
+            if f.name == self.raw and at >= 1000:
+                gate.wait(10)
+            return real(f, at)
+        with mock.patch.object(sys.modules[__name__], "_sector", stuck), \
+                mock.patch.object(sys.modules[__name__], "SAME_DISC_S", 0.3):
+            self.assertEqual(self.compared(self.film(1), self.film(1)), Compared(8, None))
+        os.remove(self.raw)
+        with contextlib.redirect_stderr(None):   # a device that is gone: no place can be compared
+            self.assertEqual(same_disc(RawDisc(self.raw, self.SECTORS), self.image,
+                                       RescueMap((), self.SECTORS * SECTOR), lambda _when: None), Compared(0, None))
 
 
 class TestExistingTarget(unittest.TestCase):
