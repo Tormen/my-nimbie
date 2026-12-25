@@ -1711,6 +1711,7 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
 - **With `--no-dvdnav` it reads on behind the hole,** exit status 0: 43:12 of the 43:13 min, and 43:41
   of 44:03 where 3,000 sectors are missing, which is the 22 s that `ddrescue`'s list says. It then
   does not say that something is missing: compare the film's length with the title's.
+- A hole that reaches the title's end gives exit status 5 this way too; the film up to the hole is whole.
 - **On seven intact discs both ways gave the same picture,** byte for byte.
 - When a write of the film is refused, it ends at once with exit status 4.
 
