@@ -14923,12 +14923,21 @@ def outlives(s: str) -> bool:
 
 
 def write_fake_tool(s: str, name: str, body: str) -> str:
-    """Write <S>/bin/NAME, a dash script running BODY ({S} replaced by S); its path."""
+    """Write <S>/bin/NAME, a dash script running BODY ({S} replaced by S,
+    {P} by this process's pid); its path."""
     path = os.path.join(s, "bin", name)
     with open(path, "w") as f:
-        f.write("#!/bin/dash\n" + body.replace("{S}", s))
+        f.write("#!/bin/dash\n" + body.replace("{S}", s).replace("{P}", str(os.getpid())))
     os.chmod(path, 0o755)
     return path
+
+
+def wait_flag(flag: str) -> str:
+    """Dash wait loop until FLAG exists, or until the test process ({P}),
+    this script's parent ($PPID), or scratch {S} is gone."""
+    return (f"while [ ! -f '{flag}' ]; do "
+            f"[ -d '{{S}}' ] && kill -0 {{P}} 2>/dev/null && kill -0 \"$PPID\" 2>/dev/null || exit 1; "
+            f"sleep 0.05; done")
 
 
 def _scratch_conf(s: str) -> str:
@@ -22576,11 +22585,11 @@ class TestFrontBin(unittest.TestCase):
         # NOT pause at 27 accepted, but after 27 more (at 48); `my-nimbie empty`
         # at that pause resets to 0 and resumes the batch.
         s = new_scratch()
-        reader = _FAKE_TOOLS["reader"] + """[ -n "$2" ] || exit 0
+        reader = _FAKE_TOOLS["reader"] + f"""[ -n "$2" ] || exit 0
 echo x > "$2/x"
 if [ "$1" = 22 ]; then
-    touch '{S}/at-22'
-    while [ ! -f '{S}/go-22' ]; do sleep 0.05; done
+    touch '{{S}}/at-22'
+    {wait_flag("{S}/go-22")}
 fi
 """
         write_fake_tool(s, "reader", reader)
@@ -22654,9 +22663,10 @@ fi
         self.assertEqual(len(_read_lines(FRONT_BIN_FILE)), 8)
 
     # A reader that waits, once <scratch>/hold exists, until <scratch>/go does
-    HELD_READER: Final = TestBatchCount.READER + """[ -f '{S}/hold' ] || exit 0
-touch '{S}/at'
-while [ ! -f '{S}/go' ]; do sleep 0.05; done
+    HELD_READER: Final = TestBatchCount.READER + f"""[ -f '{{S}}/hold' ] || exit 0
+echo $$ > '{{S}}/child'
+touch '{{S}}/at'
+{wait_flag("{S}/go")}
 """
 
     @staticmethod
@@ -22750,15 +22760,79 @@ while [ ! -f '{S}/go' ]; do sleep 0.05; done
         self.assertIn("ERROR 232 [1]: stopped at the front bin: nothing moved, nothing in hand", child_output(scratch()))
         self.assertEqual(self._discs(), 0)
 
+    def test_p_a_killed_test_run_leaves_no_reader_running(self) -> None:
+        # real case 2026-12-25 16:08 (ada): pid 88750, '/bin/dash .../5/bin/reader', parent 1,
+        # ran for 32 hours after its test run was killed.
+        # 1. Batch killed with SIGKILL while reader waits (reader reparented to PID 1); no `go` file.
+        s = new_scratch()
+        write_fake_tool(s, "reader", self.HELD_READER)
+        self._touch("hold")
+        child = self._start(hopper=1)
+        self._reading(child)
+        os.killpg(child.pid, signal.SIGKILL)
+        child.wait(timeout=30)
+        self.assertFalse(outlives(s), "reader outlived its killed batch")
+
+        # 2. Test runner itself killed with SIGKILL while batch is still waiting on reader; no `go` file.
+        s2 = new_scratch()
+        launcher = (
+            "import importlib.machinery, importlib.util, os, sys\n"
+            "loader = importlib.machinery.SourceFileLoader('my_nimbie', sys.argv[1])\n"
+            "spec = importlib.util.spec_from_file_location('my_nimbie', sys.argv[1], loader=loader)\n"
+            "assert spec is not None and spec.loader is not None\n"
+            "m = importlib.util.module_from_spec(spec)\n"
+            "sys.modules['my_nimbie'] = m\n"
+            "spec.loader.exec_module(m)\n"
+            "s = m.scratch()\n"
+            "m.write_fake_tool(s, 'reader', m.TestFrontBin.HELD_READER)\n"
+            "open(os.path.join(s, 'hold'), 'w').close()\n"
+            "child = m.start_child_case('stopped', 'empty-after-1', 'batch')\n"
+            "with open(os.path.join(s, 'batch.pid.tmp'), 'w') as f:\n"
+            "    f.write(str(child.pid))\n"
+            "os.replace(os.path.join(s, 'batch.pid.tmp'), os.path.join(s, 'batch.pid'))\n"
+            "child.wait()\n"
+        )
+        runner = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", launcher, os.path.realpath(__file__)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True, env=test_env(s2))
+        batch_pid: int | None = None
+        try:
+            deadline = _real_monotonic() + 60
+            while not (os.path.exists(os.path.join(s2, "at")) and os.path.exists(os.path.join(s2, "batch.pid"))):
+                self.assertIsNone(runner.poll(), child_output(s2))
+                self.assertLess(_real_monotonic(), deadline, child_output(s2))
+                _real_sleep(0.05)
+            batch_pid = int(Path(s2, "batch.pid").read_text())
+            os.kill(runner.pid, signal.SIGKILL)
+            runner.wait(timeout=30)
+            self.assertFalse(outlives(s2), "reader outlived its killed test runner")
+        finally:
+            if runner.poll() is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(runner.pid, signal.SIGKILL)
+                runner.wait()
+            if batch_pid is not None:
+                end = _real_monotonic() + 10
+                while _real_monotonic() < end:
+                    try:
+                        os.kill(batch_pid, 0)
+                    except ProcessLookupError:
+                        break
+                    _real_sleep(0.05)
+                else:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(batch_pid, signal.SIGKILL)
+
     def test_h_empty_below_is_independent_and_resumes_lower_bin_pause(self) -> None:
         # `empty below` resets the space below the Nimbie without touching the front bin;
         # plain `empty` does not resume a lower-bin pause, `empty below` does.
         s = new_scratch()
-        reader = _FAKE_TOOLS["reader"] + """[ -n "$2" ] || exit 0
+        reader = _FAKE_TOOLS["reader"] + f"""[ -n "$2" ] || exit 0
 echo x > "$2/x"
 if [ "$1" = 2 ]; then
-    touch '{S}/at-2'
-    while [ ! -f '{S}/go-2' ]; do sleep 0.05; done
+    touch '{{S}}/at-2'
+    {wait_flag("{S}/go-2")}
 fi
 exit 2
 """
@@ -23015,8 +23089,8 @@ echo 'padding 255 blocks'
 
     # run 16, 2026-12-20: disc 391's read went on for 200 minutes, about 2 for each bad spot, and 15 more
     # hours to come; the owner: "a 15min a DVD should be stopped", "15min = 3x regular time"
-    SLOW: Final = READER.replace("*) exit 2 ;;", """*) trap '' TERM; echo 'Error reading VTS_01_3.VOB'
-    sleep 300 ;;""")
+    SLOW: Final = READER.replace("*) exit 2 ;;", f"""*) trap '' TERM; echo 'Error reading VTS_01_3.VOB'
+    {wait_flag("{S}/never")} ;;""")
 
     def test_m_a_read_past_its_limit_is_ended_and_the_disc_drops_below(self) -> None:
         t0 = _real_monotonic()
