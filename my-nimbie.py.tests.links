@@ -443,3 +443,4 @@ _drop_parts	TestCatalogImport.test_what_a_killed_run_left_half_goes_though_its_f
 _import	TestCatalogImport.test_dry_after_a_killed_run_changes_nothing	--dry
 _held_alone	TestCatalogImport.test_only_one_import_at_a_time	
 _held_alone	TestCatalogImport.test_the_sorter_keeps_the_lock_when_its_import_is_killed	
+already	TestSettle.test_a_proposed_day_that_the_library_has_says_so	a day only proposed, and a file of it in the library

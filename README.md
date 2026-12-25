@@ -487,7 +487,7 @@ damaged copies are named on the screen.
 | `episode`, `folge` | The guide's number for that day, and the running number where the guide's title is one, such as `Folge 788` |
 | `library` | What your library has of it: the numbers of the file, or its name. One number of a double is enough, as its file may hold both; `note` then says which it is. A file with its number under another day does not count and is named in `note` |
 | `menu` | The text of the DVD's menu |
-| `note` | What speaks for the proposal, or the days to choose from when there are several; why something is missing, or why your answer does not count |
+| `note` | What speaks for the proposal, and whether the library has that day already, or the days to choose from when there are several; why something is missing, or why your answer does not count |
 | `dir`, `copy` | The DVD folder, empty when the copy is gone, and six characters naming its content |
 
 The lists are made anew by every run and are read-only. Write into `answers.tsv`

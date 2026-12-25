@@ -12112,6 +12112,12 @@ class _Lookup:
             return tuple(file for file in that_day if file in part or file in whole), "the library has that day"
         return tuple(part), f"the library has {in_words(there, 'and')} only" if there else ""
 
+    def already(self, day: datetime.date, seconds: int) -> str:
+        """A note on the files for which the library has the broadcast of DAY, for
+        a recording of SECONDS that it is only proposed for; "" when it has none."""
+        there, note = self.library(day, self.episodes(day, seconds)[0])
+        return f"{note or 'the library has that day'}: {_first_named(there)}" if there else ""
+
     def elsewhere(self, episodes: Sequence[str]) -> str:
         """A note on the first file that has one of the numbers EPISODES, of which
         there is none under the recording's day; "" when no file has one."""
@@ -12281,6 +12287,8 @@ def settle(discs: Mapping[int, Disc], answers: Answers, replies: Mapping[str, Se
         if proposal is not None and not (row.episodes or row.omit or row.unreadable):
             proposed = proposal.day()
             notes.append(_proposal_note(proposal))
+            if proposed is not None and not row.library:
+                notes.append(lookups[row.series or ""].already(proposed, row.seconds))
         return dataclasses.replace(row, proposed=proposed, note="; ".join(filter(None, notes)))
 
     return tuple(map(finished, rows))
@@ -29403,6 +29411,25 @@ class TestSettle(unittest.TestCase):
         rows = self.settle("Quiz Night 15.1.18", "Quiz Night", "Quiz Night 18.1.18")
         self.assertEqual((rows["D-243.2"].proposed, rows["D-243.2"].note),
                          (None, "2018-01-15 or a day the guide lacks"))
+
+    def test_a_proposed_day_that_the_library_has_says_so(self) -> None:
+        # 60 of 167 proposed days were in the library, and only who accepted one learnt it, a run later
+        proposed = "proposed: after 2018-01-08 (D-243.1), before 2018-01-22 (D-243.3), 45 min"
+        held = ("/l/s26/S26E446 - 2018-01-15_Quiz.mkv", "2018-01-15", "")
+        for files, note in (
+                ((), ""), ((held,), "; the library has that day: S26E446 - 2018-01-15_Quiz.mkv"),
+                ((held, ("/l/b.mkv", "2018-01-15", "S07E02")), "; the library has that day: b.mkv"),
+                ((held, ("/l/c.mkv", "2018-01-15", "")), "; the library has that day: S26E446 - 2018-01-15_Quiz.mkv, "
+                 "and 1 file more"),
+                ((("/l/S07E03.mkv", "2018-01-22", "S07E03"),), ""), ((("/l/[D-243.2].mkv", "", ""),), "")):
+            with self.subTest(files):
+                row = self.settle("Quiz Night 8.1.18", "Quiz Night", "Quiz Night 22.1.18", held=files)["D-243.2"]
+                self.assertEqual((row.proposed, row.note), (self.day("2018-01-15"), proposed + note))
+                self.assertEqual(len(row.library), int("[D-243.2]" in str(files)))   # a day proposed is no day it has
+        row = self.settle("Quiz Night 5.2.18", ("Quiz Night", 5400), "Quiz Night 19.2.18",
+                          held=(("/l/S07E07.mkv", "2018-02-12", "S07E07"),))["D-243.2"]
+        self.assertEqual(row.proposed, self.day("2018-02-12"))
+        self.assertTrue(row.note.endswith("90 min; the library has S07E07 only: S07E07.mkv"), row.note)
 
     def test_a_disc_nobody_knows_parts_its_neighbours(self) -> None:
         def disc(number: int, written: str, name: str, seconds: int) -> Disc:
