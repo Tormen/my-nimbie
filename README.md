@@ -537,8 +537,8 @@ there by its name, and a file of the library that has neither a day nor a number
 guide can be any recording: how many there are of both is said. A film in the library goes
 by its file's name: what is wrong there is corrected there, not in `answers.tsv`. While a
 line of `answers.tsv` that says `omit`, or cannot be read, names no recording of the lists,
-nothing is encoded: it may be meant for one that would be. A `#` in front keeps such a line
-for later.
+nothing is encoded or imported: it may be meant for one that would be. A `#` in front keeps
+such a line for later.
 
 **Encoder interface.** `--ready` prints, and `--encode` passes on standard input, a table in
 UTF-8 with a tab between the columns and a header: `disc title length dir output`. `dir` is

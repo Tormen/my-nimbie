@@ -11489,7 +11489,7 @@ def to_encode(rows: Iterable[Row], there: Collection[str], force: bool) -> Selec
     return Selection(tuple(take), tuple(encoded), tuple(held))
 
 
-# Why an encoded film stays where it is: the lines of README's table, in its order
+# Why an encoded film stays where it is; of two reasons the first counts
 _Stays = Literal["another copy", "omit", "unreadable", "another file", "day proposed", "several episodes", "no number",
                  "no next number"]
 
@@ -12076,8 +12076,8 @@ def _tell_held(chosen: ImportSelection, tagged: Mapping[str, tuple[HeldFile, ...
         if stays == "another copy":
             _tell(f"{stay} {film.name} is not named by the copy known now, {row.reference}",
                   "the disc was read again since, or the film was renamed",
-                  f"put it into the Trash and encode the disc again; a film of that copy is `{_encoded_name(row)}"
-                  f"{film.suffix}`")
+                  f"put it into the Trash; the film of that copy is `{_encoded_name(row)}{film.suffix}`, which --encode "
+                  f"makes")
         elif stays == "unreadable":
             _tell(f"{stay} your answer does not count", row.unreadable, f"put it right in {ANSWERS_FILE}, {again}")
         elif stays == "another file" and row.recording not in told:
@@ -28408,7 +28408,7 @@ class TestCatalogImport(_CatalogTest):
     def in_library(self, *recordings: str, folder: str = "s03") -> list[str]:
         return sorted(f"library/Quiz Night/{folder}/{self.NAMES[recording]}" for recording in recordings)
 
-    # -- the design's examples --
+    # -- what is placed, and what waits --
 
     def test_the_import_and_one_that_ends_the_wait(self) -> None:
         for recording in ("D-243.1", "D-243.2", "D-209.2"):
@@ -28659,8 +28659,8 @@ exec sleep 30
         self.assertEqual((rc, out, sorted(self.encoded.iterdir())), (
             1, [f"0 placed; sorting: {self.COMMAND}", "  (what the sorter says)"], sorted((old, new))))
         self.assertIn("D-243.1 not placed: [D-243.1] 81c0de.mkv is not named by the copy known now, 3f9a21 why: the "
-                      "disc was read again since, or the film was renamed way on: put it into the Trash and encode the "
-                      "disc again; a film of that copy is `[D-243.1] 3f9a21.mkv`", said)
+                      "disc was read again since, or the film was renamed way on: put it into the Trash; the film of "
+                      "that copy is `[D-243.1] 3f9a21.mkv`, which --encode makes", said)
         self.assertIn(f"D-243.1 not placed: another file has its tag; keep one of them {new} {old}", said)
 
     def test_two_films_with_one_tag_are_named_once_together(self) -> None:
