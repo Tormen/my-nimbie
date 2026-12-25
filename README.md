@@ -2355,8 +2355,9 @@ tracks disc on an *open* tray). This creates a blind spot for crash recovery.
 my-nimbie works around this by also querying `drutil status` on macOS. If `drutil`
 reports media present and the Nimbie says tray is closed with no disc on tray, then
 a disc is in the closed drive. A failed `drutil status` is no answer: it stops the
-run (ERROR 127), never read as an empty drive. One that prints nothing at all, rc 0, is
-asked again for 30 s: a drive did that right after its tray closed on a damaged disc.
+run (ERROR 127), never read as an empty drive. One that gives no answer, as it hangs or
+prints nothing at all, is asked again for 5 minutes: a drive that still tries to read a bad
+spot, or just took in a damaged disc, does that.
 
 ---
 

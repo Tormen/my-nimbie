@@ -890,7 +890,7 @@ TRAY_OPEN_S: Final = 15.0     # TRAY_OPEN_OK: bit 5 reads 1 at two reads 1 s apa
 BIT3_WAIT_S: Final = 5.0      # bit 3 is polled (1 s) this long after an open: how late it reports is not observed
 RETRACT_S: Final = 0.8        # after S07, before the state read and the close (README "Dropper Retraction Delay")
 DRUTIL_S: Final = 30.0        # `drutil status`
-DRUTIL_QUIET_S: Final = 30.0  # how long it may answer nothing at all (rc 0), as while the drive takes its disc in
+DRIVE_BUSY_S: Final = 300.0   # how long it is asked again: a drive at a bad spot of its disc answers nobody for minutes
 # The waits of `eject` and `reject`
 PRE_LIFT_S: Final = 1.0       # after the open (TRAY_OPEN_OK), before the bit-3 poll and LIFT
 LIFT_SETTLE_S: Final = 16.0   # after LIFT's AT+O, before the state read that says whether it lifted
@@ -4627,22 +4627,32 @@ def in_drive(evidence: str) -> NoReturn:
     stop("124", "load", Place("D", "?"), f"a disc is in the drive: {evidence}")
 
 
-def drutil_media(place: Place = Place("N")) -> str:
+def drutil_media(place: Place = Place("N"), check: Callable[[str], None] = lambda _when: None) -> str:
     """What `drutil status` shows in the drive: its `Type:` ("" for No Media).
-    One that answers nothing (rc 0, no output) is asked again for DRUTIL_QUIET_S:
-    a drive that just took its disc in did so. One that fails (rc != 0, a timeout,
-    still no `Type:` line) stops 127 at PLACE, where the caller knows the disc is."""
-    end = time.monotonic() + DRUTIL_QUIET_S
+    One that gives no answer, as it hangs or prints nothing (rc 0), is asked again
+    for DRIVE_BUSY_S, CHECK called in between: a drive that still tries to read a
+    bad spot, or just took its disc in, does so. One that fails (rc != 0, no `Type:`
+    line) or stays silent stops 127 at PLACE, where the caller knows the disc is."""
+    end = time.monotonic() + DRIVE_BUSY_S
+    told, why = False, ""
     while True:
+        r = None
         try:
             r = run_tool("drutil", "status", timeout=DRUTIL_S)
-        except (OSError, subprocess.SubprocessError) as e:   # subprocess.TimeoutExpired
+        except (OSError, subprocess.SubprocessError) as e:
             why = f"{type(e).__name__}: {e}"
-            break
-        if r.returncode == 0 and not (r.stdout + r.stderr).strip() and time.monotonic() < end:
-            dbg("drutil_media: `drutil status` answered nothing; asked again")
+            if not isinstance(e, subprocess.TimeoutExpired):
+                break
+            if not told:
+                print(f"  The drive does not answer yet (busy with a bad spot?): asked again, up to {DRIVE_BUSY_S / 60:.0f} min")
+            told = True
+        if time.monotonic() < end and (r is None or (r.returncode == 0 and not (r.stdout + r.stderr).strip())):
+            check("while the drive did not answer")
+            dbg("drutil_media: `drutil status` gave no answer; asked again")
             time.sleep(1)
             continue
+        if r is None:
+            break
         types = [ln.split("Type:", 1)[1].split("Name:", 1)[0].strip() for ln in r.stdout.splitlines() if "Type:" in ln]
         if r.returncode == 0 and types:
             dbg(f"drutil_media: Type: {types[0]}")
@@ -7423,7 +7433,7 @@ def raw_disc(nimbie: NimbieDevice, status: BatchStatus, nr: int, lost: bool,
         warn(f"Disc #{nr}: the raw disc cannot be read: {why}")
 
     end = time.monotonic() + RAW_DISC_S
-    while not (media := drutil_media()) and not lost and time.monotonic() < end:
+    while not (media := drutil_media(Place("D", nr), check)) and not lost and time.monotonic() < end:
         check("while the drive looked at its disc")
         time.sleep(1)
     if lost or not media:
@@ -23635,15 +23645,38 @@ class TestRawDisc(_EjectRun):
             self.assertEqual(found, RawDisc(f"{scratch()}/rdisk4", 1932256))
 
     def test_a_drive_that_answers_nothing_after_its_tray_closed_is_asked_again(self) -> None:
+        from unittest import mock
         # disc 394, 2026-12-25 17:18: `drutil status` gave rc 0 and no line once, and that ended the rescue (127)
         found, out = self.raw(self.NONE, after=self.shown("/dev/disk4"), quiet=3)
         self.assertEqual(found, RawDisc(f"{scratch()}/rdisk4", 4194304), out)
-        with self.assertRaises(Stopped) as e:
+        with mock.patch.dict(globals(), DRIVE_BUSY_S=5.0), self.assertRaises(Stopped) as e:
             self.raw(self.NONE, after=self.shown("/dev/disk4"), quiet=99)
         said = e.exception.stop.line()
         self.assertIn("stopped at drutil status: #44 ", said)
         self.assertIn("in the closed drive", said)
         self.assertNotIn("nothing in hand", said)
+
+    def test_a_drive_still_busy_with_the_bad_spot_is_waited_for(self) -> None:
+        # disc 435, 2026-12-25 18:55: the reader had given up at a bad spot, the drive had not; `drutil status` hung for
+        # 30 s, and that ended the run before its rescue (127), "nothing in hand", though the disc lay in the drive
+        from unittest import mock
+        real, hung = run_tool, [0]
+
+        def busy(name: str, *args: str, **kw: Any) -> subprocess.CompletedProcess[str]:
+            if name == "drutil" and args == ("status",) and hung[0] < 4:
+                hung[0] += 1
+                raise subprocess.TimeoutExpired(["/usr/bin/drutil", "status"], 30.0)
+            return real(name, *args, **kw)
+        with mock.patch.dict(globals(), run_tool=busy):
+            found, out = self.raw(self.shown("/dev/disk4"))
+        self.assertEqual((found, hung), (RawDisc(f"{scratch()}/rdisk4", 4194304), [4]), out)
+        self.assertEqual(out.count("  The drive does not answer yet (busy with a bad spot?): asked again, up to 5 min\n"), 1)
+        hung[0] = -999
+        with mock.patch.dict(globals(), run_tool=busy, DRIVE_BUSY_S=5.0), self.assertRaises(Stopped) as e:
+            self.raw(self.shown("/dev/disk4"))
+        said = e.exception.stop.line()
+        self.assertIn("stopped at drutil status: #44 in the closed drive", said)
+        self.assertIn("timed out after 30.0 seconds", said)
 
     def test_a_disc_just_loaded_is_waited_for_and_its_tray_stays_shut(self) -> None:
         # 206 loads: macOS mounted the disc 6 s on average after the 5 s a load waits, 30 s at most
