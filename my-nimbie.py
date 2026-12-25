@@ -12196,6 +12196,9 @@ def _place_each(take: Iterable[tuple[Row, Path]], show: Series, sort_folder: Pat
             why = (e.strerror or str(e)) + (f": {e.filename}" if e.filename else "")
             _tell(f"{row.recording}  not placed: it stays {film}", why, "put that right, then run this again")
             continue
+        except SystemExit:   # a signal: its handler ends the run; the film can be in both places by now
+            _say(f"Interrupted at {row.recording}: run this again, before you change an answer")
+            raise
         placed[row.recording] = sort_folder / name
         if left:
             wrong = True
@@ -28739,6 +28742,24 @@ exec sleep 30
         self.assertEqual(said, f"D-243.1 not placed: it stays {film} why: that name is taken there: {mark} way on: put "
                          "that right, then run this again")
         self.assertEqual((film.exists(), mark.stat().st_size), (True, 0))
+
+    def test_a_ctrl_c_while_a_film_is_copied_says_where_it_stopped(self) -> None:
+        """2026-12-25: a Ctrl-C ended the copy of a film with status 130 and not one word."""
+        from unittest import mock
+        film = self.film("D-243.1")
+        self.patch("rename", rename_on_two_disks(self.library), os)
+
+        def ctrl_c(whole: Any, copy: Any, _size: int) -> None:
+            copy.write(whole.read(3))
+            signal_handler(signal.SIGINT, None)
+        said = io.StringIO()
+        with (mock.patch.object(sys.modules[__name__], "_copy_film", ctrl_c), contextlib.redirect_stderr(said),
+              contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as got):
+            self.catalog("--import", "quiz-night")
+        self.assertEqual(got.exception.code, 130)
+        self.assertIn("\nInterrupted at D-243.1: run this again, before you change an answer\n", said.getvalue())
+        self.assertEqual((self.there(), self.sorted), ([f"encoded/{film.name}"], []))
+        self.assertEqual(self.import_it()[1][-1], "1 arrived")
 
     def test_what_could_not_go_to_the_trash_is_said(self) -> None:
         from unittest import mock
