@@ -7027,6 +7027,97 @@ def disc_files(image: str, missing: Iterable[Extent]) -> tuple[DiscFile, ...]:
     return tuple(sorted(files, key=lambda x: x.first))
 
 
+PLACE_S: Final = 0.5   # seconds of picture a lost place costs beside its own length (README, 2026-12-23 12:17)
+_INDEX: Final = re.compile(r"(?:VIDEO_TS|VTS_(\d\d)_0)\.IFO")   # its group: the title set, none for the whole disc's
+
+
+@dataclasses.dataclass(frozen=True)
+class Lost:
+    """What TITLE lost: about SECONDS of its OF_SECONDS, in PLACES of its film."""
+    title: int
+    seconds: float
+    of_seconds: int
+    places: int
+
+
+def lost_film(files: Iterable[DiscFile], missing: Iterable[Extent], titles: Iterable[Title]) -> tuple[Lost, ...]:
+    """What the MISSING sectors of a disc with FILES cost TITLES, those that lost
+    something; () when no film is among them. The time a gap takes is its share of
+    the title's sectors: a title lies in one piece on the disc. () too when an
+    index file (.IFO) has a gap: what it says of the times cannot be trusted."""
+    gaps = tuple(missing)
+    film: dict[int, int] = {}   # each title set's film: the disc's sector it starts at
+    for x in files:
+        if _INDEX.fullmatch(x.name) and gaps_in(gaps, x.first, x.sectors):
+            return ()
+        if m := re.fullmatch(r"VTS_(\d\d)_1\.VOB", x.name):
+            film[int(m[1])] = x.first
+    lost: list[Lost] = []
+    for t in titles:
+        first, last = min(c.first for c in t.cells), max(c.last for c in t.cells)
+        hit = gaps_in(gaps, film[t.title_set] + first, last - first + 1) if t.title_set in film else ()
+        if hit:
+            seconds = t.seconds * sectors_in(hit) / (last - first + 1) + PLACE_S * len(hit)
+            lost.append(Lost(t.number, seconds, t.seconds, len(hit)))
+    return tuple(lost)
+
+
+def _span(seconds: float) -> str:
+    """SECONDS as a person says a loss: `35 s`, `47 min`."""
+    return f"{seconds:.0f} s" if seconds < 90 else f"{seconds / 60:.0f} min"
+
+
+def _clock(seconds: int) -> str:
+    """SECONDS as a player shows a playing time: `2:27:59`."""
+    return f"{seconds // 3600}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+
+
+def lost_in_all(lost: Iterable[Lost], titles: Iterable[Title], missing: Iterable[Extent], sectors: int) -> str:
+    """How much of a disc of SECTORS is gone, in one phrase: the time LOST of all
+    its TITLES, or, where no time is known, the MISSING bytes."""
+    seconds = sum(x.seconds for x in lost)
+    if seconds:
+        return f"about {_span(seconds)} of {_clock(sum(t.seconds for t in titles))} lost"
+    return f"{_format_size(sectors_in(missing) * SECTOR)} of {_format_size(sectors * SECTOR)} missing"
+
+
+def _gap_line(x: DiscFile, lost: int, titles: Iterable[Title]) -> str:
+    """MISSING.txt's line for an index or menu file X with LOST sectors gone."""
+    if m := _INDEX.fullmatch(x.name):
+        its = [t.number for t in titles if m[1] and t.title_set == int(m[1])]
+        what = f"title{'s' * (len(its) > 1)} {in_words(its, 'and')}" if its else "its titles" if m[1] else "the disc"
+        what += " may not play"
+    elif x.name.endswith(".BUP"):
+        what = f"the spare copy of {x.name[:-4]}.IFO"
+    else:
+        what = "a menu may not show"
+    return f"  {x.name}  {lost} of {x.sectors} sectors: {what}"
+
+
+def missing_text(nr: int, why: str, files: Iterable[DiscFile], missing: tuple[Extent, ...], titles: tuple[Title, ...],
+                 sectors: int, again: str) -> str:
+    """MISSING.txt of disc #NR, a disc of SECTORS whose copy is not whole: WHY in
+    one phrase, what each title lost, the index and menu files with a gap, and
+    AGAIN, the command that goes on. That one only while a sector is MISSING:
+    otherwise wiping the disc cannot help."""
+    listed = tuple(files)
+    lines = [f"Disc #{nr}: {why}"]
+    for x in lost_film(listed, missing, titles):
+        lines.append(f"  title {x.title:<3} {_span(x.seconds)} of {_clock(x.of_seconds)}, "
+                     f"in {x.places} place{'s' * (x.places > 1)}")
+    for x in listed:
+        gone = sectors_in(gaps_in(missing, x.first, x.sectors))
+        if gone and not re.fullmatch(r"VTS_\d\d_[1-9]\.VOB", x.name):
+            lines.append(_gap_line(x, gone, titles))
+    gone = sectors_in(missing)
+    lines += ["", f"{gone} of {sectors} sectors missing "
+                  f"({_format_size(gone * SECTOR)} of {_format_size(sectors * SECTOR)})."]
+    if gone:
+        lines += ["To go on: wipe the disc from the middle to the rim, put it alone into", "the hopper, then:",
+                  f"  {again}"]
+    return "\n".join(lines) + "\n"
+
+
 # ---------------------------------------------------------------------------
 # Resolve batch flavor → on_load key + target_dir
 # ---------------------------------------------------------------------------
@@ -9892,22 +9983,24 @@ def _tail(cells: tuple[Extent, ...]) -> list[Extent]:
     return tail
 
 
-def _check_film(title: Title, film: _Film) -> None:
-    """Raise UnusableCopy when FILM, the files of TITLE's set, lacks part of the title."""
+def _check_film(title: Title, film: _Film, gaps: bool) -> None:
+    """Raise UnusableCopy when FILM, the files of TITLE's set, lacks part of the
+    title; with GAPS its last sectors may be zeros."""
     need, have = max(c.last for c in title.cells) + 1, film.sectors()
     if need > have:
         raise UnusableCopy(f"title {title.number} is cut off: it needs {need} sectors, the copy has {have}: still being "
                            "read, or damaged")
-    if all(film.all_zero(part) for part in _tail(title.cells)):
+    if not gaps and all(film.all_zero(part) for part in _tail(title.cells)):
         raise UnusableCopy(f"title {title.number} ends in zeros: read the disc again")
 
 
-def read_titles(video_ts: Path) -> tuple[Title, ...]:
+def read_titles(video_ts: Path, gaps: bool = False) -> tuple[Title, ...]:
     """The titles of the copy whose folder VIDEO_TS is this one, in the
     player's order. A copy that lacks film raises UnusableCopy: a file missing
     or unreadable, a cell past the end of the files, or a title whose last
-    sectors are all zeros. A hole INSIDE a title passes: finding one takes
-    reading the whole film."""
+    sectors are all zeros; that one not with GAPS, for a copy whose gaps are known
+    (a rescued disc's). A hole INSIDE a title passes: finding one takes reading
+    the whole film."""
     sets: dict[int, tuple[_Index, _Film]] = {}
     titles: list[Title] = []
     try:
@@ -9921,7 +10014,7 @@ def read_titles(video_ts: Path) -> tuple[Title, ...]:
                                    _Film.of(video_ts, title_set))
             titles.append(_title(sets[title_set][0], title_set, inner, number))
         for title in recordings(titles, 0):   # each film once: the older recorder lists every title twice
-            _check_film(title, sets[title.title_set][1])
+            _check_film(title, sets[title.title_set][1], gaps)
     except OSError as e:
         raise UnusableCopy(f"{os.path.basename(str(e.filename or video_ts))}: {e.strerror}") from e
     if not titles:
@@ -21919,6 +22012,83 @@ class TestDiscFiles(unittest.TestCase):
             self.assertEqual(disc_files(self.image, ()), ())
 
 
+class TestMissingText(unittest.TestCase):
+    """lost_film and missing_text: what the gaps of a rescued disc cost, title by title."""
+
+    # three films of a set each, the second one in two files, their index files before them
+    FILES: Final = (DiscFile("VIDEO_TS.IFO", 300, 10), DiscFile("VIDEO_TS.VOB", 310, 50),
+                    DiscFile("VTS_01_0.IFO", 400, 20), DiscFile("VTS_01_1.VOB", 1000, 430_000),
+                    DiscFile("VTS_02_0.IFO", 431_000, 21),
+                    DiscFile("VTS_02_1.VOB", 432_000, 200_000), DiscFile("VTS_02_2.VOB", 632_000, 234_000),
+                    DiscFile("VTS_02_0.BUP", 866_000, 21), DiscFile("VTS_03_0.IFO", 867_000, 20),
+                    DiscFile("VTS_03_1.VOB", 868_000, 428_000))
+    TITLES: Final = (Title(1, 2953, 1, (Extent(0, 429_999),)), Title(2, 2989, 2, (Extent(0, 433_999),)),
+                     Title(3, 2937, 3, (Extent(0, 427_999),)))
+    SECTORS: Final = 1_296_955
+    AGAIN: Final = "my-nimbie next readdvd --resume '/out/043 - DVD.RESCUE'"
+
+    @staticmethod
+    def spots(first: int, count: int, sectors: int) -> list[Extent]:
+        """COUNT bad spots of SECTORS in all, 10,000 sectors apart from FIRST on."""
+        small = sectors // count
+        sizes = [small] * (count - 1) + [sectors - small * (count - 1)]
+        return [Extent(first + 10_000 * i, first + 10_000 * i + n - 1) for i, n in enumerate(sizes)]
+
+    def text(self, *missing: Extent, titles: tuple[Title, ...] = TITLES) -> str:
+        why = lost_in_all(lost_film(self.FILES, missing, titles), titles, missing, self.SECTORS)
+        return missing_text(43, why, self.FILES, missing, titles, self.SECTORS, self.AGAIN)
+
+    def test_a_rescue_with_41_bad_spots_in_three_films(self) -> None:
+        # the numbers of the trial: 2173 sectors in 41 places
+        missing = [*self.spots(5_000, 15, 220), *self.spots(440_000, 12, 146), *self.spots(870_000, 14, 1807)]
+        self.assertEqual(self.text(*missing), """\
+Disc #43: about 35 s of 2:27:59 lost
+  title 1   9 s of 0:49:13, in 15 places
+  title 2   7 s of 0:49:49, in 12 places
+  title 3   19 s of 0:48:57, in 14 places
+
+2173 of 1296955 sectors missing (4.2 MB of 2.5 GB).
+To go on: wipe the disc from the middle to the rim, put it alone into
+the hopper, then:
+  my-nimbie next readdvd --resume '/out/043 - DVD.RESCUE'
+""")
+
+    def test_a_gap_across_two_files_of_a_film_is_one_place(self) -> None:
+        self.assertEqual(lost_film(self.FILES, [Extent(631_000, 632_999)], self.TITLES),
+                         (Lost(2, 2989 * 2000 / 434_000 + 0.5, 2989, 1),))
+        self.assertIn("  title 2   14 s of 0:49:49, in 1 place\n", self.text(Extent(631_000, 632_999)))
+
+    def test_an_index_file_with_a_gap_has_its_line_and_no_time_is_said(self) -> None:
+        gaps = (Extent(431_005, 431_007), Extent(5_000, 5_099))
+        self.assertEqual(self.text(*gaps), """\
+Disc #43: 206.0 KB of 2.5 GB missing
+  VTS_02_0.IFO  3 of 21 sectors: title 2 may not play
+
+103 of 1296955 sectors missing (206.0 KB of 2.5 GB).
+To go on: wipe the disc from the middle to the rim, put it alone into
+the hopper, then:
+  my-nimbie next readdvd --resume '/out/043 - DVD.RESCUE'
+""")
+        # an index file that cannot be read at all: which titles are its own is not known either
+        self.assertIn("  VTS_02_0.IFO  3 of 21 sectors: its titles may not play\n", self.text(*gaps, titles=()))
+        self.assertIn("  VIDEO_TS.IFO  1 of 10 sectors: the disc may not play\n", self.text(Extent(300, 300)))
+
+    def test_the_other_small_files_say_what_they_are_for(self) -> None:
+        text = self.text(Extent(300 + 10, 300 + 11), Extent(866_000, 866_000), Extent(868_000, 868_099))
+        self.assertIn("Disc #43: about 1 s of 2:27:59 lost\n  title 3   1 s of 0:48:57, in 1 place\n"
+                      "  VIDEO_TS.VOB  2 of 50 sectors: a menu may not show\n"
+                      "  VTS_02_0.BUP  1 of 21 sectors: the spare copy of VTS_02_0.IFO\n", text)
+
+    def test_sectors_of_no_file_cost_no_film(self) -> None:
+        self.assertEqual(lost_film(self.FILES, [Extent(0, 299), Extent(1_296_000, 1_296_954)], self.TITLES), ())
+
+    def test_with_nothing_missing_wiping_the_disc_is_not_proposed(self) -> None:
+        self.assertEqual(missing_text(43, "the reader exited 139 on the image", self.FILES, (), self.TITLES,
+                                      self.SECTORS, self.AGAIN),
+                         "Disc #43: the reader exited 139 on the image\n\n"
+                         "0 of 1296955 sectors missing (0 B of 2.5 GB).\n")
+
+
 class TestExistingTarget(unittest.TestCase):
     """An existing target folder stops the run with the disc in the drive (D): v2.3
     took a folder at least the disc's size for "already read", ACCEPTed the disc
@@ -25044,6 +25214,13 @@ class TestReadTitles(_CopyTest):
         # disc 351: the file has its full length, and nothing from some sector on
         self.one_set([(2700, [(0, 99)]), (2700, [(100, 299)])], 300, zeros=range(250, 300))
         self.assertEqual(self.unusable(), "title 2 ends in zeros: read the disc again")
+
+    def test_a_copy_with_known_gaps_may_end_in_zeros(self) -> None:
+        self.one_set([(2700, [(0, 99)]), (2700, [(100, 299)])], 300, zeros=range(250, 300))
+        self.assertEqual([t.seconds for t in read_titles(self.video_ts, gaps=True)], [2700, 2700])
+        _write_film(self.video_ts / "VTS_01_1.VOB", 200)
+        with self.assertRaisesRegex(UnusableCopy, "title 2 is cut off"):
+            read_titles(self.video_ts, gaps=True)
 
     def test_the_recorders_own_padding_is_no_hole(self) -> None:
         self.one_set([(2700, [(0, 299)])], 300, zeros=range(300 - 29, 300))
