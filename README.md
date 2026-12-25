@@ -212,7 +212,7 @@ See also the vendor's [Operation manual](#operation-manual-the-vendors).
 | `cancel` | Cancel a running batch/next (sends SIGINT to the process) |
 | `reset` | Show the device state; bootloader recovery; `--check-gripper`, the marker's last exit |
 | `camera [--seconds N] [-- <command>]` | Film the Nimbie: a still, N seconds, or a command while it runs (see [Filming the Nimbie](#filming-the-nimbie)) |
-| `catalog` | List the recordings on the finished DVD copies, one list for each show, and give them to an encoder (see [Naming Recordings with `catalog`](#naming-recordings-with-catalog)) |
+| `catalog` | List the recordings on the finished DVD copies, one list for each show, give them to an encoder, and bring its films into the library (see [Naming Recordings with `catalog`](#naming-recordings-with-catalog)) |
 
 ### Global Options
 
@@ -329,6 +329,7 @@ a path it is printed to stdout)
     on_validate =                        # optional validation command
     get_episode_infos =                  # `catalog`'s lookup, e.g. my-plex --get-episode-infos {{series}}
     encode =                             # `catalog`'s encoder (see "Encoder interface")
+    sort_episodes =                      # `catalog`'s sort command (see "Into the library")
 ```
 
 Available variables in commands (`$VAR` or `${VAR}` syntax):
@@ -348,7 +349,7 @@ Available variables in commands (`$VAR` or `${VAR}` syntax):
     rip_dvd = /Volumes/ext-data/
     rip_audiocd = /Volumes/ext-data/
     read_dvd = /Volumes/ext-data/
-    encoded =                            # where `catalog`'s encoder writes to
+    encoded =                            # where `catalog`'s encoder writes to, and `--import` takes from
 ```
 
 **`[naming]`** -- per-disc subdirectory naming:
@@ -394,6 +395,7 @@ Available variables in commands (`$VAR` or `${VAR}` syntax):
 [catalog]
     min_minutes = 2                        # shorter titles are clips and not listed
     recording_tag = D-{{disc}}.{{title}}   # a recording's name for good
+    sort_folder =                          # a show's folder for new recordings (see "Into the library")
 
 [series]
     # <its list> = <its name in the library> | <other words the menus use for it>, ...
@@ -546,6 +548,62 @@ its suffix: `.mkv`, `.mp4`, `.m4v` or `.avi`. Until the film is whole, it has an
 such as `<output>.mkv.UNFINISHED`. An encoder also gets the descriptor of a lock that it
 holds until it ends, so a second one is refused.
 
+**Into the library.** `--import SERIES` gives each encoded film of the series its name,
+moves it into the show's folder for new recordings and runs your sort command, which puts
+it into its season:
+
+    S03E05 - 2017-01-23 [D-042.1] Quiz Night.mkv
+
+Answer first what you can, such as from the discs' sleeves: until a film is moved,
+`answers.tsv` says what it is; from then on its name does. Encoding need not wait.
+
+A recording without a number in `episode` waits: its day may still be found. `-F` takes it
+too, as `SxxExx`, and the sort command gives it the show's next number:
+
+    SxxExx - [D-042.2] Quiz Night.mkv   becomes   S04E13 - [D-042.2] ...
+
+Where the show has no next number, it says why, and the film stays; an episode you type in
+`answers.tsv` helps then. A recording for which the list proposes a day, or whose day has
+several episodes, waits for your answer, also with `-F`.
+
+With recordings named, only those are moved; the sort command takes all that waits for the
+show, as it always does. Then it says where each film is: `arrived`, `still waiting` in the
+folder, `nowhere`, or `not known` while the library cannot be asked. Whether Plex shows it
+already is said by the sort command.
+
+Nothing is overwritten, and nothing is put away for you: where a name is taken, or another
+file has a film's tag, the encoded film stays in its folder, all of them are named, and you
+choose. What waits is sorted all the same. After a stop run the command again, before you
+change an answer. Where the stop left a film in both places, it says so: put one into the
+Trash.
+
+The name in brackets is how a film is found again: keep it when you rename one. A film that
+waits is yours: write its number at the start of its name and run the command again. A film
+that is gone from the library is offered by `--encode` again; `--encode -F` encodes the
+others again too, and the next import leaves such a second film where it is and names both.
+A film whose recording is in no show's list is named too, and stays.
+
+When a disc with a bad copy was read again, put the film made from the bad copy into the
+Trash yourself: an old film is known by its copy's six characters alone, and they stay the
+same where only the picture's bytes changed.
+
+The show's folder has to be reachable from the machine that has the copies, and one catalog
+imports into a library, not two. `--dry` shows each move and the command that would follow,
+and does neither; whether a film is there already it tells only by its tag.
+
+```ini
+[catalog]
+    sort_folder = ,new
+
+[commands]
+    sort_episodes = my-plex {{series}} --sort-new
+```
+
+`sort_folder` is the folder, in each show's own, that your sort command takes new
+recordings from; it is made when it is missing.
+
+`--ready`, `--encode` and `--import` take a show by its list too: `quiz-night.tsv`.
+
 **What is kept.** `.catalog/discs.json`, beside the copies, holds what was read from each
 disc, so a menu is read once, and a recording keeps its row when you remove its copy.
 Without that file everything is read again, from the copies that are left. It also holds
@@ -557,12 +615,15 @@ answers.
 `--dry` reads and says the same, writes no list and starts no encoder. `-V` also names each
 recording on the screen. While one run brings the lists up to date, another is refused;
 while an encoder is at work, so is a second one, but the lists can be made and `--ready` asked.
+An import is refused while another one, or its sort command, is at work.
 
 **Exit status.** 0: done; copies that are not usable are only named. 1 with an `ERROR`:
 it stopped there. When the config is refused, `answers.tsv` is gone or cannot be read, or
 another run is active, the lists stay as they were. 1 without one: an answer, a menu or a
 show's guide could not be read, or a list is not `catalog`'s to write; the rest was done.
-2: usage. 130: interrupted. `--encode` ends with its encoder's status.
+2: usage. 130: interrupted. `--encode` ends with its encoder's status. `--import` ends with
+0 when each film arrived or waits for an answer, also when there was none, and with 1 when a
+film did not arrive, one was left for another reason, or a command failed.
 
 ---
 

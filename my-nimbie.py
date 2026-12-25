@@ -679,16 +679,17 @@ _my-nimbie() {
                     ;;
                 catalog)
                     # the form typed, its show behind it, then recordings; what there is, the tool says itself
-                    local -i form=${words[(I)--(ready|encode)]}
+                    local -i form=${words[(I)--(ready|encode|import)]}
                     local -a ask offered
                     ask=(my-nimbie ${opt_args[-c]:+-c} ${(Q)opt_args[-c]} ${opt_args[--config]:+--config} ${(Q)opt_args[--config]} catalog --candidates)
                     if (( ! form )); then
                         _arguments -s : \
                             '--ready[Print the rows of a show to encode, as an encoder takes them]' \
-                            '--encode[Start the encoder with the recordings of a show]'
+                            '--encode[Start the encoder with the recordings of a show]' \
+                            '--import[Name the encoded films of a show and have them sorted into the library]'
                     elif [[ $words[CURRENT] == -* ]]; then
                         _arguments -s : \
-                            '(-F --force)'{-F,--force}'[Also recordings that the library has, or may have]' \
+                            '(-F --force)'{-F,--force}'[Also recordings that the library has, or may have; with --import, those without a number]' \
                             '*:'
                     elif (( CURRENT == form + 1 )); then
                         offered=(${(f)"$($ask 2>/dev/null)"})
@@ -3933,7 +3934,7 @@ def generate_example_config():
     read_dvd = /Volumes/ext-data/
 
     # The folder that the encoder of "catalog --encode" writes to: a film there, named by its
-    # recording, is encoded already.
+    # recording, is encoded already, and "catalog --import" takes it from there.
     encoded =                   # default: (empty)
 
 [naming]
@@ -12274,22 +12275,26 @@ def _candidates(config: configparser.ConfigParser, series: Mapping[str, Series],
 
 def cmd_catalog(config: configparser.ConfigParser, args: argparse.Namespace, table: IO[str]) -> int:
     """`catalog`: bring the lists beside the finished copies up to date, and with
-    --ready or --encode give an encoder what is to encode, on TABLE or its stdin.
-    1 when a menu or an answer could not be read, a show could not be looked up
-    or a list not be written, the rest being done; else 0, or the encoder's."""
+    --ready or --encode give an encoder what is to encode, on TABLE or its stdin,
+    with --import bring what is encoded into the library. 1 when a menu or an
+    answer could not be read, a show could not be looked up or a list not be
+    written, the rest being done; else 0, or the encoder's or the import's."""
     series = config_series(config)
     if args.candidates is not None:
         _candidates(config, series, args.candidates)
         return 0
-    if args.force and not (args.ready or args.encode):
-        err("264", "-F goes with --ready or --encode", rc=2)
+    asked = args.ready or args.encode or args.import_
+    if args.force and not asked:
+        err("264", "-F goes with --ready, --encode or --import", rc=2)
     folder = _target_folder(config, "read_dvd", "that holds the DVD copies")
     min_minutes = _min_minutes(config)
-    if asked := args.ready or args.encode:
+    if asked:
         order = _Order(_show_named(series, asked[0]), tuple(asked[1:]), args.force,
                        _target_folder(config, "encoded", "the encoder writes to").absolute())
         if args.encode:
             return _encode(config, folder, series, min_minutes, order)
+        if args.import_:
+            return _import(config, folder, series, min_minutes, order)
         rows, _, rc = _to_encode_now(config, folder, series, min_minutes, order)
         _write_table(rows, table)
         return rc
@@ -27601,6 +27606,14 @@ class _CatalogTest(_CopiesTest):
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
                                 env=test_env(self.s))
 
+    def wait_for_child(self, run: subprocess.Popen[str]) -> None:
+        """Until the stand-in of RUN has left its number in S/child."""
+        child = Path(self.s) / "child"
+        end = time.monotonic() + 30
+        while not (child.exists() and child.read_text().endswith("\n")) and time.monotonic() < end:
+            self.assertIsNone(run.poll())
+            time.sleep(0.05)
+
 
 class TestCatalog(_CatalogTest):
     """The verb `catalog`: from the copies, the answers and the lookups to the lists."""
@@ -28133,9 +28146,10 @@ class TestCatalogEncode(_CatalogTest):
                 self.set(key, value)
                 self.assertIn(why, self.refused(form, "quiz-night"))
                 self.conf.write_text(before)
-        self.assertIn("ERROR 264 [2]: -F goes with --ready or --encode", self.refused("-F"))
-        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            self.catalog("--ready", "quiz-night", "--encode", "quiz-night")
+        self.assertIn("ERROR 264 [2]: -F goes with --ready, --encode or --import", self.refused("-F"))
+        for one, other in (("--ready", "--encode"), ("--encode", "--import"), ("--import", "--ready")):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.catalog(one, "quiz-night", other, "quiz-night")
 
     def test_the_rows_name_the_folder_behind_every_link(self) -> None:
         self.copy("243 - DVD", text="Quiz Night 23.1.17")
@@ -28245,14 +28259,6 @@ class TestCatalogEncode(_CatalogTest):
         else:
             self.fail("the lock outlived its encoder")
 
-    def wait_for_child(self, run: subprocess.Popen[str]) -> None:
-        """Until the stand-in of RUN has left its number in S/child."""
-        child = Path(self.s) / "child"
-        end = time.monotonic() + 30
-        while not (child.exists() and child.read_text().endswith("\n")) and time.monotonic() < end:
-            self.assertIsNone(run.poll())
-            time.sleep(0.05)
-
     def test_tab_offers_the_shows_and_their_recordings(self) -> None:
         self.shows("quiz-night = Quiz Night | mo-quiz", "cooking = Cooking Duel: the final")
         self.assertEqual(self.run_it("--candidates"), (0, ["quiz-night:Quiz Night", "cooking:Cooking Duel: the final"], ""))
@@ -28278,8 +28284,9 @@ class TestCatalogEncode(_CatalogTest):
             text = _read_text(os.path.join(home, ".zsh", "completions", "_my-nimbie"))
         case = text[text.index("\n                catalog)\n"):]
         case = case[:case.index(";;")]
-        for form in ("--ready", "--encode"):
+        for form in ("--ready", "--encode", "--import"):
             self.assertIn(f"'{form}[", case)
+            self.assertRegex(case, rf"\(I\)--\([a-z|]*\b{form[2:]}\b")
             self.assertIn(f"`{form} ", readme_or_skip(self))
         self.assertIn("'(-F --force)'{-F,--force}'[", case)
         self.assertIn(" catalog --candidates", case)
@@ -28387,26 +28394,11 @@ class TestCatalogImport(_CatalogTest):
         os.replace(path, Path(self.s) / "bin of the trash" / path.name)
         return ""
 
-    def import_it(self, *words: str, force: bool = False) -> tuple[int, list[str], str]:
-        """The status of an import of Quiz Night, its lines, and what it says on stderr as one line."""
-        out, said = io.StringIO(), io.StringIO()
-        config = load_config(str(self.conf))
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(said):
-            shows = config_series(config)
-            rc = _import(config, self.folder, shows, 2, _Order(shows["quiz-night"], words, force, self.encoded))
-        lines = [*out.getvalue().splitlines(), *said.getvalue().splitlines()]
-        self.assertLessEqual(max(map(len, lines)), STOP_WIDTH + len(self.s))
+    def import_it(self, *argv: str) -> tuple[int, list[str], str]:
+        """`run_it` for an import of Quiz Night, without what each run says first."""
+        rc, out, said = self.run_it("--import", "quiz-night", *argv)
         always = rf"Reading 0 finished copies in {re.escape(str(self.folder))} (Asking for the guides of 2 shows ?)?"
-        return rc, out.getvalue().splitlines(), re.sub(always, "", " ".join(said.getvalue().split()), count=1)
-
-    def refused(self, *words: str, force: bool = False) -> str:   # pyright: ignore[reportIncompatibleMethodOverride]
-        """What an import says that stops with an error."""
-        said = io.StringIO()
-        with self.assertRaises(Stopped), contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()):
-            config = load_config(str(self.conf))
-            shows = config_series(config)
-            _import(config, self.folder, shows, 2, _Order(shows["quiz-night"], words, force, self.encoded))
-        return " ".join(said.getvalue().split())
+        return rc, out, re.sub(always, "", said, count=1)
 
     def there(self) -> list[str]:
         """Every file in the encoder's folder and in the library, by its path from S on."""
@@ -28432,11 +28424,68 @@ class TestCatalogImport(_CatalogTest):
         self.assertEqual(self.asked, [("Quiz Night", False), ("Cooking Duel", False), ("Quiz Night", False)])
 
         self.asked.clear()
-        self.assertEqual(self.import_it("d-209.2", force=True), (0, [
+        self.assertEqual(self.import_it("d-209.2", "-F"), (0, [
             f"D-209.2  {three}", f"1 placed; sorting: {self.COMMAND}", "  (what the sorter says)",
             f"D-209.2  arrived: s04/{three.replace('SxxExx', 'S04E13')}", "1 arrived"], ""))
         self.assertEqual(self.asked, [("Quiz Night", True), ("Cooking Duel", False), ("Quiz Night", False)])
         self.assertEqual(os.listdir(self.encoded), [])
+
+    def test_a_ctrl_c_ends_the_sorter_and_then_it_says_where_the_film_is(self) -> None:
+        # the config's own commands, started from the command line
+        name = self.NAMES["D-243.1"]
+        self.shows("quiz-night = Quiz Night | mo-quiz")
+        guide = write_fake_tool(self.s, "guide", f"""cd '{{S}}/library' || exit 1
+printf '# guide\\tcomplete\\t%s/episodes.tsv\\t-\\n2017-01-23\\tS03E05\\tFolge 788\\t-\\n' "$PWD/$1"
+find "$PWD/$1" -name '*.mkv' -exec printf '%s\\t-\\t-\\t%s\\n' - {{}} \\;
+printf '# end\\t%s\\t%s\\n' "$(($(find "$PWD/$1" -name '*.mkv' | wc -l) + 1))" "$1"
+""")
+        sorter = write_fake_tool(self.s, "sorter", f"""echo "sorter $*" >> '{{S}}/calls'
+cd '{{S}}/library'/"$1" && mkdir s03 && mv '{self.NEW}/{name}' s03/ && echo sorted
+echo $$ > '{{S}}/child'
+exec sleep 30
+""")
+        self.set("get_episode_infos", f"{guide} {{{{series}}}}")
+        self.set("sort_episodes", f"{sorter} {{{{series}}}} --sort-new")
+        self.film("D-243.1")
+        run = self.start("catalog", "--import", "quiz-night.tsv", "d-243.1")
+        self.wait_for_child(run)
+        os.killpg(run.pid, signal.SIGINT)
+        out, said = run.communicate(timeout=30)
+        self.assertEqual((run.returncode, "Traceback" in said), (1, False), out + said)
+        self.assertEqual(out.splitlines(), [f"D-243.1  {name}", f"1 placed; sorting: {sorter} 'Quiz Night' --sort-new",
+                                            "sorted", f"D-243.1  arrived: s03/{name}", "1 arrived"])
+        self.assertIn("catalog: Ctrl-C went to the command; when it has ended, this says where each film is", said)
+        self.assertEqual((calls(self.s), self.there()), (["sorter Quiz Night --sort-new"], self.in_library("D-243.1")))
+        self.assertFalse(outlives(self.s), "the sorter")
+
+    def test_the_readmes_example_is_what_a_run_does(self) -> None:
+        said = readme_or_skip(self).split("\n**Into the library.** ", 1)[1].split("\n**", 1)[0]
+        self.assertIn(f"\n    sort_folder = {self.NEW}\n", said)
+        self.guide["Quiz Night"] = ["2017-01-23 S03E05 the title"]
+        self.discs({42: ("Quiz Night 23.1.17", "Quiz Night")})
+        self.film("D-042.1")
+        self.film("D-042.2")
+        rc, out, _ = self.import_it("-F")
+        self.assertEqual((rc, out[-1]), (0, "2 arrived"))
+        for line in out[:2]:   # `D-042.1  <name>`
+            self.assertIn(f"\n    {line[9:]}", said)
+        self.assertIn("   becomes   S04E13 - [D-042.2] ", said)
+        self.assertTrue(out[-2].startswith("D-042.2  arrived: s04/S04E13 - [D-042.2] "), out[-2])
+        usage = subcommand_parsers(build_parser())["catalog"].format_help()
+        self.assertIn("my-nimbie catalog --import SERIES [RECORDING ...] [-F]", usage)
+
+    def test_only_the_recordings_named_are_moved_and_all_that_waits_is_sorted(self) -> None:
+        self.film("D-243.1")
+        self.film("D-243.2")
+        self.film("D-209.2")
+        self.held(f"{self.NEW}/S03E01 - 2017-01-02 - from somebody else.mkv")
+        rc, out, said = self.import_it("D-243.2")
+        self.assertEqual((rc, [line for line in out if line.startswith(("D-", "1 "))], said), (0, [
+            f"D-243.2  {self.NAMES['D-243.2']}", f"1 placed; sorting: {self.COMMAND}",
+            f"D-243.2  arrived: s03/{self.NAMES['D-243.2']}", "1 arrived"], ""))
+        self.assertEqual(self.there(), ["encoded/[D-209.2] 3f9a21.mkv", "encoded/[D-243.1] 3f9a21.mkv",
+                                        "library/Quiz Night/s03/S03E01 - 2017-01-02 - from somebody else.mkv",
+                                        *self.in_library("D-243.2")])
 
     def test_the_run_after_a_stop_names_both_and_moves_nothing(self) -> None:
         film = self.film("D-243.1")
@@ -28456,9 +28505,9 @@ class TestCatalogImport(_CatalogTest):
         for recording in ("D-243.2", "D-243.4", "D-250.1"):
             self.film(recording)
         before = self.there()
-        for force in (False, True):
-            with self.subTest(force=force):
-                self.assertEqual(self.import_it(force=force), (0, [
+        for argv in ((), ("-F",)):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.import_it(*argv), (0, [
                     f"0 placed; sorting: {self.COMMAND}", "  (what the sorter says)", "1 omitted (D-250.1)"],
                     "D-243.2 not placed: is it of 2017-02-06? The list proposes that day way on: write "
                     "`D-243.2 2017-02-06` into answers.tsv if so, else its own day, then run this again "
@@ -28475,7 +28524,7 @@ class TestCatalogImport(_CatalogTest):
         self.film("D-209.2")
         self.film("D-243.1")
         self.no_next = "the broadcast has no date: name the season"
-        rc, out, said = self.import_it(force=True)
+        rc, out, said = self.import_it("-F")
         self.assertEqual((rc, out[-1]), (1, "1 arrived"))
         self.assertEqual(said, "D-209.2 not placed: Quiz Night has no next number why: the broadcast has no date: name "
                          "the season way on: give its episode in answers.tsv, then run this again")
@@ -28496,6 +28545,12 @@ class TestCatalogImport(_CatalogTest):
         self.assertEqual(self.import_it(), (0, [f"0 placed; sorting: {self.COMMAND}", "  (what the sorter says)",
                                                 f"D-243.2  arrived: s03/{self.NAMES['D-243.2']}", "1 arrived"], ""))
 
+    def test_a_film_that_waits_can_be_given_its_number_by_hand(self) -> None:
+        waits = self.held(f"{self.NEW}/{self.NAMES['D-209.2']}")
+        by_hand = waits.rename(waits.with_name(waits.name.replace("SxxExx", "S04E02"))).name
+        rc, out, said = self.import_it()
+        self.assertEqual((rc, out[-2:], said), (0, [f"D-209.2  arrived: s04/{by_hand}", "1 arrived"], ""))
+
     def test_films_in_no_shows_list_are_named_in_one_line(self) -> None:
         self.discs({231: ("Home video", "Holiday"), 243: ("Quiz Night 23.1.17", "Cooking Duel")})
         for recording in ("D-231.2", "D-243.1", "D-243.2"):   # the last is another show's
@@ -28514,8 +28569,8 @@ class TestCatalogImport(_CatalogTest):
         self.film("D-243.1")
         before = self.there()
         self.failing["Quiz Night"] = "guide ended with 1: the show's folder is not there"
-        for force in (False, True):
-            self.assertEqual(self.import_it(force=force), (1, [], (
+        for argv in ((), ("-F",)):
+            self.assertEqual(self.import_it(*argv), (1, [], (
                 "Quiz Night: nothing of it can be imported now why: guide ended with 1: the show's folder is not there "
                 "way on: put that right and run the same command again")))
         self.failing.clear()
@@ -28537,7 +28592,7 @@ class TestCatalogImport(_CatalogTest):
         self.film("D-243.1")
         before = self.there()
         self.answer("D-234.1 omit\n")
-        rc, out, said = self.import_it(force=True)
+        rc, out, said = self.import_it("-F")
         self.assertEqual((rc, out, self.there(), self.sorted), (1, [], before, []))
         self.assertTrue(said.endswith("Nothing is imported, as line 1 of answers.tsv may say omit of a recording that "
                                       "would be"), said)
@@ -28547,7 +28602,7 @@ class TestCatalogImport(_CatalogTest):
         self.guide["Quiz Night"] = []
         self.library.rename(Path(self.s) / "unplugged")
         self.assertIn(f"ERROR 277 [1]: [catalog] sort_folder = `,new` cannot be found: the show's folder {self.quiz} "
-                      "is not there", self.refused())
+                      "is not there", self.stopped("--import", "quiz-night"))
         self.assertEqual((self.there(), self.library.exists(), self.sorted),
                          (["encoded/[D-243.1] 3f9a21.mkv"], False, []))
 
@@ -28558,7 +28613,7 @@ class TestCatalogImport(_CatalogTest):
             return dataclasses.replace(self.lookup(*asked), folder=Path().parent)
         self.patch("known_episodes", lookup)
         self.assertIn("ERROR 277 [1]: [catalog] sort_folder = `,new` cannot be found: the lookup does not say which "
-                      "folder the show has", self.refused())
+                      "folder the show has", self.stopped("--import", "quiz-night"))
         self.assertEqual((self.there(), os.path.exists(self.NEW)), (["encoded/[D-243.1] 3f9a21.mkv"], False))
 
     def test_what_it_needs_is_checked_before_anything_is_read(self) -> None:
@@ -28568,22 +28623,24 @@ class TestCatalogImport(_CatalogTest):
                                       "sorts the new recordings of a show into its seasons"),
                 ("sort_episodes", "no-such-tool x", "ERROR 267 [1]: [commands] sort_episodes = `no-such-tool x`: there "
                                                     "is no program `no-such-tool`"),
+                ("encoded", "", "ERROR 263 [1]: [target_dirs] encoded = `` is no folder: it names the one the encoder "
+                                "writes to"),
                 ("sort_folder", "", "ERROR 277 [1]: [catalog] sort_folder is not set: it names the folder"),
                 *(("sort_folder", name, f"ERROR 277 [1]: [catalog] sort_folder = `{name}` is not the plain name of a")
                   for name in (".new", "..", ".", "a/b", "/library"))):
             with self.subTest(key=key, value=value):
                 before = self.conf.read_text()
                 self.set(key, value)
-                self.assertIn(why, self.refused())
+                self.assertIn(why, self.refused("--import", "quiz-night"))
                 self.conf.write_text(before)
-        self.assertEqual((self.asked, self.there(), self.files().keys() - {"answers.tsv", ".catalog/discs.json"}),
-                         ([], ["encoded/[D-243.1] 3f9a21.mkv"], set()))
+        self.assertEqual((self.asked, self.there(), sorted(self.files())),
+                         ([], ["encoded/[D-243.1] 3f9a21.mkv"], [".catalog/discs.json", "answers.tsv"]))
 
     def test_a_folder_that_cannot_be_made_stops_it(self) -> None:
         self.film("D-243.1")
         self.held(self.NEW)
         self.assertIn(f"ERROR 277 [1]: [catalog] sort_folder = `,new`: {self.quiz / self.NEW} cannot be made or read: "
-                      "File exists", self.refused())
+                      "File exists", self.stopped("--import", "quiz-night"))
 
     def test_the_encoders_folder_is_the_one_that_is_sorted(self) -> None:
         self.encoded = self.quiz / self.NEW
@@ -28838,7 +28895,7 @@ class TestCatalogImport(_CatalogTest):
         before = self.there()
         with _held_alone(self.folder, "import.lock", "the other"):
             self.assertIn("ERROR 262 [1]: another `my-nimbie catalog --import`, or the sort command it started, is at "
-                          f"work in {self.folder}: wait until it has ended", self.refused())
+                          f"work in {self.folder}: wait until it has ended", self.stopped("--import", "quiz-night"))
         self.assertEqual((self.there(), self.asked), (before, []))
         self.assertEqual(self.import_it()[0], 0)
 
@@ -28852,7 +28909,7 @@ class TestCatalogImport(_CatalogTest):
         self.patch("run_on_terminal", terminal)
         self.film("D-243.1")
         self.assertEqual(self.import_it()[0], 0)
-        self.assertIn("ERROR 262 [1]:", self.refused())
+        self.assertIn("ERROR 262 [1]:", self.stopped("--import", "quiz-night"))
         os.close(kept[0])
         self.assertEqual(self.import_it()[0], 0)
         os.close(kept[1])
@@ -29675,11 +29732,12 @@ Create a template:
 Config sections:
   [nimbie]      device settings (mount_point, usb_vendor_id, ...)
   [commands]    per-flavor commands (on_load_RIP_DVD, on_load_READ_DVD, ...)
-  [target_dirs] output directories   (rip_dvd, rip_audiocd, read_dvd; encoded, for `catalog --encode`)
+  [target_dirs] output directories   (rip_dvd, rip_audiocd, read_dvd; encoded, for `catalog`'s encoder)
   [naming]      per-disc name pattern (name_prefix, name, name_postfix)
   [batch]       batch settings        (max_discs, mount_timeout, result_file, ...)
   [camera]      what `camera` films with (video_device, audio_device, video_size, framerate)
-  [catalog]     what `catalog` lists (min_minutes, recording_tag); it reads read_dvd's copies
+  [catalog]     what `catalog` lists (min_minutes, recording_tag) from read_dvd's copies, and the
+                folder that takes a show's new recordings (sort_folder)
   [series]      the shows `catalog` knows, a line each:
                 quiz-night = Quiz Night | quiz night, qn
                 (its list, its name in the library, other words the DVDs' menus use for it)
@@ -30129,7 +30187,8 @@ A Ctrl-C during `-- <command>` goes to the command; the film ends after it.""")
                         help=argparse.SUPPRESS,
                         usage="my-nimbie catalog\n"
                               "       my-nimbie catalog --ready SERIES [RECORDING ...] [-F]\n"
-                              "       my-nimbie catalog --encode SERIES [RECORDING ...] [-F]",
+                              "       my-nimbie catalog --encode SERIES [RECORDING ...] [-F]\n"
+                              "       my-nimbie catalog --import SERIES [RECORDING ...] [-F]",
                         description=f"""\
 Read the finished DVD copies in [target_dirs] read_dvd and list their recordings,
 one read-only list for each show of [series] beside the copies, such as
@@ -30144,30 +30203,42 @@ recording add up:
 A proposal is a guess, its note says why. To accept some, copy the columns
 recording and proposed into the file.
 
---ready and --encode do the same first, so an answer typed a moment ago counts,
-and then select what is not encoded yet and not in the library. SERIES is a show
-of [series], by its list or its name; RECORDING ... takes only these, such as
-D-042.2.
+--ready, --encode and --import do the same first, so an answer typed a moment ago
+counts. --ready and --encode then select what is not encoded yet and not in the
+library. SERIES is a show of [series], by its list or its name; RECORDING ...
+takes only these, such as D-042.2.
 
---dry reads and says the same, writes no list and starts no encoder; -V also names
-each recording, with its day, its episode, its menu's text and its note.
+--import moves each encoded film that has an episode number, under its name, into
+the show's folder for new recordings ([catalog] sort_folder), runs [commands]
+sort_episodes, and says where each film is then.
+
+--dry reads and says the same, writes no list, moves no film and starts neither
+encoder nor sort command; -V also names each recording, with its day, its episode,
+its menu's text and its note.
 
 Exit 0 done, also when nothing was to do; 1 a menu or an answer could not be
 read, a show could not be looked up or something could not be written; 2 usage;
-130 interrupted. --encode ends with its encoder's status.
+130 interrupted. --encode ends with its encoder's status. --import ends with 0
+when each film arrived or waits for an answer, with 1 when one did not arrive or
+was left for another reason, or a command failed.
 
 Examples:
   my-nimbie catalog
   my-nimbie catalog --ready quiz-night
-  my-nimbie catalog --encode quiz-night D-042.2 -F""")
+  my-nimbie catalog --encode quiz-night D-042.2 -F
+  my-nimbie catalog --import quiz-night""")
     catalog_form = _p.add_mutually_exclusive_group()
     catalog_form.add_argument("--ready", nargs="+", metavar=("SERIES", "RECORDING"),
                               help="then print the rows to encode as TSV, all else on stderr")
     catalog_form.add_argument("--encode", nargs="+", metavar=("SERIES", "RECORDING"),
                               help="then start [commands] encode with these rows")
+    catalog_form.add_argument("--import", nargs="+", metavar=("SERIES", "RECORDING"), dest="import_",
+                              help="name the encoded films and have them sorted into the library; never overwrites")
     catalog_form.add_argument("--candidates", nargs="?", const="", help=argparse.SUPPRESS)   # what Tab offers
     _p.add_argument("-F", "--force", action="store_true",
-                    help="also recordings that the library has, or may have while it cannot be asked")
+                    help="also recordings that the library has, or may have while it cannot be asked; with --import: "
+                         "also recordings without a number; they get the show's next one (not where the list waits "
+                         "for your answer)")
     _p.epilog = _GLOBAL_EPILOG
 
     reset_parser = sub.add_parser("reset",
