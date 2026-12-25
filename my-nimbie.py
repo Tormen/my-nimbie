@@ -99,6 +99,17 @@ class RunLine:
                 limit = ["--max", str(left)]
         return " ".join([shlex.join(kept), "--offset", offset, *limit, *flags])
 
+    def resume(self, saved: str, *flags: str) -> str:
+        """The line that goes on with the rescue saved in SAVED, `next readdvd FLAGS
+        --resume SAVED`, with the --config that was typed: SAVED says all the rest."""
+        config: list[str] = []
+        for word, value in zip(self.argv, (*self.argv[1:], "")):
+            if word in ("-c", "--config"):
+                config = [word, value]
+            elif word.startswith("--config="):
+                config = [word]
+        return shlex.join(["my-nimbie", *config, "next", "readdvd", *flags, "--resume", saved])
+
     def ended(self) -> str:
         """What a next says when the run's max is used up: which limit, typed or the config's, ended it where."""
         typed = any(a.split("=", 1)[0] == "--max" for a in self.argv)
@@ -6741,12 +6752,13 @@ class _ReadPace:
 
 
 def _reader_watchdog(proc: subprocess.Popen[str], pace: _ReadPace, too_long: threading.Event,
-                     copied_now: Callable[[], int], monitor: _ProgressMonitor | None = None) -> None:
+                     copied_now: Callable[[], int], monitor: _ProgressMonitor | None = None,
+                     what: str = "read") -> None:
     """The one owner of the reader kill: while PROC runs, polls `interrupted`
     every READER_POLL_S and tracks output growth, as COPIED_NOW says it, in PACE.
     Prints the one-time Slow disc notice when pace puts the end past 15 min,
     and ends the reader's group (_end_reader) once `interrupted` is set or
-    PACE's accumulated still time reaches its limit."""
+    PACE's accumulated still time reaches its limit, said of the WHAT it is."""
     while proc.poll() is None:
         if not interrupted:
             copied = copied_now()
@@ -6760,11 +6772,17 @@ def _reader_watchdog(proc: subprocess.Popen[str], pace: _ReadPace, too_long: thr
             if pace.stalled:
                 too_long.set()
                 dbg(f"_reader_watchdog: {pace.reason}")
-                warn(f"\n  The read {pace.reason}: it is ended (a drive busy with a bad spot can take 2 more)")
+                warn(f"\n  The {what} {pace.reason}: it is ended (a drive busy with a bad spot can take 2 more)")
         if interrupted or too_long.is_set():
             _end_reader(proc)
             return
         time.sleep(READER_POLL_S)
+
+
+def stop_asked(what: str, nxt: str | None, how: str) -> NoReturn:
+    """The stop a signal asked for while WHAT, a read or a rescue, ran, the disc in
+    the drive: HOW it met it, and what comes next (None: as for every disc there)."""
+    stop("079", f"the {what}", Place("D", next=nxt), f"INTERRUPTED: {_signal_name()} {how}", rc=130)
 
 
 @dataclasses.dataclass
@@ -6776,6 +6794,8 @@ class CommandRun:
     volume: str | None = None               # dvdbackup's -n; None: the mount point's last part
     pace: _ReadPace | None = None           # what counts the minutes standing still; None: one for this command
     again: str | None = None                # what stop 079 says comes next; None: as for every disc in the drive
+    what: str = "read"                      # what the command does, as its lines and stop 079 call it
+    says: str | None = None                 # printed instead of the command itself (-V shows it too)
     # filled in by run_command: the last lines the command printed
     said: collections.deque[str] = dataclasses.field(default_factory=lambda: collections.deque(maxlen=20))
 
@@ -6796,7 +6816,11 @@ def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: s
     cmd = expand_command(cmd_template, mount_point, disc_nr, target_dir, dir_name)
     cmd = _ensure_dvdbackup_flags(cmd, mount_point if run.volume is None else run.volume)
 
-    msg(f"\n  Running: {cmd}")
+    if run.says is None:
+        msg(f"\n  Running: {cmd}")
+    else:
+        msg(f"  {run.says}")
+        vrb(f"  Running: {cmd}")
     if status is not None:
         status.update("running command", command=cmd, disc_target_dir=dir_name or "")
     dbg(f"run_command: template='{cmd_template}'")
@@ -6832,7 +6856,8 @@ def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: s
         too_long = threading.Event()
         pace = _ReadPace(limit_min, source_size, time.monotonic()) if run.pace is None else run.pace
         copied_now = run.have if run.have is not None else lambda: _get_dir_size(dir_name) if dir_name else 0
-        watchdog = threading.Thread(target=_reader_watchdog, args=(proc, pace, too_long, copied_now, monitor),
+        watchdog = threading.Thread(target=_reader_watchdog,
+                                    args=(proc, pace, too_long, copied_now, monitor, run.what),
                                     name="reader-watchdog", daemon=True)
         watchdog.start()
         # Track subprocess globally so signal_handler and cancel can kill it
@@ -6851,8 +6876,7 @@ def run_command(cmd_template: str, mount_point: str, disc_nr: int, target_dir: s
         monitor.stop(success=(proc.returncode == 0))
         dbg(f"run_command: exit code {proc.returncode}, elapsed {elapsed:.1f}s")
         if interrupted:   # before the rc: a read a signal ended is no failed read
-            stop("079", "the read", Place("D", next=run.again),
-                 f"INTERRUPTED: {_signal_name()} ended the reader (rc {proc.returncode})", rc=130)
+            stop_asked(run.what, run.again, f"ended the reader (rc {proc.returncode})")
         vrb(f"  Command exited with code {proc.returncode} in {int(elapsed // 60)}m {int(elapsed % 60):02d}s")
         return READER_TOO_LONG if too_long.is_set() and proc.returncode != 0 else proc.returncode, elapsed
     except KeyboardInterrupt:
@@ -6996,7 +7020,7 @@ def gaps_in(missing: Iterable[Extent], first: int, sectors: int) -> tuple[Extent
     """What of MISSING lies in the SECTORS from FIRST on."""
     end = first + sectors
     return tuple(Extent(max(p.first, first), min(p.last, end - 1))
-                 for p in missing if p.first < end and p.last >= first)
+                 for p in missing if sectors and p.first < end and p.last >= first)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -7271,6 +7295,258 @@ def same_disc(disc: RawDisc, image: str, got: RescueMap, check: Callable[[str], 
         look.join(0.1)
     dbg(f"same_disc: {len(same)} places the same, differs at {differs}")
     return Compared(len(same), differs[0] if differs else None)
+
+
+RESCUE: Final = ".RESCUE"       # what a rescue's folder adds to the name of its disc's
+RESCUE_STARTS: Final = 6        # a place that loses the drive ends each start of ddrescue: so many for one disc
+NOT_LISTED: Final = "the disc's list of files was not read, so what is missing cannot be told"
+
+
+@dataclasses.dataclass(frozen=True)
+class RescueDisc:
+    """A disc in the closed drive whose read failed, as its rescue takes it: its
+    number NR; its target FOLDER; the MOUNT_POINT its READER, the config's command,
+    read it from, for READ_LIMIT minutes standing still; TOOL, the ddrescue of the
+    config, and its own LIMIT; SAVED, whether FOLDER.RESCUE holds a rescue of this
+    same disc to go on with. All a rescue makes lies there until the copy is whole."""
+    nr: int
+    folder: str
+    mount_point: str
+    reader: str
+    read_limit: float
+    tool: str
+    limit: float
+    saved: bool
+
+    @property
+    def saved_in(self) -> str:
+        return f"{self.folder}{RESCUE}"
+
+    @property
+    def image(self) -> str:
+        return os.path.join(self.saved_in, "disc.iso")
+
+    @property
+    def map_file(self) -> str:
+        return os.path.join(self.saved_in, "disc.map")
+
+    @property
+    def copy(self) -> str:
+        return os.path.join(self.saved_in, "copy")
+
+    def got(self) -> RescueMap:
+        """What ddrescue got of the disc so far; the image is as long as the disc."""
+        sectors = os.path.getsize(self.image) // SECTOR
+        if not os.path.lexists(self.map_file):
+            return RescueMap((Extent(0, sectors - 1),), 0)
+        return RescueMap.read(self.map_file, sectors)
+
+
+@dataclasses.dataclass(frozen=True)
+class Rescued:
+    """How a rescue ended: "whole", every sector of the disc's files is in FOLDER;
+    "gaps", what came is in FOLDER.RESCUE/copy; "none", none took place; "stopped",
+    by the target and not by the disc. WHY for all but the first, the seconds
+    ELAPSED, and the SIZE of the disc's files in bytes."""
+    end: Literal["whole", "gaps", "none", "stopped"]
+    why: str
+    elapsed: float
+    size: int
+
+
+class RescueStopped(Exception):
+    """Why a rescue cannot go on though the disc could: the target's fault."""
+
+
+def same_files(copy: str, image: str, files: Iterable[DiscFile], check: Callable[[str], None]) -> str:
+    """How the VIDEO_TS in COPY differs from the disc's FILES as its IMAGE holds
+    them; "" when each file is there with the bytes of its sectors, and no other
+    index or film file is."""
+    video_ts = _find_video_ts(copy, max_depth=1)
+    if video_ts is None:
+        return "the copy has no VIDEO_TS"
+    listed = tuple(files)
+    try:
+        other = {x.name for x in _dvd_files(Path(video_ts))} - {x.name for x in listed}
+        if other:
+            return f"the copy holds {min(other)}, which the disc does not list"
+        with open(image, "rb") as disc:
+            for x in listed:
+                path, left = os.path.join(video_ts, x.name), x.sectors * SECTOR
+                if not os.path.isfile(path):
+                    return f"the copy lacks {x.name}"
+                disc.seek(x.first * SECTOR)
+                with open(path, "rb") as f:
+                    while left:
+                        check("while the copy was compared with the image")
+                        part = disc.read(min(left, 8 * 1048576))
+                        if not part or f.read(len(part)) != part:
+                            return f"{x.name} of the copy is not what the disc gave"
+                        left -= len(part)
+                    if f.read(1):
+                        return f"{x.name} of the copy is longer than the disc's"
+    except OSError as e:
+        return f"the copy cannot be compared with the image: {e.filename}: {e.strerror}"
+    return ""
+
+
+def _copys_titles(copy: str) -> tuple[Title, ...]:
+    """The recordings in COPY, whose gaps are known; () when its index files do not tell them."""
+    video_ts = _find_video_ts(copy, max_depth=1)
+    if video_ts is None:
+        return ()
+    try:
+        return recordings(read_titles(Path(video_ts), gaps=True), 0)
+    except UnusableCopy as e:
+        dbg(f"_copys_titles: {copy}: {e}")
+        return ()
+
+
+def not_whole(copy: str, image: str, missing: tuple[Extent, ...], check: Callable[[str], None]) -> str:
+    """Why COPY, which the reader wrote from IMAGE without an error, does not hold
+    every sector of the disc's files; "" when it does. The list of what is MISSING
+    in the image decides, not the reader's exit code."""
+    files = disc_files(image, missing)
+    if not files:
+        return NOT_LISTED
+    if any(gaps_in(missing, x.first, x.sectors) for x in files):
+        titles = _copys_titles(copy)
+        return lost_in_all(lost_film(files, missing, titles), titles, missing, os.path.getsize(image) // SECTOR)
+    return same_files(copy, image, files, check)
+
+
+def _no_room(disc: RescueDisc, size: int) -> str:
+    """Why the rescue of DISC, SIZE bytes, has no room for what its image still
+    lacks and for a copy; "" when it has."""
+    target = os.path.dirname(os.path.abspath(disc.folder))
+    has = os.stat(disc.image).st_blocks * 512 if os.path.exists(disc.image) else 0   # a file with holes is longer
+    need, free = max(0, size - has) + size, shutil.disk_usage(target).free
+    return "" if free >= need else f"'{target}' has room for {_format_size(free)}, a rescue needs {_format_size(need)}"
+
+
+def _ddrescue(disc: RescueDisc, raw: RawDisc, back: bool) -> str:
+    """The command of one start of ddrescue, from the disc's end with BACK. `-J`
+    ends it at once when the drive is lost: without it all the rest would be marked
+    as bad. `yes q`: asked what to do about a list it cannot write, it ends instead
+    of waiting for ever."""
+    way = "-R -c 1024" if back else f"-c {CLUSTER}"   # a drive jumps back before every piece
+    return (f"yes q | {disc.tool} -J -b {SECTOR} {way} -r 2 -s {raw.sectors * SECTOR} --mapfile-interval=15 "
+            f"{shlex.join([raw.device, disc.image, disc.map_file])} > /dev/null")
+
+
+def _read_raw(nimbie: NimbieDevice, status: BatchStatus, disc: RescueDisc, raw: RawDisc, go_on: str,
+              check: Callable[[str], None]) -> None:
+    """Read what DISC's image lacks from the RAW disc: at most RESCUE_STARTS starts
+    of ddrescue, each second one from the disc's other end, so that two of them read
+    all before and all behind a place that loses the drive. Returns once all was
+    tried, or the limit ended it (one count over all starts), or the drive shows no
+    disc any more; RescueStopped when ddrescue ended for another reason than the disc."""
+    size = raw.sectors * SECTOR
+    pace = _ReadPace(disc.limit, size, time.monotonic())
+    most = 0
+
+    def have() -> int:
+        nonlocal most
+        with contextlib.suppress(UnusableMap, OSError):   # ddrescue writes its list now and then: the last whole one
+            most = max(most, disc.got().read_bytes)
+        return most
+
+    for start in range(RESCUE_STARTS):
+        missing = sectors_in(disc.got().missing) * SECTOR
+        if not missing:
+            return
+        if start:
+            found = raw_disc(nimbie, status, disc.nr, True, check)
+            if found is None:
+                return
+            raw = found
+        status.update("rescuing")
+        check("before ddrescue")
+        back = start % 2 == 1
+        cluster = begin_again(disc.map_file, back) if os.path.lexists(disc.map_file) else None
+        run = CommandRun(size=size, have=have, pace=pace, again=go_on, what="rescue",
+                         says=(f"Going on with the rescue: {_format_size(missing)} of {_format_size(size)} missing"
+                               if start or disc.saved else f"Rescuing the raw disc into '{disc.saved_in}'"))
+        try:
+            rc, _ = run_command(_ddrescue(disc, raw, back), disc.mount_point, status.disc_nr, status.target_dir,
+                                disc.saved_in, run=run)
+        finally:
+            if cluster is not None:
+                mark_read(disc.map_file, cluster)
+        if rc in (0, READER_TOO_LONG):
+            return
+        said = next((x for x in reversed(run.said) if x.startswith("ddrescue: ")), f"ddrescue exited {rc}")
+        if not re.search(r"input file|read error", said, re.I):
+            raise RescueStopped(said)
+
+
+def rescue(nimbie: NimbieDevice, status: BatchStatus, disc: RescueDisc) -> Rescued:
+    """Read past the bad spots of DISC: ddrescue copies the raw disc into an image,
+    then the config's reader writes the files from that image, as from a disc. The
+    copy becomes DISC's folder only when it is whole; else the folder is set aside
+    (.FAILED) and the copy stays, with MISSING.txt written last. What ends it before
+    that leaves a state `next readdvd --resume` takes up."""
+    began = time.monotonic()
+    go_on = (f"`{status.run.resume(disc.saved_in, '--use-loaded')}` goes on with it; "
+             "or `my-nimbie reject go`: below the Nimbie, recorded UNVERIFIED")
+
+    def check(when: str) -> None:
+        raise_recorded()
+        if interrupted:
+            stop_asked("rescue", go_on if os.path.exists(disc.map_file) else None, when)
+
+    def ended(end: Literal["whole", "gaps", "none", "stopped"], why: str = "", size: int = 0) -> Rescued:
+        return Rescued(end, why, time.monotonic() - began, size)
+
+    status.update("rescuing", disc_target_dir=disc.folder)
+    raw = raw_disc(nimbie, status, disc.nr, False, check)
+    if raw is None:
+        return ended("none", "the raw disc cannot be read")
+    try:
+        if why := _no_room(disc, raw.sectors * SECTOR):
+            warn(f"Disc #{disc.nr}: no rescue: {why}")
+            return ended("none", f"no rescue: {why}")
+        os.makedirs(disc.saved_in, exist_ok=True)
+        if not disc.saved:
+            _replace_file(os.path.join(disc.saved_in, "disc-number"), f"{disc.nr}\n", 0o644)
+        with open(disc.image, "ab") as f:   # the reader stops at an image that ends before the disc does
+            f.truncate(raw.sectors * SECTOR)
+        _read_raw(nimbie, status, disc, raw, go_on, check)
+        got = disc.got()
+        if not got.read_bytes:
+            for name in ("disc.map.bak", "disc.map", "disc.iso", "disc-number"):
+                Path(disc.saved_in, name).unlink(missing_ok=True)
+            os.rmdir(disc.saved_in)
+            warn(f"Disc #{disc.nr}: no rescue: ddrescue got nothing of the raw disc")
+            return ended("none", "ddrescue got nothing of the raw disc")
+        if os.path.lexists(disc.copy):
+            trash_dir(disc.copy)
+        files = disc_files(disc.image, got.missing)
+        size = sum(x.sectors for x in files) * SECTOR or raw.sectors * SECTOR
+        status.update("rescuing")
+        check("before the reader")
+        rc, _ = run_command(disc.reader, disc.image, status.disc_nr, status.target_dir, disc.copy,
+                            limit_min=disc.read_limit, run=CommandRun(size=size, volume=disc.mount_point, again=go_on))
+        why = (f"{read_failure(rc, disc.read_limit, disc.copy, size)} on the image" if rc
+               else not_whole(disc.copy, disc.image, got.missing, check))
+        if not why:
+            if os.path.isdir(disc.folder):
+                trash_dir(disc.folder)
+            os.rename(disc.copy, disc.folder)
+            msg(f"  Disc #{disc.nr}: rescued, every sector of its files is in")
+            return ended("whole", size=size)
+        if trouble := not_the_disc(rc, os.path.dirname(os.path.abspath(disc.folder)), disc.copy, size):
+            raise RescueStopped(trouble)
+        set_aside(disc.folder)
+        text = missing_text(disc.nr, why, files, got.missing, _copys_titles(disc.copy), raw.sectors,
+                            status.run.resume(disc.saved_in))
+        listed = os.path.join(disc.copy, "MISSING.txt")
+        _replace_file(listed, text, 0o644)
+        return ended("gaps", f"{why}; see '{listed}'", size)
+    except (RescueStopped, UnusableMap) as e:
+        return ended("stopped", f"the rescue could not go on: {e}")
+    except OSError as e:
+        return ended("stopped", f"the rescue could not go on: {e.filename}: {e.strerror}")
 
 
 # ---------------------------------------------------------------------------
@@ -22405,6 +22681,617 @@ class TestSameDisc(unittest.TestCase):
         with contextlib.redirect_stderr(None):   # a device that is gone: no place can be compared
             self.assertEqual(same_disc(RawDisc(self.raw, self.SECTORS), self.image,
                                        RescueMap((), self.SECTORS * SECTOR), lambda _when: None), Compared(0, None))
+
+
+# What GNU ddrescue 1.30 does with a disc whose sectors in <scratch>/faults do not read, as far as my-nimbie leans on
+# it: the untried pieces first, then each failed sector alone; `-J` reads the last good sector after every error and
+# ends the start when that fails too. Its messages are the real ones (2026-12-25).
+_FAKE_DDRESCUE: Final = """import json, os, select, sys, time
+SEC, scratch, argv = 2048, sys.argv[1], sys.argv[2:]
+raw, image, table = argv[-3:]
+n, per, back = int(argv[argv.index('-s') + 1]) // SEC, int(argv[argv.index('-c') + 1]), '-R' in argv
+with open(scratch + '/faults') as f:
+    fault = json.load(f)
+with open(scratch + '/starts', 'a') as f:
+    f.write(' '.join(argv[:-3]) + '\\n')
+with open(scratch + '/starts') as f:
+    nr = len(f.readlines())
+state, good, dead, reads, rested = ['?'] * n, None, False, 0, False
+
+def end(text):
+    if not fault.get('no list'):
+        save()
+    print('ddrescue: ' + text, file=sys.stderr)
+    if fault.get('no list'):
+        print('Fix the problem and press ENTER to retry,\\n                     or Q+ENTER to abort.', file=sys.stderr)
+        if not select.select([sys.stdin], [], [], 5)[0] or sys.stdin.readline() != 'q\\n':
+            print('ddrescue: it would wait for ever', file=sys.stderr)
+    sys.exit(1)
+
+def save():
+    with open(table, 'w') as f:
+        f.write('# Mapfile. Created by GNU ddrescue version 1.30\\n0x00000000     ?               1\\n')
+        at = 0
+        for i in range(1, n + 1):
+            if i == n or state[i] != state[at]:
+                f.write('0x%08X  0x%08X  %s\\n' % (at * SEC, (i - at) * SEC, state[at]))
+                at = i
+
+def hit(what, at, count):
+    return any(first < at + count and last >= at for first, last in fault.get(what, ()))
+
+def read(at, count):
+    global dead, reads
+    reads += 1
+    if hit('lost', at, count):
+        dead = True
+        if fault.get('gone') and os.path.exists(raw):
+            os.rename(raw, raw + '.gone')
+    if dead or hit('bad', at, count) or (fault.get('flaky') and reads % fault['flaky'] == 0):
+        return None
+    src.seek(at * SEC)
+    return src.read(count * SEC)
+
+def get(at, count):
+    global good, rested
+    if fault.get('no list') and reads >= fault['no list']:
+        end(table + ': Error writing mapfile: Permission denied')
+    data = read(at, count)
+    if data is None:
+        state[at:at + count] = ['*' if count > 1 else '-'] * count
+        if good is None:
+            end(raw + ': Read error found before the first good read.')
+        if read(good, 1) is None:
+            end(raw + ': Input file no longer returns data: Input/output error (errno=5)')
+        return
+    if fault.get('full') and reads >= fault['full']:
+        end(image + ': Write error: No space left on device (errno=28)')
+    out.seek(at * SEC)
+    out.write(data)
+    state[at:at + count] = ['+'] * count
+    good = at
+    if fault.get('still') and not rested:   # once a start, its list written
+        rested = True
+        save()
+        time.sleep(fault['still'])
+
+if os.path.isdir(table):
+    end(table + ': Mapfile exists and is not a regular file.')
+if os.path.exists(table):
+    with open(table) as f:
+        for line in [x for x in f if not x.startswith('#')][1:]:
+            at, size, what = line.split()
+            at, size = int(at, 16) // SEC, int(size, 16) // SEC
+            state[at:at + size] = [what] * size
+try:
+    src = open(raw, 'rb', buffering=0)
+except OSError as e:
+    print("ddrescue: %s: Can't open input file: %s" % (raw, e.strerror), file=sys.stderr)
+    sys.exit(1)
+out = open(image, 'r+b')
+pieces = []
+for i in range(n):
+    if state[i] == '?' and pieces and sum(pieces[-1]) == i and pieces[-1][1] < per:
+        pieces[-1][1] += 1
+    elif state[i] == '?':
+        pieces.append([i, 1])
+for first, size in reversed(pieces) if back else pieces:
+    get(first, size)
+for _ in range(1 + int(argv[argv.index('-r') + 1])):
+    failed = [i for i in range(n) if state[i] != '+']
+    for i in reversed(failed) if back else failed:
+        get(i, 1)
+save()
+"""
+# The config's reader: it writes the files that <scratch>/files places on the disc; from the disc itself only up to the
+# first one with a bad spot (exit 255, as dvdbackup -r a), from an image all of them, as <scratch>/faults lets it.
+_FAKE_DVDBACKUP: Final = """import json, os, sys
+SEC, scratch, argv = 2048, sys.argv[1], sys.argv[2:]
+src, out, name = (argv[argv.index(x) + 1] for x in ('-i', '-o', '-n'))
+with open(scratch + '/faults') as f:
+    fault = json.load(f)
+with open(scratch + '/files') as f:
+    files = json.load(f)
+with open(scratch + '/reads', 'a') as f:
+    f.write('%s as %s into %s\\n' % (src, name, out))
+image = os.path.isfile(src)
+if image and fault.get('crash'):
+    sys.exit(139)
+folder = os.path.join(out, name, 'VIDEO_TS')
+os.makedirs(folder)
+with open(src if image else scratch + '/rdisk4', 'rb') as disc:
+    for name, first, sectors in files:
+        spots = [x for x in fault.get('bad', []) + fault.get('lost', []) if x[0] < first + sectors and x[1] >= first]
+        disc.seek(first * SEC)
+        data = disc.read((sectors if image or not spots else max(0, spots[0][0] - first)) * SEC)
+        if image and fault.get('alters') == name:
+            data = b'?' + data[1:]
+        if not image or fault.get('drops') != name:
+            with open(os.path.join(folder, name), 'wb') as f:
+                f.write(data)
+        if spots and not image:
+            print('Error reading %s at block 7' % name)
+            sys.exit(255)
+if image and fault.get('adds'):
+    open(os.path.join(folder, fault['adds']), 'w').close()
+sys.exit(fault.get('reader', 0) if image else 0)
+"""
+
+
+class _DamagedDisc(unittest.TestCase):
+    """A scratch with the raw disc <scratch>/rdisk4: two titles of 10 and 20 minutes
+    in a set each, its index files before and behind them, every film sector unlike
+    any other; and stand-ins for ddrescue and dvdbackup that meet its faults."""
+
+    FILM: Final = 1200   # sectors of each title's film
+
+    def setUp(self) -> None:
+        self.s = new_scratch()
+        self.raw = os.path.join(self.s, "rdisk4")
+        self.folder = os.path.join(self.s, "out", "043 - DVD")
+        self.saved = f"{self.folder}.RESCUE"
+        self.tool("ddrescue", _FAKE_DDRESCUE)
+        self.tool("dvdbackup", _FAKE_DVDBACKUP)
+        self.tool("trash", """import os, sys
+scratch, path = sys.argv[1:]
+with open(scratch + '/calls', 'a') as f:
+    f.write('trash ' + path + '\\n')
+os.makedirs(scratch + '/trashed', exist_ok=True)
+os.rename(path, '%s/trashed/%d' % (scratch, len(os.listdir(scratch + '/trashed'))))
+""")
+        self.build(self.FILM)
+        self.faults()
+
+    def tool(self, name: str, source: str) -> None:
+        """The Python program SOURCE as the scratch's NAME, given the scratch and
+        then its arguments. One file for all the tests of a run: macOS looks at a
+        program it has not seen yet for a third of a second."""
+        folder = os.path.join(os.path.dirname(self.s), "stand-ins")
+        program = os.path.join(folder, name)
+        if not os.path.exists(program):
+            os.makedirs(folder, exist_ok=True)
+            Path(f"{program}.py").write_text(source)
+            Path(program).write_text("#!/bin/dash\n"
+                                     f"exec '{sys.executable}' -I -S '{program}.py' \"${{0%/bin/*}}\" \"$@\"\n")
+            os.chmod(program, 0o755)
+        ours = os.path.join(self.s, "bin", name)
+        if os.path.exists(ours):
+            os.unlink(ours)
+        os.link(program, ours)
+
+    def build(self, film: int) -> None:
+        """The disc, FILM sectors a title."""
+        index = Path(self.s, "index")
+        index.mkdir(exist_ok=True)
+        _write_disc(index, [(1, 1), (2, 1)])
+        menu = (index / "VIDEO_TS.IFO").read_bytes().ljust(2 * SECTOR, b"\0")
+        files: list[tuple[str, bytes]] = [("VIDEO_TS.IFO", menu)]
+        for k in (1, 2):
+            _write_index(index, k, [(600 * k, [(0, film - 1)])])
+            table = (index / f"VTS_{k:02d}_0.IFO").read_bytes()
+            table = table.ljust(-(-len(table) // SECTOR) * SECTOR, b"\0")
+            picture = b"".join(f"film {k}, sector {i} ".encode().ljust(SECTOR, b".") for i in range(film))
+            files += [(f"VTS_{k:02d}_0.IFO", table), (f"VTS_{k:02d}_1.VOB", picture), (f"VTS_{k:02d}_0.BUP", table)]
+        self.sectors = _write_iso(self.raw, files)
+        self.files = disc_files(self.raw, ())
+        Path(self.s, "files").write_text(json.dumps([(x.name, x.first, x.sectors) for x in self.files]))
+
+    def faults(self, **fault: object) -> None:
+        """What is wrong with the disc, the drive or the target from now on."""
+        Path(self.s, "faults").write_text(json.dumps(fault))
+
+    def first(self, name: str) -> int:
+        """The disc's sector the file NAME starts at."""
+        return next(x.first for x in self.files if x.name == name)
+
+    def starts(self) -> list[str]:
+        """The options of each start of ddrescue."""
+        path = Path(self.s, "starts")
+        return path.read_text().splitlines() if path.exists() else []
+
+    def is_whole(self, folder: str) -> None:
+        """FOLDER holds every file of the disc, byte for byte."""
+        with open(self.raw, "rb") as f:
+            for x in self.files:
+                f.seek(x.first * SECTOR)
+                copied = Path(folder, "DVD", "VIDEO_TS", x.name).read_bytes()
+                self.assertEqual(copied, f.read(x.sectors * SECTOR), x.name)
+
+    def comes_back_now(self) -> None:
+        """The raw disc is there again, if the drive had lost it."""
+        if os.path.exists(f"{self.raw}.gone"):
+            os.rename(f"{self.raw}.gone", self.raw)
+
+    def image_holds_what_the_list_says(self) -> RescueMap:
+        """What the list calls read is in the image as on the disc, and nothing else is; that list."""
+        got = RescueMap.read(f"{self.saved}/disc.map", self.sectors)
+        self.comes_back_now()
+        disc, image = Path(self.raw).read_bytes(), Path(self.saved, "disc.iso").read_bytes()
+        self.assertEqual(len(image), len(disc))
+        lacks = {i for x in got.missing for i in range(x.first, x.last + 1)}
+        for i in range(self.sectors):
+            if i not in lacks:
+                self.assertEqual(image[i * SECTOR:(i + 1) * SECTOR], disc[i * SECTOR:(i + 1) * SECTOR], i)
+        return got
+
+
+class _Killed(BaseException):
+    """my-nimbie was killed here: no cleaning up of its own follows."""
+
+
+class TestRescue(_DamagedDisc):
+    """rescue: what still comes of a disc whose read failed at a bad spot."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.missing = f"{self.saved}/copy/MISSING.txt"
+        self.ddrescue = f"{self.s}/bin/ddrescue"
+        self.lost: list[bool] = []   # of each look at the raw disc: whether the drive had lost it
+        self.comes_back = True       # whether the drive shows the disc again after its tray was opened
+
+    def look(self, _nimbie: NimbieDevice, _status: BatchStatus, _nr: int, lost: bool,
+             _check: Callable[[str], None]) -> RawDisc | None:
+        """raw_disc's stand-in (TestRawDisc has the real one)."""
+        self.lost.append(lost)
+        if lost and not self.comes_back:
+            return None
+        self.comes_back_now()
+        return RawDisc(self.raw, self.sectors)
+
+    def rescued(self, saved: bool = False, limit: float = 0, **patched: Any) -> tuple[Rescued, str]:
+        """The rescue of disc #43 after its first read left the half of a folder: how it ended, what was printed."""
+        from unittest import mock
+        if not saved:
+            Path(self.folder).mkdir()
+            Path(self.folder, "half").write_text("the first read's")
+        out = io.StringIO()
+        disc = RescueDisc(43, self.folder, "/Volumes/DVD", 'mkdir -p "$DIR_NAME" && dvdbackup -i "$MOUNT_POINT" '
+                          '-o "$DIR_NAME" -M -v'.replace("dvdbackup", f"{self.s}/bin/dvdbackup"), 15,
+                          self.ddrescue, limit, saved)
+        with mock.patch.multiple(sys.modules[__name__], raw_disc=self.look, READER_POLL_S=0.01, **patched), \
+                mock.patch.object(sys, "argv", ["my-nimbie", "--config", "/etc/a b.conf", "batch", "readdvd"]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            status = BatchStatus("readdvd", os.path.join(self.s, "mnt"), os.path.join(self.s, "out"), mode="batch",
+                                 result_file=os.path.join(self.s, "result"))
+            return rescue(NimbieDevice(ctx="run"), status, disc), out.getvalue()
+
+    def trashed(self) -> list[str]:
+        """What went to the Trash, in order, by its name in the target."""
+        return [os.path.relpath(x.split(" ", 1)[1], os.path.dirname(self.folder)) for x in calls(self.s)
+                if x.startswith("trash ")]
+
+    def test_a_disc_that_gives_all_of_it_now_is_whole(self) -> None:
+        end, out = self.rescued()
+        self.assertEqual((end.end, end.why, end.size), ("whole", "", sum(x.sectors for x in self.files) * SECTOR))
+        self.is_whole(self.folder)
+        self.assertEqual(self.trashed(), ["043 - DVD"])   # the first read's half
+        self.assertEqual(sorted(os.listdir(self.saved)), ["disc-number", "disc.iso", "disc.map"])
+        self.assertEqual(Path(self.saved, "disc-number").read_text(), "43\n")
+        self.assertEqual(self.starts(), [f"-J -b 2048 -c 16 -r 2 -s {self.sectors * SECTOR} --mapfile-interval=15"])
+        self.assertEqual(self.lost, [False])
+        self.assertEqual(Path(self.s, "reads").read_text(), f"{self.saved}/disc.iso as DVD into {self.saved}/copy\n")
+        self.assertIn(f"\n  Rescuing the raw disc into '{self.saved}'\n", f"\n{out}")
+        self.assertNotIn("yes q", out)
+        self.assertIn(f"\n  Running: mkdir -p \"{self.saved}/copy\"  && {self.s}/bin/dvdbackup -r a -n \"DVD\" "
+                      f"-i \"{self.saved}/disc.iso\" -o \"{self.saved}/copy\" -M -v\n", out)
+        self.assertTrue(out.endswith("\n  Disc #43: rescued, every sector of its files is in\n"), out)
+        self.assertEqual(BatchStatus.read_file()["state"], "rescuing")
+
+    def test_what_is_missing_is_in_the_text_beside_the_copy(self) -> None:
+        film = self.first("VTS_02_1.VOB")
+        self.faults(bad=[(film + 600, film + 629)])   # 30 of the 1200 sectors of 20 minutes
+        end, _ = self.rescued()
+        self.assertEqual((end.end, end.why), ("gaps", f"about 30 s of 0:30:00 lost; see '{self.missing}'"))
+        self.assertEqual(self.image_holds_what_the_list_says().missing, (Extent(film + 600, film + 629),))
+        self.assertEqual(Path(self.missing).read_text(), f"""\
+Disc #43: about 30 s of 0:30:00 lost
+  title 2   30 s of 0:20:00, in 1 place
+
+30 of {self.sectors} sectors missing (60.0 KB of {_format_size(self.sectors * SECTOR)}).
+To go on: wipe the disc from the middle to the rim, put it alone into
+the hopper, then:
+  my-nimbie --config '/etc/a b.conf' next readdvd --resume '{self.saved}'
+""")
+        self.assertEqual(sorted(os.listdir(os.path.dirname(self.folder))), ["043 - DVD.FAILED", "043 - DVD.RESCUE"])
+        self.assertEqual((self.trashed(), self.starts()[1:]), ([], []))
+        # the README's `mv` of a copy that is good enough: it stands where a read puts it
+        os.rename(os.path.join(self.saved, "copy"), self.folder)
+        self.assertEqual(_find_video_ts(self.folder, 1), f"{self.folder}/DVD/VIDEO_TS")
+        self.assertEqual([x.seconds for x in read_titles(Path(self.folder, "DVD", "VIDEO_TS"), gaps=True)], [600, 1200])
+
+    def test_a_second_try_reads_only_what_is_missing(self) -> None:
+        film = self.first("VTS_01_1.VOB")
+        self.faults(bad=[(film + 100, film + 199)])
+        self.rescued()
+        self.faults(bad=[(film + 100, film + 100), (film + 199, film + 199)])   # cleaned: its two ends stay bad
+        end, out = self.rescued(saved=True)
+        self.assertIn(f"  Going on with the rescue: 200.0 KB of {_format_size(self.sectors * SECTOR)} missing\n", out)
+        self.assertEqual((end.end, end.why), ("gaps", f"about 2 s of 0:30:00 lost; see '{self.missing}'"))
+        self.assertEqual(self.image_holds_what_the_list_says().missing,
+                         (Extent(film + 100, film + 100), Extent(film + 199, film + 199)))
+        self.assertEqual(self.trashed(), ["043 - DVD.RESCUE/copy"])   # the first try's
+        self.faults()
+        os.unlink(f"{self.s}/starts")
+        end, out = self.rescued(saved=True)
+        self.assertEqual(end.end, "whole")
+        self.is_whole(self.folder)
+        self.assertIn("  Going on with the rescue: 4.0 KB of ", out)
+        self.assertEqual(len(self.starts()), 1)
+        os.unlink(f"{self.s}/starts")   # and once more, with nothing missing: the reader alone
+        self.assertEqual((self.rescued(saved=True)[0].end, self.starts()), ("whole", []))
+
+    def test_a_long_place_that_loses_the_drive_is_passed_from_the_other_end(self) -> None:
+        place = Extent(300, 1299)   # of the first film's 1500 sectors
+        for gone in (True, False):   # the device goes away, or stays and answers every read with an error
+            for first_bad in ((), ((0, 0),)):
+                with self.subTest(gone=gone, first_bad=first_bad):
+                    self.setUp()
+                    self.build(1500)
+                    self.faults(lost=[(place.first, place.last)], gone=gone, bad=first_bad)
+                    end, out = self.rescued()
+                    self.assertEqual(end.end, "gaps", out)
+                    missing = self.image_holds_what_the_list_says().missing
+                    behind = tuple(Extent(a, b) for a, b in first_bad)
+                    self.assertEqual(missing[:len(behind)], behind)
+                    self.assertLessEqual(sectors_in(missing), sectors_in((place, *behind)) + 2 * CLUSTER, missing)
+                    self.assertLessEqual(len(self.starts()), RESCUE_STARTS)
+                    self.assertEqual([" -R -c 1024 " in x for x in self.starts()],
+                                     [bool(k % 2) for k in range(len(self.starts()))])
+                    self.assertEqual(self.lost, [False] + [True] * (len(self.starts()) - 1))
+
+    def test_other_bad_places_beside_one_that_loses_the_drive(self) -> None:
+        for bad, lost in (([(500, 500), (511, 530)], [(400, 499)]), ([(0, 40), (2000, 2003)], [(700, 720)]),
+                          ([(self.sectors - 1, self.sectors - 1)], [(900, 1000)])):
+            with self.subTest(bad=bad, lost=lost):
+                self.setUp()
+                self.faults(bad=bad, lost=lost)
+                self.rescued()
+                missing = self.image_holds_what_the_list_says().missing
+                never = {i for a, b in (*bad, *lost) for i in range(a, b + 1)}
+                over = {i for x in missing for i in range(x.first, x.last + 1)} - never
+                self.assertLessEqual(len(over), 4 * CLUSTER, missing)
+
+    def test_sectors_that_fail_now_and_then_all_come(self) -> None:
+        self.faults(flaky=37)
+        end, out = self.rescued()
+        self.assertEqual((end.end, end.why), ("whole", ""), out)
+        self.is_whole(self.folder)
+
+    def test_three_thousand_bad_sectors_in_a_row(self) -> None:
+        self.build(3500)
+        self.faults(bad=[(200, 3199)])
+        end, _ = self.rescued()
+        self.assertEqual((end.end, len(self.starts())), ("gaps", 1))
+        self.assertEqual(self.image_holds_what_the_list_says().missing, (Extent(200, 3199),))
+
+    def test_a_drive_that_is_gone_for_good_leaves_what_came(self) -> None:
+        self.comes_back = False
+        self.faults(lost=[(1500, 1500)], gone=True)
+        end, _ = self.rescued()
+        self.assertEqual((end.end, self.lost), ("gaps", [False, True]))
+        missing = self.image_holds_what_the_list_says().missing
+        self.assertEqual([x.last for x in missing], [self.sectors - 1])   # all behind the place
+        self.assertGreater(missing[0].first, 1500 - 2 * CLUSTER)
+
+    def test_a_raw_disc_that_does_not_open_is_no_rescue(self) -> None:
+        os.chmod(self.raw, 0)
+        end, out = self.rescued()
+        self.assertEqual((end.end, len(self.starts())), ("none", RESCUE_STARTS))
+        self.assertIn("  WARNING: Disc #43: no rescue: ddrescue got nothing of the raw disc\n", out)
+        self.assertEqual(os.listdir(os.path.dirname(self.folder)), ["043 - DVD"])   # the first read's half, as it was
+
+    def test_a_target_without_room_is_no_rescue(self) -> None:
+        from unittest import mock
+        size = self.sectors * SECTOR
+        room = shutil.disk_usage(self.s)
+        with mock.patch.object(shutil, "disk_usage", return_value=room._replace(free=2 * size - 1)):
+            end, out = self.rescued()
+        self.assertEqual((end.end, self.starts(), os.path.exists(self.saved)), ("none", [], False))
+        self.assertIn(f"  WARNING: Disc #43: no rescue: '{self.s}/out' has room for ", out)
+        os.unlink(f"{self.folder}/half")
+        os.rmdir(self.folder)
+        with mock.patch.object(shutil, "disk_usage", return_value=room._replace(free=2 * size)):
+            self.assertEqual(self.rescued()[0].end, "whole")
+        # what the image holds already needs no room again
+        with mock.patch.object(shutil, "disk_usage", return_value=room._replace(free=size)):
+            self.assertEqual(self.rescued(saved=True)[0].end, "whole")
+        with mock.patch.object(shutil, "disk_usage", return_value=room._replace(free=size - 1)):
+            self.assertEqual(self.rescued(saved=True)[0].end, "none")
+
+    def test_a_list_that_cannot_be_written_any_more_stops_it(self) -> None:
+        self.faults(bad=[(100, 140)])
+        self.rescued()
+        self.faults(**{"no list": 5})
+        end, _ = self.rescued(saved=True)
+        self.assertEqual((end.end, end.why), ("stopped", "the rescue could not go on: ddrescue: "
+                                              f"{self.saved}/disc.map: Error writing mapfile: Permission denied"))
+        self.assertEqual(self.image_holds_what_the_list_says().missing, (Extent(100, 140),))
+
+    def test_a_full_target_stops_it(self) -> None:
+        self.faults(full=20)
+        end, _ = self.rescued()
+        self.assertEqual((end.end, end.why), ("stopped", "the rescue could not go on: ddrescue: "
+                                              f"{self.saved}/disc.iso: Write error: No space left on device "
+                                              "(errno=28)"))
+        self.assertEqual((os.listdir(self.folder), self.trashed()), (["half"], []))
+        self.assertEqual(len(self.starts()), 1)
+        # and full while the reader writes the copy
+        from unittest import mock
+        room = shutil.disk_usage(self.s)
+        self.faults(reader=1, drops="VTS_02_1.VOB")
+        with mock.patch.object(shutil, "disk_usage", side_effect=[room, room._replace(free=0)]):
+            end, _ = self.rescued(saved=True)
+        self.assertEqual(end.end, "stopped")
+        self.assertRegex(end.why, f"^the rescue could not go on: '{self.s}/out' has room for .*, the disc holds ")
+        self.assertEqual((os.listdir(self.folder), os.path.exists(self.missing)), (["half"], False))
+
+    def test_a_folder_at_the_list_stops_it(self) -> None:
+        self.rescued()
+        os.rename(f"{self.saved}/disc.map", f"{self.saved}/x")
+        os.mkdir(f"{self.saved}/disc.map")
+        end, _ = self.rescued(saved=True)
+        self.assertEqual((end.end, end.why), ("stopped", f"the rescue could not go on: '{self.saved}/disc.map' "
+                                              "cannot be read: Is a directory"))
+
+    def test_the_minutes_standing_still_add_up_over_all_starts(self) -> None:
+        paces: list[object] = []
+        real = run_command
+
+        def watched(*args: Any, **kw: Any) -> tuple[int, float]:
+            paces.append(kw["run"].pace)
+            return real(*args, **kw)
+        self.faults(lost=[(400, 400)])
+        self.rescued()
+        self.faults(lost=[(400, 400)], still=0.25)   # a start of 0.25 s, the limit is 0.6 s
+        end, out = self.rescued(saved=True, limit=0.01, run_command=watched, STILL_WINDOW_S=0.001)
+        self.assertEqual(end.end, "gaps", out)
+        self.assertRegex(out, r"The rescue stood still for 0\.01 min in all \(at .* of .*\): it is ended")
+        *starts, reader = paces
+        self.assertEqual((len(set(map(id, starts))), reader), (1, None))
+        self.assertLess(len(starts), RESCUE_STARTS)
+        self.image_holds_what_the_list_says()
+
+    def test_ctrl_c_ends_it_with_the_line_that_goes_on(self) -> None:
+        module = sys.modules[__name__]
+
+        def asked() -> None:
+            deadline = _real_monotonic() + 20
+            while not os.path.exists(f"{self.saved}/disc.map") and _real_monotonic() < deadline:
+                _real_sleep(0.01)
+            setattr(module, "_signal_nr", signal.SIGINT)
+            setattr(module, "interrupted", True)
+        self.faults(still=20)
+        ctrl_c = threading.Thread(target=asked)
+        ctrl_c.start()
+        with self.assertRaises(Stopped) as stopped:
+            self.rescued()
+        ctrl_c.join()
+        got = stopped.exception.stop
+        self.assertEqual((got.code, got.rc, got.word()), ("079", 130, "WARNING"))
+        line = f"my-nimbie --config '/etc/a b.conf' next readdvd --use-loaded --resume '{self.saved}'"
+        self.assertIn(f"next: `{line}` goes on with it; or `my-nimbie reject go`", got.line())
+        self.assertIn("INTERRUPTED: SIGINT ended the reader", got.line())
+        self.assertTrue(self.image_holds_what_the_list_says().missing)
+        self.assertEqual((os.listdir(self.folder), self.trashed()), (["half"], []))
+
+    def test_ctrl_c_between_two_commands_ends_it_too(self) -> None:
+        module = sys.modules[__name__]
+        real, runs = run_command, [0]
+
+        def then_asked(*args: Any, **kw: Any) -> tuple[int, float]:
+            """run_command, a Ctrl-C right after its second run, the reader's on the image."""
+            result = real(*args, **kw)
+            runs[0] += 1
+            if runs[0] == 2:
+                setattr(module, "_signal_nr", signal.SIGINT)
+                setattr(module, "interrupted", True)
+            return result
+        with self.assertRaises(Stopped) as stopped:
+            self.rescued(run_command=then_asked)
+        got = stopped.exception.stop
+        self.assertEqual(got.code, "079")
+        self.assertIn("INTERRUPTED: SIGINT while the copy was compared with the image", got.line())
+        self.assertIn(f"next readdvd --use-loaded --resume '{self.saved}'` goes on with it", got.line())
+        self.assertEqual((os.listdir(self.folder), self.trashed()), (["half"], []))
+
+    def test_a_reader_that_crashes_on_the_image(self) -> None:
+        self.faults(crash=True)
+        end, _ = self.rescued()
+        self.assertEqual((end.end, end.why), ("gaps", "the reader exited 139 on the image; see "
+                                              f"'{self.saved}/copy/MISSING.txt'"))
+        self.assertEqual(Path(self.missing).read_text(),
+                         "Disc #43: the reader exited 139 on the image\n\n"
+                         f"0 of {self.sectors} sectors missing (0 B of {_format_size(self.sectors * SECTOR)}).\n")
+
+    def test_a_list_of_files_that_was_not_read(self) -> None:
+        film = self.first("VTS_01_1.VOB")
+        self.faults(bad=[(19, 19), (film + 5, film + 9)])
+        end, _ = self.rescued()
+        self.assertEqual((end.end, end.why), ("gaps", f"{NOT_LISTED}; see '{self.missing}'"))
+        text = Path(self.missing).read_text()
+        self.assertTrue(text.startswith(f"Disc #43: {NOT_LISTED}\n\n6 of {self.sectors} sectors missing (12.0 KB of "),
+                        text)
+
+    def test_a_copy_that_is_not_the_image_is_not_whole(self) -> None:
+        for fault, why in (({"alters": "VTS_01_0.IFO"}, "VTS_01_0.IFO of the copy is not what the disc gave"),
+                           ({"drops": "VTS_02_0.BUP"}, "the copy lacks VTS_02_0.BUP"),
+                           ({"adds": "VTS_03_1.VOB"}, "the copy holds VTS_03_1.VOB, which the disc does not list")):
+            with self.subTest(why):
+                self.setUp()
+                self.faults(**fault)
+                end, _ = self.rescued()
+                self.assertEqual((end.end, end.why), ("gaps", f"{why}; see '{self.missing}'"))
+                self.assertFalse(os.path.exists(self.folder))
+
+    def test_a_gap_outside_every_file_is_none(self) -> None:
+        self.faults(bad=[(0, 3), (21, 23)])
+        self.assertEqual(self.rescued()[0].end, "whole")
+        self.is_whole(self.folder)
+
+    def test_a_kill_after_begin_again_costs_one_cluster_at_most(self) -> None:
+        self.faults(bad=[(700, 710)])
+        self.rescued()
+
+        def killed(*_args: object, **_kw: object) -> NoReturn:
+            raise _Killed
+
+        def not_marked(_path: str, _cluster: Extent) -> None:
+            """A kill leaves the list as begin_again wrote it."""
+        with self.assertRaises(_Killed):
+            self.rescued(saved=True, run_command=killed, mark_read=not_marked)
+        self.faults(bad=[(700, 710), (0, 15)])   # and that cluster went bad since
+        self.rescued(saved=True)
+        self.assertEqual(self.image_holds_what_the_list_says().missing, (Extent(0, 15), Extent(700, 710)))
+
+    def test_a_kill_at_any_point_leaves_what_the_next_try_ends_whole(self) -> None:
+        module = sys.modules[__name__]
+
+        def killed_at(name: str, call: int, after: bool) -> Callable[..., Any]:
+            """The module's NAME, whose CALLth call is the last thing my-nimbie does, or, not AFTER, no longer does."""
+            real, seen = getattr(module, name), [0]
+
+            def stand_in(*args: Any, **kw: Any) -> Any:
+                seen[0] += 1
+                if seen[0] == call and not after:
+                    raise _Killed
+                result = real(*args, **kw)
+                if seen[0] == call:
+                    raise _Killed
+                return result
+            return stand_in
+        for name, call, after, bad in (
+                ("run_command", 1, True, ()), ("begin_again", 1, True, ()), ("mark_read", 1, False, ()),
+                ("trash_dir", 1, True, ()), ("not_whole", 1, True, ()), ("set_aside", 1, True, ((700, 710),)),
+                ("run_command", 2, True, ((700, 710),)), ("missing_text", 1, True, ((700, 710),))):
+            with self.subTest(name=name, call=call, after=after):
+                self.setUp()
+                self.faults(bad=bad, lost=[(500, 500)] if name in ("begin_again", "mark_read") else ())
+                stand_ins: dict[str, Any] = {name: killed_at(name, call, after)}
+                with self.assertRaises(_Killed):
+                    self.rescued(False, 0, **stand_ins)
+                self.assertFalse(os.path.exists(self.missing))
+                self.assertNotEqual(sorted(os.listdir(self.saved)), [])
+                self.faults()
+                self.assertEqual(self.rescued(saved=True)[0].end, "whole")
+                self.is_whole(self.folder)
+                self.assertFalse(os.path.exists(f"{self.saved}/copy"))
+
+    def test_with_the_real_ddrescue(self) -> None:
+        tool = shutil.which("ddrescue")
+        if tool is None:
+            self.skipTest("GNU ddrescue is not installed")
+        write_fake_tool(self.s, "real", f"echo \"$*\" >> '{{S}}/starts'\nexec '{tool}' \"$@\"\n")
+        self.ddrescue = f"{self.s}/bin/real"
+        self.assertEqual(self.rescued()[0].end, "whole")
+        self.is_whole(self.folder)
+        Path(self.saved, "disc.map").write_text(   # as a drive lost at sector 512 would have left it
+            f"0x00100000  ?  1\n0x00000000  0x00100000  +\n0x00100000  0x{self.sectors * SECTOR - 0x100000:08X}  ?\n")
+        with open(f"{self.saved}/disc.iso", "r+b") as f:
+            f.truncate(0x100000)
+        self.assertEqual(self.rescued(saved=True)[0].end, "whole")
+        self.is_whole(self.folder)
+        os.chmod(self.raw, 0)   # nothing missing: the raw disc is not read any more
+        self.assertEqual((self.rescued(saved=True)[0].end, len(self.starts())), ("whole", 2))
 
 
 class TestExistingTarget(unittest.TestCase):
