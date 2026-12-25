@@ -556,7 +556,7 @@ import unicodedata
 from array import array
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from types import FrameType
+from types import FrameType, SimpleNamespace
 from typing import IO, Any, Final, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeVar, cast
 
 def test_mode() -> str:
@@ -15168,7 +15168,9 @@ def calls(s: str) -> list[str]:
 
 class FakeClock:
     """Patches time.sleep, time.monotonic and time.time while entered: a sleep
-    advances the clock and yields, so the long waits take no real time."""
+    advances the clock and yields, so the long waits take no real time. Not for
+    `subprocess`: a child ends in real time, and the short sleeps between its looks
+    at one that ends late would move this clock by any number of seconds."""
 
     def __init__(self, start: float = 1_000_000.0) -> None:
         self.now = start
@@ -15194,7 +15196,8 @@ class FakeClock:
         global _fake_clock
         self._patches = [mock.patch.object(time, "sleep", self.sleep),
                          mock.patch.object(time, "monotonic", self.monotonic),
-                         mock.patch.object(time, "time", self.time)]
+                         mock.patch.object(time, "time", self.time),
+                         mock.patch.object(subprocess, "time", _real_time)]
         for p in self._patches:
             p.start()
         _fake_clock = self
@@ -15208,6 +15211,7 @@ class FakeClock:
 
 
 _real_sleep: Final = time.sleep
+_real_time: Final = SimpleNamespace(**vars(time))   # the module `time` as it is outside a FakeClock
 _fake_clock: FakeClock | None = None
 
 
@@ -23811,9 +23815,21 @@ class TestRawDisc(_EjectRun):
             if len(looks) == 20:
                 Path(scratch(), "media").write_text(self.shown("/dev/disk4"))
         found, out = self.raw(self.NONE, check=check)
-        self.assertEqual(found, RawDisc(f"{scratch()}/rdisk4", 4194304))
+        self.assertEqual(found, RawDisc(f"{scratch()}/rdisk4", 4194304), out)
         self.assertEqual((self._tray_moves(), out), ([], ""))
         self.assertEqual(looks[:20], ["while the drive looked at its disc"] * 20)
+
+    def test_a_tool_that_ends_after_its_answer_costs_the_wait_for_the_disc_nothing(self) -> None:
+        # 2026-12-25 22:56: under load a `drutil` was still ending when it was waited for; subprocess then looks at it
+        # again and again, its sleeps moved the FakeClock past the 30 s, and the test above failed, once
+        from unittest import mock
+        slow = self.DRUTIL.replace("\nexit 0\n", "\nexec >&- 2>&-\nsleep 0.02\n")
+        self.assertNotEqual(slow, self.DRUTIL)
+        unseen = mock.Mock(return_value=False)   # as when the system no longer reports the end of a child
+        with mock.patch.object(self, "DRUTIL", slow), \
+                mock.patch.multiple(subprocess.Popen, create=True, _wait_kqueue=unseen, _wait_pidfd=unseen):
+            self.test_a_disc_just_loaded_is_waited_for_and_its_tray_stays_shut()
+        self.assertTrue(unseen.called)
 
     def test_a_drive_that_shows_none_opens_its_tray_before_anything_is_asked(self) -> None:
         # disc 457: `drutil status` said No Media though the disc lay in the closed drive; it came back as disk5
