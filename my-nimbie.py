@@ -5557,17 +5557,18 @@ class NimbieDevice:
             time.sleep(1)
 
     def recheck_no_media(self, nr: int | None, verb: str = "reject",
-                         state: NimbieState | None = None) -> str:
+                         state: NimbieState | None = None, said: str = "Drive reports no media") -> str:
         """A disc #NR placed by this run is in the closed drive, yet `drutil
-        status` answered No Media (e.g. after a read error on a faulty disc):
+        status` answered No Media (e.g. after a read error on a faulty disc), or
+        the drive gives nothing more of it, as SAID prints:
         open the tray, confirm bit 3 reads 1 (else stop 138 with HAND marker),
         wait RECLOSE_WAIT_S, close the tray again, and poll `drutil status` up
         to RECHECK_MEDIA_S. Returns the media type reported after close (e.g.
         'DVD-ROM'), or '' if the drive still reports No Media."""
         n = f"#{'?' if nr is None else nr}"
         raw = state["raw"] if state is not None else self.read_or_stop(nr)["raw"]
-        dbg(f"{verb}: drive shows No Media ({raw}) for placed disc {n}; opening tray for bit 3 and recheck")
-        msg(f"  Drive reports no media ({raw}) — opening tray to check sensor for {n}...")
+        dbg(f"{verb}: {said} ({raw}), placed disc {n}; opening tray for bit 3 and recheck")
+        msg(f"  {said} ({raw}) — opening tray to check sensor for {n}...")
         self.open_tray(Place("D", nr, next="if it does not open: check the drive, nothing else to send"))
         time.sleep(PRE_LIFT_S)
         cur = self._wait_bit3_or_stop(nr, verb)
@@ -7116,6 +7117,71 @@ def missing_text(nr: int, why: str, files: Iterable[DiscFile], missing: tuple[Ex
         lines += ["To go on: wipe the disc from the middle to the rim, put it alone into", "the hopper, then:",
                   f"  {again}"]
     return "\n".join(lines) + "\n"
+
+
+RAW_DISC_S: Final = 30.0   # how long the drive may take to give its disc a device, and macOS to tell its length
+
+
+@dataclasses.dataclass(frozen=True)
+class RawDisc:
+    """The disc in the closed drive as ddrescue reads it: its raw DEVICE, and its length in SECTORS."""
+    device: str
+    sectors: int
+
+
+def _raw_device(device: str) -> str:
+    """DEVICE (`/dev/disk4`) without macOS' cache in between: `/dev/rdisk4`; in
+    test mode the file <scratch>/rdisk4, so no test reads a real disc."""
+    raw = f"r{os.path.basename(device)}"
+    return os.path.join(test_mode() or "/dev", raw)
+
+
+def _disc_sectors(device: str) -> int:
+    """The length of the disc at DEVICE; 0 when macOS does not tell it."""
+    import plistlib, xml.parsers.expat
+    try:
+        r = run_tool("diskutil", "info", "-plist", device, timeout=RAW_DISC_S)
+        told: object = plistlib.loads(r.stdout.encode()).get("TotalSize") if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError, xml.parsers.expat.ExpatError) as e:
+        dbg(f"_disc_sectors: {device}: {type(e).__name__}: {e}")
+        told = None
+    return told // SECTOR if isinstance(told, int) else 0
+
+
+def raw_disc(nimbie: NimbieDevice, status: BatchStatus, nr: int, lost: bool,
+             check: Callable[[str], None]) -> RawDisc | None:
+    """#NR in the closed drive, for ddrescue. When the drive shows no disc, or LOST
+    it (ddrescue ended by itself: `drutil` may still show one), the tray is opened
+    and closed once, as before a drop (recheck_no_media); unmounted first
+    (unmount_or_wait, with its CHECK), since a volume macOS holds keeps the tray
+    shut. None, and why is said, when there is no disc then, more than one, or no
+    length. The device is asked for each time: after the tray it can be another."""
+    def none(why: str) -> None:
+        warn(f"Disc #{nr}: the raw disc cannot be read: {why}")
+
+    media = drutil_media()
+    if lost or not media:
+        unmount_or_wait(status, status.mount_point, nr, check)
+        said = f"No more data from disc #{nr}" if media else "Drive reports no media"
+        if not nimbie.recheck_no_media(nr, "the rescue", said=said):
+            return none("the drive shows no disc, also after its tray was opened and closed")
+    end = time.monotonic() + RAW_DISC_S
+    devices: list[str] = []
+    while not devices and time.monotonic() < end:
+        check("while the drive gave its disc no device")
+        try:
+            devices = sorted(optical_devices())
+        except (OSError, subprocess.SubprocessError) as e:
+            dbg(f"raw_disc: {type(e).__name__}: {e}")
+        if not devices:
+            time.sleep(1)
+    if len(devices) != 1:
+        return none(f"`drutil status` names {in_words(devices, 'and') if devices else 'no device'}")
+    sectors = _disc_sectors(devices[0])
+    if not sectors:
+        return none(f"`diskutil info` does not tell the length of {devices[0]}")
+    dbg(f"raw_disc: #{nr} is {devices[0]}, {sectors} sectors")
+    return RawDisc(_raw_device(devices[0]), sectors)
 
 
 # ---------------------------------------------------------------------------
@@ -22087,6 +22153,90 @@ the hopper, then:
                                       self.SECTORS, self.AGAIN),
                          "Disc #43: the reader exited 139 on the image\n\n"
                          "0 of 1296955 sectors missing (0 B of 2.5 GB).\n")
+
+
+class TestRawDisc(_EjectRun):
+    """raw_disc: the disc in the closed drive for ddrescue, the tray opened and
+    closed once when the drive shows none or has lost it (disc 457)."""
+
+    NONE: Final = "           Type: No Media Inserted\n"
+    # `drutil status` answers <scratch>/media, which a close replaces by <scratch>/media-after when it is there
+    DRUTIL: Final = _FAKE_TOOLS["drutil"].replace(
+        "*\" tray close \"*) echo in > '{S}/tray' ;;",
+        "*\" tray close \"*) echo in > '{S}/tray'; [ ! -e '{S}/media-after' ] || mv '{S}/media-after' '{S}/media' ;;"
+    ).replace("*\" status \"*) printf", "*\" status \"*) cat '{S}/media' ;; *\" never \"*) printf")
+    DISKUTIL: Final = _FAKE_TOOLS["diskutil"].replace(
+        "  *) exit 1 ;;", "  info) cat '{S}/plist' ;;\n  *) exit 1 ;;")
+
+    @staticmethod
+    def shown(*devices: str) -> str:
+        """What drutil prints for a disc in each of DEVICES."""
+        return "".join(f"           Type: DVD-R                Name: {x}\n" for x in devices)
+
+    def raw(self, media: str, after: str = "", length: str = "<integer>8589934592</integer>",
+            lost: bool = False) -> tuple[RawDisc | None, str]:
+        """raw_disc for #44 while drutil shows MEDIA, and AFTER once the tray was
+        closed; LENGTH is diskutil's TotalSize. It, and what was printed."""
+        import contextlib, io
+        s = scratch()
+        self._drutil(self.DRUTIL)
+        write_fake_tool(s, "diskutil", self.DISKUTIL)
+        Path(s, "media").write_text(media)
+        if after:
+            Path(s, "media-after").write_text(after)
+        Path(s, "plist").write_text(f'''<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>TotalSize</key>{length}</dict></plist>
+''')
+        out = io.StringIO()
+        nimbie = NimbieDevice(ctx="run")
+        nimbie.dev = self._in_drive()
+        status = BatchStatus("readdvd", os.path.join(s, "mnt"), os.path.join(s, "out"), mode="batch",
+                             result_file=os.path.join(s, "result"))
+        with self.clock, contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            found = raw_disc(nimbie, status, 44, lost, lambda _when: None)
+        return found, out.getvalue()
+
+    def test_a_disc_the_drive_shows_is_taken_as_it_lies(self) -> None:
+        found, out = self.raw(self.shown("/dev/disk4"))
+        self.assertEqual(found, RawDisc(f"{scratch()}/rdisk4", 4194304))
+        self.assertEqual((self._tray_moves(), out), ([], ""))
+
+    def test_a_drive_that_shows_none_opens_its_tray_before_anything_is_asked(self) -> None:
+        # disc 457: `drutil status` said No Media though the disc lay in the closed drive; it came back as disk5
+        self._mounted()
+        found, out = self.raw(self.NONE, after=self.shown("/dev/disk5"))
+        self.assertEqual(found, RawDisc(f"{scratch()}/rdisk5", 4194304))
+        self.assertIn("  Drive reports no media (000000000) — opening tray to check sensor for #44...\n", out)
+        self.assertIn("  Drive reports DVD-R for #44 again after tray close.\n", out)
+        did = [x for x in calls(scratch()) if "status" not in x and " list" not in x]
+        self.assertEqual(did, [f"diskutil unmount {scratch()}/mnt", "drutil -drive 1 tray eject",
+                               "drutil -drive 1 tray close", "diskutil info -plist /dev/disk5"])
+
+    def test_a_drive_that_shows_none_after_it_either_says_so(self) -> None:
+        found, out = self.raw(self.NONE)
+        self.assertIsNone(found)
+        self.assertEqual(len(self._tray_moves()), 2)
+        self.assertIn("  WARNING: Disc #44: the raw disc cannot be read: the drive shows no disc, also after its tray "
+                      "was opened and closed\n", out)
+
+    def test_a_lost_disc_opens_the_tray_though_the_drive_still_shows_it(self) -> None:
+        found, out = self.raw(self.shown("/dev/disk4"), lost=True)
+        self.assertEqual(found, RawDisc(f"{scratch()}/rdisk4", 4194304))
+        self.assertEqual(len(self._tray_moves()), 2)
+        self.assertIn("  No more data from disc #44 (000000000) — opening tray to check sensor for #44...\n", out)
+
+    def test_two_discs_no_device_or_no_length_is_none(self) -> None:
+        no_length = "`diskutil info` does not tell the length of /dev/disk4"
+        for media, length, why in (
+                (self.shown("/dev/disk4", "/dev/disk6"), "<integer>1</integer>",
+                 "`drutil status` names /dev/disk4 and /dev/disk6"),
+                ("           Type: DVD-R\n", "<integer>1</integer>", "`drutil status` names no device"),
+                (self.shown("/dev/disk4"), "<string>?</string>", no_length),
+                (self.shown("/dev/disk4"), "<integer>", no_length)):
+            with self.subTest(why):
+                found, out = self.raw(media, length=length)
+                self.assertIsNone(found)
+                self.assertEqual(out, f"  WARNING: Disc #44: the raw disc cannot be read: {why}\n")
 
 
 class TestExistingTarget(unittest.TestCase):
