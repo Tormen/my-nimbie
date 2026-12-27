@@ -449,3 +449,8 @@ drutil_media	TestRawDisc.test_one_call_that_hangs_longer_than_the_whole_wait_is_
 _disc_sectors	TestRawDisc.test_one_call_that_hangs_longer_than_the_whole_wait_is_followed_by_another	a call that hangs past the whole wait
 recheck_no_media	TestRawDisc.test_a_tray_that_opens_by_itself_is_closed_once_and_stops_t_if_it_opens_again	tray opens by itself during recheck_no_media
 raw_disc	TestRawDisc.test_a_tray_that_opens_by_itself_is_closed_once_and_stops_t_if_it_opens_again	tray opens by itself once (closed) and twice (stops 278 at T)
+Question	TestHangingDisc.test_zd_w_writes_a_note_and_the_question_is_asked_again	w at the question of a hanging disc: a note, then the question again
+keep_words	TestHangingDisc.test_ze_b_sends_back_with_the_reason_and_nothing_moves	b without a reason, then with one; the command that sends the words fails
+Question	TestHangingDisc.test_ze_b_sends_back_with_the_reason_and_nothing_moves	b without a reason, then with one
+Question	TestHangingDisc.test_zg_another_key_and_several_at_once_move_nothing	a pasted yes, an arrow
+part_file	TestHangingDisc.test_zh_a_run_that_moves_discs_without_the_prompt_module_stops_first	my_term.py missing beside the program

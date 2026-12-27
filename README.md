@@ -332,6 +332,7 @@ a path it is printed to stdout)
     #                           # ddrescue; empty: no rescue
     dvd_rescue =
     film =                               # films every movement (see "Filming the Nimbie")
+    send_words =                         # takes what you write at a question (see "Words written at a question")
     # on_load_DEFAULT = ripdvd          # synonym for an existing flavor
     on_validate =                        # optional validation command
     get_episode_infos =                  # `catalog`'s lookup, e.g. my-plex --get-episode-infos {{series}}
@@ -412,7 +413,8 @@ there is one machine, lives in `$DATA_BASE_DIR/my-nimbie/` (mode 2770, the group
 pid, `run`, the lock every verb that opens USB or runs `drutil` or `diskutil`
 holds (see "Monitoring"), `disc-in-mechanism`, the marker (see "Error Recovery"), and
 `discs-in-front-bin` and `discs-below-nimbie`, one line for each disc that lies there
-(`my-nimbie empty` removes the file). Both bases
+(`my-nimbie empty` removes the file). The words written at a question are in
+`words/` of the user's folder (see "Words written at a question"). Both bases
 come from `/LINKS/default/site.conf` (`DATA_BASE_DIR`, `LOG_BASE_DIR`); without it
 they are `/var/db` and `/var/log`. `<user>` is the user my-nimbie runs as.
 A missing `<base>/<user>` stops the run with ERROR 068 and the one root command that
@@ -676,7 +678,7 @@ top while it runs: once a disc has dropped and the tray is closed, the reader ru
 minutes and no wheel turns. That holds for the hopper's last disc too: once it is out, the
 batch looks at the hopper again. With `front_bin_capacity` discs in the front bin (30;
 `--front-bin N`) it pauses with nothing in the drive, `PAUSED: the front bin is full`,
-until the bin is emptied: `y` at its terminal (`q` ends the batch), or `my-nimbie empty`
+until the bin is emptied: `y` at its terminal (`q` and `b` end the batch), or `my-nimbie empty`
 (or `my-nimbie unpause`) from another one. Each of them sets the count to 0. A bin emptied
 before that is told with `my-nimbie empty` too, while the batch goes on: it prints the old
 and new count and after how many more discs the next pause comes.
@@ -1056,7 +1058,7 @@ With the hopper empty it closes the tray and stops N (ERROR 134, its line naming
 motion in place of N's where: "stopped at load: the tray went out and back in
 empty, nothing in hand; bit 1 reads 0 (0000011xx) with the tray out: the hopper looks
 empty; a disc lying flat reads 0 too: look"; later in a batch the run ends, rc 0). Else it writes the
-PLACE marker and sends PLACE once (again only at a person's `R`, below), reading its reply for up to 125 s: `AT+S07`
+PLACE marker and sends PLACE once (again only at a person's `r`, below), reading its reply for up to 125 s: `AT+S07`
 (no disc left in the hopper) or `AT+O` (more above it) with the disc on the tray
 removes the marker and closes the tray; `AT+S00` with a person at the terminal starts
 the guide below; anything else stops M, the marker kept and the tray out.
@@ -1140,29 +1142,29 @@ hung on a cam wheel or on the black ring below the wheels. What brings it down:
 With a person at the terminal (stdin is one, the run in its foreground) `load`, `next` and
 `batch` print these steps on stderr, read the state twice a second and wait for a key:
 
-- **`R`, retry the load:** you took the disc out and pressed it back into place between the
+- **`r`, retry the load:** you took the disc out and pressed it back into place between the
   three white wheels, with no other disc above it. my-nimbie sends PLACE again, once, with a
   disc seen in the hopper (bit 1) and none on the tray (bit 3) or in the gripper (bit 4).
-- **`O`, on the tray:** the disc lies flat on the tray, which bit 3 confirms; the tray closes
+- **`o`, on the tray:** the disc lies flat on the tray, which bit 3 confirms; the tray closes
   and the run goes on with that disc. No sensor shows whether it lies flat or where the
   hands are, so only the key closes the tray.
 
 After either the discs taken out can go back into the hopper. PLACE is never repeated without
-`R`, and a key pressed before the question is dropped. When the Nimbie closes the tray under the
-hanging disc, the wait goes on: `R` then opens the tray first, and loads only when no disc is
-seen on it. Ctrl-C stops M with WARNING 219 (rc 130), the marker kept.
+`r`, and a key pressed before the question is dropped. When the Nimbie closes the tray under the
+hanging disc, the wait goes on: `r` then opens the tray first, and loads only when no disc is
+seen on it. Ctrl-C stops M with WARNING 219 (rc 130), `b` with WARNING 280, the marker kept.
 
 **The next start asks.** Under a finished `PLACE` (or `HAND from-place`) marker, `load`,
 `next` and `batch` at a terminal look first:
 
 - With no disc on the tray, in the drive (`drutil status`) or in the gripper: they say what
   each sensor shows and ask whether to load. `y` removes the marker, closes an open tray and
-  loads; `n`, Esc and `q` move nothing and keep the marker (rc 1).
+  loads; `n`, Esc, `q` and `b` move nothing and keep the marker (rc 1).
 - With a disc on the open tray (`bit 3 = 1`, `bit 5 = 1`, `bit 4 = 0`): no need to empty the
   hopper. They show what each sensor sees (including the hopper) and ask whether the disc lies
   flat and hands are clear. `y` re-checks the tray sensor, closes the tray, removes the marker,
   waits `load_settle_time` for the drive to mount that disc and reads it (or mounts it for
-  `load`), skipping a second `PLACE`; `n`, Esc, `q` or Ctrl-C move nothing and keep the marker.
+  `load`), skipping a second `PLACE`; `n`, Esc, `q`, `b` or Ctrl-C move nothing and keep the marker.
 
 A disc seen in a closed drive, held by the gripper (`bit 4 = 1`), any other marker, or a start
 with nobody at the terminal is refused with ERROR 105.
@@ -1170,6 +1172,28 @@ with nobody at the terminal is refused with ERROR 105.
 With nobody there (a batch under `nohup` or `&`, a script) the run stops with ERROR 132, whose
 next names the same steps. `status` under that marker says "A disc may hang in the
 hopper, above the OPEN (or CLOSED) tray": the bits read as in an empty machine.
+
+### Words written at a question
+
+Every question of a run that moves discs has two more keys (py/my-term's prompt, `my_term.py`, a
+part of the installed copy; ERROR 279 when it is missing):
+
+- **`w`, write:** a note, pictures too; Ctrl+S saves it, the question is asked again, and the note
+  goes with your answer.
+- **`b`, back:** the question goes back with your reason, and the run ends there as the question
+  says. Without a reason it is asked again.
+
+Nothing moves while you write. The words are kept in
+`$DATA_BASE_DIR/<user>/my-nimbie/words/<date>_<time>.txt`, with the question and how it ended:
+
+    my-nimbie: disc #372 hangs in the hopper
+    answered o: the disc is bent
+
+`[commands] send_words` is a command that gets them too: that text as one argument, then
+`--file <picture>` for each picture. It has 30 s, and no motion waits for it; when it fails, a
+WARNING says why and names the file. Empty (the default): the file alone.
+
+Keys are small letters. Several at once (a paste) count as none.
 
 ### A tray that does not close
 
@@ -1192,13 +1216,13 @@ what happened (with the bits and `drutil`'s exit status/error) and guide you thr
 3. Put the pile back in the same order (omitted when bit 1 = 0).
 
 Then close the tray by hand or press a key (`Ctrl-C` stops cleanly at `T` with `WARNING 230`,
-rc 130):
+`b` with `WARNING 281`, rc 130):
 
 - **Close the tray by hand:** once bit 5 holds 0 for 4 s with the disc in it, my-nimbie notices
   it without a key and goes on to read the disc (no second `drutil tray close`).
-- **`O`, on the tray:** the disc lies flat and your hands are clear; my-nimbie sends
+- **`o`, on the tray:** the disc lies flat and your hands are clear; my-nimbie sends
   `drutil tray close` and goes on with that disc.
-- **`S`, skip:** you took the disc off the tray (refused while bit 3 still reads 1). my-nimbie
+- **`s`, skip:** you took the disc off the tray (refused while bit 3 still reads 1). my-nimbie
   closes the empty tray, records the disc `SKIPPED` (not read, keeping its number so the next
   disc does not take it), sends nothing to any bin, and `batch` continues with the next disc.
 
