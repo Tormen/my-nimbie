@@ -24129,10 +24129,12 @@ class TestRawDisc(_EjectRun):
         slow = self.DRUTIL.replace("\nexit 0\n", "\nexec >&- 2>&-\nsleep 0.02\n")
         self.assertNotEqual(slow, self.DRUTIL)
         unseen = mock.Mock(return_value=False)   # as when the system no longer reports the end of a child
-        with mock.patch.object(self, "DRUTIL", slow), \
-                mock.patch.multiple(subprocess.Popen, create=True, _wait_kqueue=unseen, _wait_pidfd=unseen):
+        # Python 3.15 asks the system for it first, 3.14 has no such way and always looks again and again
+        reports = {name: unseen for name in ("_wait_kqueue", "_wait_pidfd") if hasattr(subprocess.Popen, name)}
+        with mock.patch.object(self, "DRUTIL", slow), mock.patch.multiple(subprocess.Popen, **reports) if reports \
+                else contextlib.nullcontext():
             self.test_a_disc_just_loaded_is_waited_for_and_its_tray_stays_shut()
-        self.assertTrue(unseen.called)
+        self.assertEqual(unseen.called, bool(reports))
 
     def test_a_drive_that_shows_none_opens_its_tray_before_anything_is_asked(self) -> None:
         # disc 457: `drutil status` said No Media though the disc lay in the closed drive; it came back as disk5
