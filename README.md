@@ -494,14 +494,14 @@ and no run writes into it again. A line is a recording, by its name, and what is
     D-042.5  S03E07-E08              the episode, when a day has several
     D-042.6  omit                    never encode it, such as a second copy of another one
 
-A proposal is a guess, and `note` says what speaks for it: of 25 days proposed for
-recordings whose day was known, 1 was wrong. Compare it with what you know of the
-recording. To accept proposals, copy the columns `recording` and `proposed` into the file;
-the header may come along. What a line says takes the place of what the menu
-says. Deleting a line takes the answer back. Several lines for one recording add up, such
-as its show in one and its day in another; where two contradict each other, none of them
-counts. Lines starting with `#` are yours to use. A line that does not count is named by
-every run, with its reason.
+A proposal is a guess, and `note` says what speaks for it: of 72 days proposed in trials for
+recordings whose day was known, 4 were wrong. Where several days fit, none is proposed and
+`note` names them. Compare a proposal with what you know of the recording. To accept proposals,
+copy the columns `recording` and `proposed` into the file; the header may come along. What a
+line says takes the place of what the menu says. Deleting a line takes the answer back. Several
+lines for one recording add up, such as its show in one and its day in another; where two
+contradict each other, none of them counts. Lines starting with `#` are yours to use. A line
+that does not count is named by every run, with its reason.
 
 **Numbers.** `[commands] get_episode_infos` prints the episode guide and the library's
 files of one show, offline; the show's name takes the place of `{{series}}`, as one

@@ -11700,6 +11700,11 @@ class _Laid:
     share: list[int]
     none: int
 
+    def or_as(self, other: _Laid) -> _Laid:
+        """The better of the two ways at each day."""
+        return _Laid(list(map(min, self.last, other.last)), list(map(min, self.share, other.share)),
+                     min(self.none, other.none))
+
 
 @dataclasses.dataclass(frozen=True)
 class _Run:
@@ -11713,23 +11718,34 @@ class _Run:
     skips: list[int]
     free: Collection[int]
 
-    def costs(self) -> tuple[list[list[int]], list[int]]:
+    def costs(self) -> list[tuple[list[int], int]]:
         """For each recording: the cost of the best way to lay all of them over
         the days, in order, with this one on each of the days; and without a day."""
         n = len(self.against)
-        before = self._one_way(range(n), backwards=False)
-        after = self._one_way(range(n - 1, -1, -1), backwards=True)
-        on: list[list[int]] = []
-        off: list[int] = []
-        for i in range(n):
-            b, a = before[i], after[i]
-            m = len(b.last)
-            arrive = self._reached(b, range(m), [x + self.shares[i] for x in b.last])
-            leave = self._reached(a, range(m - 1, -1, -1), a.share)
-            on.append([arrive[j] + self.against[i][j] + leave[j] for j in range(m)])
-            # without this one: nothing before it has a day, or day j is the last that has
-            off.append(self.skips[i] + min(b.none + min(a.none, *a.last), *(b.last[j] + leave[j] for j in range(m))))
-        return on, off
+        before, after = self._one_way(range(n), backwards=False), self._one_way(range(n - 1, -1, -1), backwards=True)
+        return [self._with(i, before[i][0], after[i][0]) for i in range(n)]
+
+    def costs_but_one(self, placed: Collection[int]) -> list[tuple[list[int], int]]:
+        """The same when another one of the recordings PLACED has no day, at no
+        cost: the one that is best for."""
+        n = len(self.against)
+        before = self._one_way(range(n), backwards=False, placed=placed)
+        after = self._one_way(range(n - 1, -1, -1), backwards=True, placed=placed)
+        out: list[tuple[list[int], int]] = []
+        for i, ((b, b_odd), (a, a_odd)) in enumerate(zip(before, after)):
+            (on, off), (on_after, off_after) = self._with(i, b_odd, a), self._with(i, b, a_odd)
+            out.append((list(map(min, on, on_after)), min(off, off_after)))
+        return out
+
+    def _with(self, i: int, b: _Laid, a: _Laid) -> tuple[list[int], int]:
+        """What it costs that recording I has each of the days, and that it has
+        none, between B, what lies before it, and A, what lies after it."""
+        m = len(b.last)
+        arrive = self._reached(b, range(m), [x + self.shares[i] for x in b.last])
+        leave = self._reached(a, range(m - 1, -1, -1), a.share)
+        # without this one: nothing before it has a day, or day j is the last that has
+        return ([arrive[j] + self.against[i][j] + leave[j] for j in range(m)],
+                self.skips[i] + min(b.none + min(a.none, *a.last), *(b.last[j] + leave[j] for j in range(m))))
 
     def _reached(self, laid: _Laid, days: Sequence[int], shared: list[int]) -> list[int]:
         """The cost to come from LAID to each day, DAYS in the direction of
@@ -11742,25 +11758,40 @@ class _Run:
             reach = min(reach + _NOT_RECORDED, laid.last[j])
         return out
 
-    def _one_way(self, order: Sequence[int], backwards: bool) -> list[_Laid]:
-        """What lies before each recording, or after it when ORDER runs BACKWARDS."""
+    def _one_way(self, order: Sequence[int], backwards: bool,
+                 placed: Collection[int] = ()) -> list[tuple[_Laid, _Laid]]:
+        """What lies before each recording, or after it when ORDER runs
+        BACKWARDS; and the same when one of those PLACED has no day, at no cost."""
         m = len(self.against[0])
         days = range(m - 1, -1, -1) if backwards else range(m)
         laid = _Laid([_NEVER] * m, [_NEVER] * m, 0)
-        out = [laid] * len(order)
+        odd = _Laid([_NEVER] * m, [_NEVER] * m, _NEVER)   # none of nothing can be the one
+        out = [(laid, odd)] * len(order)
         for i in order:
             if (i + 1 if backwards else i) in self.free:
-                last = list(laid.last)
-                for behind, day in zip(days, days[1:]):
-                    last[day] = min(last[day], last[behind])
-                laid = dataclasses.replace(laid, last=last)
-            out[i] = laid
-            reached = self._reached(laid, days, laid.share if backwards else [x + self.shares[i] for x in laid.last])
-            here = [reached[j] + self.against[i][j] for j in range(m)]
-            skip = self.skips[i]
-            laid = _Laid([min(laid.last[j] + skip, here[j]) for j in range(m)],
-                         [min(laid.share[j] + skip, here[j] + self.shares[i]) for j in range(m)], laid.none + skip)
+                laid, odd = self._freely(laid, days), self._freely(odd, days)
+            out[i] = laid, odd
+            odd = self._past(i, odd, days, backwards)
+            if i in placed:
+                odd = odd.or_as(laid)
+            laid = self._past(i, laid, days, backwards)
         return out
+
+    @staticmethod
+    def _freely(laid: _Laid, days: Sequence[int]) -> _Laid:
+        """LAID when days can be passed over at no cost, DAYS in the direction of travel."""
+        last = list(laid.last)
+        for behind, day in zip(days, days[1:]):
+            last[day] = min(last[day], last[behind])
+        return dataclasses.replace(laid, last=last)
+
+    def _past(self, i: int, laid: _Laid, days: Sequence[int], backwards: bool) -> _Laid:
+        """LAID with recording I added to it, on a day or without one."""
+        reached = self._reached(laid, days, laid.share if backwards else [x + self.shares[i] for x in laid.last])
+        here = [cost + own for cost, own in zip(reached, self.against[i])]
+        skip = self.skips[i]
+        return _Laid([min(last + skip, own) for last, own in zip(laid.last, here)],
+                     [min(share + skip, own + self.shares[i]) for share, own in zip(laid.share, here)], laid.none + skip)
 
 
 def _runs(rows: Sequence[Recording]) -> Iterator[tuple[Sequence[Recording], bool]]:
@@ -11831,13 +11862,17 @@ def _place(rows: Sequence[Recording], guide: Mapping[datetime.date, Sequence[str
                         + _OTHER_TITLE * (most - fits[i][j]) if open_days[j] else _NEVER for j, d in enumerate(days)])
     shares = [0 if _shares_day(r, rows[i - 1] if i else None) else _ODD_ONE for i, r in enumerate(rows)]
     free = {i for i in range(1, len(rows)) if any(rows[i - 1].disc < disc < rows[i].disc for disc in unseen)}
-    on, off = _Run(against, shares, [_ODD_ONE if r.day is None else _NEVER for r in rows], free).costs()
-    for i, r in enumerate(rows):
+    laid = _Run(against, shares, [_ODD_ONE if r.day is None else _NEVER for r in rows], free)
+    costs = laid.costs()
+    but_one = laid.costs_but_one({i for i, (on, off) in enumerate(costs) if rows[i].day is None and min(on) < off})
+    for i, (r, (on, off), (on_odd, off_odd)) in enumerate(zip(rows, costs, but_one)):
         if r.day is not None:
             continue
         lower, upper = bounds[i]
-        good = min(off[i], *on[i]) + _A_TIE
-        found = [j for j in range(len(days)) if on[i][j] <= good]
+        # another recording that is no broadcast of the guide, taken for one, shifts all behind it by one: a way that
+        # leaves one out and is as good as the best then is one more
+        best = min(off, *on)
+        found = [j for j in range(len(days)) if on[j] <= best + _A_TIE or on_odd[j] <= best]
         order = [f"{side} {x.day} ({x.recording})" for side, x in (("after", lower), ("before", upper)) if x]
         own = [_WEEKDAYS[r.name.weekday]] if r.name.weekday is not None else []
         own += ["{}.{}.".format(*r.name.day_month)] if r.name.day_month is not None else []
@@ -11851,7 +11886,8 @@ def _place(rows: Sequence[Recording], guide: Mapping[datetime.date, Sequence[str
         elif not own and r.disc_date is None and len(order) < 2:
             yield Proposal(r.disc, r.title, (), True, f"only the order speaks for {in_words(_days_said(dates), 'or')}")
         else:
-            yield Proposal(r.disc, r.title, dates, off[i] <= good, ", ".join([*order, *own, f"{r.seconds // 60} min"]))
+            yield Proposal(r.disc, r.title, dates, off <= best + _A_TIE or off_odd <= best,
+                           ", ".join([*order, *own, f"{r.seconds // 60} min"]))
 
 
 def align(rows: Iterable[Recording], days: Iterable[tuple[datetime.date, str]],
@@ -29019,6 +29055,21 @@ class TestAlign(unittest.TestCase):
         self.assertEqual(self.weeks(rows, self.guide()), {2: [0, 1, -1], 3: [1, 2, -1]})
         self.assertEqual([p.day() for p in align(rows, self.guide())], [None, None])
 
+    def test_a_recording_that_is_none_of_the_guides_shifts_no_day_unsaid(self) -> None:
+        # an evening the guide lacks, then eleven recordings on six discs, a disc nobody knows and the next settled day:
+        # with that evening they fill the weeks between exactly, each a week late, and that was proposed for all eleven
+        weeks = [self.MONDAYS[0] + datetime.timedelta(weeks=i) for i in range(14)]
+        discs = [251, *(251 + (i + 1) // 2 for i in range(1, 12))]   # the odd one, then the eleven
+        rows = [dataclasses.replace(self.row(i + 1), recording=f"D-{disc}.{i + 1}", disc=disc)
+                for i, disc in enumerate(discs)]
+        rows = [dataclasses.replace(self.settled(1, 0), disc=250), *rows,
+                dataclasses.replace(self.row(1, day=weeks[13]), disc=259)]
+        got = align(rows, [(day, f"Folge {i}") for i, day in enumerate(weeks)], {258})
+        for week, proposal in enumerate(got[1:], 1):
+            with self.subTest(recording=week):
+                self.assertIsNone(proposal.day())
+                self.assertIn(weeks[week], proposal.days)
+
     def test_a_long_recording_goes_to_the_day_with_two_episodes(self) -> None:
         for minutes, week in ((88, 1), (45, 2)):
             with self.subTest(minutes=minutes):
@@ -31141,13 +31192,13 @@ class TestCatalog(_CatalogTest):
         self.assertEqual(self.cells("quiz-night.tsv")["D-243.1"]["date"], "2017-01-23")
 
     def test_each_show_that_lacks_its_guide_is_named_once(self) -> None:
-        self.copy("243 - DVD")
+        self.copy("243 - DVD", text="Quiz Night 16.1.17")
         self.copy("244 - DVD")
         self.shows("quiz-night = Quiz Night", "cooking = Cooking Duel", "garden = Garden Hour", "chess = Chess TV")
         self.reply("Cooking Duel", "# guide\tpartial\t-\t-\n2017-01-16\tS07E02\t-\t-\n# end\t1\tCooking Duel\n")
         self.reply("Garden Hour", "# guide\tmissing\t-\t-\n# end\t0\tGarden Hour\n")
         rc, out, said = self.run_it()
-        self.assertEqual((rc, out[0]), (1, "quiz-night.tsv  2 recordings, 2 proposed"))
+        self.assertEqual((rc, out[0]), (1, "quiz-night.tsv  2 recordings, 1 with a day, 1 proposed"))
         self.assertEqual(said, " ".join((
             f"Reading 2 finished copies in {self.folder}", "Asking for the guides of 4 shows",
             "Cooking Duel: the guide is partial, with 1 entry: no day is proposed, only a day it has gets a number, and "
