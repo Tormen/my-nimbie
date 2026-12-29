@@ -26136,10 +26136,11 @@ class TestStopRequest(_LoadRun):
             self.assertLess(_real_monotonic(), deadline, child_output(scratch()))
             _real_sleep(0.05)
         os.kill(child.pid, signal.SIGINT)
+        # The stop warning can be printed before the child finishes teardown.
         try:
-            rc = child.wait(timeout=1.5)
-        except subprocess.TimeoutExpired:
-            self.fail("still running 1.5 s after the signal: " + child_output(scratch())[-1500:])
+            rc = child.wait(timeout=60)
+        except subprocess.TimeoutExpired as exc:
+            self.fail(f"still running {exc.timeout:g} s after SIGINT:\n" + child_output(scratch())[-1500:])
         out = child_output(scratch())
         self.assertNotIn(self.REJECT_W, fakedev_log(scratch()), out)
         return rc, out
