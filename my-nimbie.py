@@ -935,7 +935,6 @@ DEFAULT_CONFIG = {
     "nimbie": {
         "vid": "0x1723",
         "pid": "0x0945",
-        "mount_point": "/Volumes/DVD_VIDEO_RECORDER",
     },
     "commands": {
         "on_load_default":     '',
@@ -3871,7 +3870,6 @@ def load_config(config_path: str):
         err("258", f"the config cannot be read: {' '.join(why.split())}")
     vrb(f"Config loaded from: {config_path}")
     in_scratch(config_path, "the config file")
-    in_scratch(config.get("nimbie", "mount_point"), "mount_point")
     for key, value in config["target_dirs"].items():
         in_scratch(value, f"[target_dirs] {key}")
     for key in ("result_file", "status_json", "log_file"):
@@ -3894,18 +3892,15 @@ def generate_example_config():
     vid = 0x1723                # default: 0x1723 (Nimbie NB21)
     pid = 0x0945                # default: 0x0945 (Nimbie NB21)
 
-    # MANDATORY: where the optical disc mounts on macOS
-    mount_point = /Volumes/DVD_VIDEO_RECORDER
-
 [commands]
     # Commands executed by "batch" for each disc flavor.
     #
     # Available variables (use $VAR or ${VAR} syntax):
-    #   $MOUNT_POINT  — where the disc is mounted (from [nimbie] mount_point)
+    #   $MOUNT_POINT  — where macOS mounted the disc in the Nimbie's drive
     #   $TARGET_DIR   — base output directory (from [target_dirs] or --target-dir)
     #   $DIR_NAME     — full output path: TARGET_DIR / <generated dir name from [naming]>
     #   $DISC_NR      — sequential disc number (1, 2, 3, ...)
-    #   $DEVICE       — raw device path (e.g. /dev/disk4), resolved from mount_point
+    #   $DEVICE       — raw device path (e.g. /dev/disk4), resolved from the mounted disc
     #                   Use this for tools like dvdbackup that need the device, not mount point
     #
     # "batch <flavor>"    → runs the matching on_load_<FLAVOR> command
@@ -4229,6 +4224,8 @@ def in_scratch(path: str, what: str) -> None:
 def detect_media_type(mount_point: str):
     """Detect whether the mounted disc is a DVD or CD.
     Returns "DVD" if VIDEO_TS or AUDIO_TS exists, otherwise "CD"."""
+    if not mount_point:
+        return "CD"
     for subdir in ("VIDEO_TS", "video_ts", "AUDIO_TS", "audio_ts"):
         if os.path.isdir(os.path.join(mount_point, subdir)):
             return "DVD"
@@ -4237,6 +4234,8 @@ def detect_media_type(mount_point: str):
 
 def read_dvd_title(mount_point: str):
     """Read the volume name of the mounted disc. Returns the volume label or ""."""
+    if not mount_point:
+        return ""
     # On macOS, the mount point basename IS the volume name
     if mounted(mount_point):
         title = os.path.basename(mount_point)
@@ -6258,30 +6257,109 @@ def _force_mount_optical() -> bool:
         return False
 
 
-def wait_for_mount(mount_point: str, timeout: float, poll_interval: float) -> bool:
-    """Wait for a disc to appear at mount_point. Returns True if mounted.
+def _device_mount_point(device: str) -> tuple[str, bool]:
+    """Where macOS mounted DEVICE (`/dev/diskN`), and whether `diskutil`
+    explicitly reported a MountPoint key: whole-disc `diskutil info -plist`
+    first (UDF/ISO9660 DVDs), then `diskutil list -plist` for a mounted
+    partition/slice (e.g. Audio CD or hybrid disc)."""
+    import plistlib, xml.parsers.expat
+    try:
+        r = run_tool("diskutil", "info", "-plist", device, timeout=5)
+        if r.returncode != 0 or not r.stdout.strip():
+            return "", False
+        raw_plist: object = plistlib.loads(r.stdout.encode())
+    except (OSError, subprocess.SubprocessError, ValueError, xml.parsers.expat.ExpatError) as e:
+        dbg(f"_device_mount_point: info {device}: {type(e).__name__}: {e}")
+        return "", False
+    if not isinstance(raw_plist, dict):
+        return "", False
+    plist = cast("dict[str, object]", raw_plist)
+    if "MountPoint" not in plist:
+        return "", False
+    mp = plist.get("MountPoint", "")
+    if isinstance(mp, str) and mp:
+        return mp, True
+    # Whole disk has empty MountPoint: check partitions/slices on the same device
+    try:
+        r_list = run_tool("diskutil", "list", "-plist", device, timeout=5)
+        if r_list.returncode == 0 and r_list.stdout.strip():
+            raw_lplist: object = plistlib.loads(r_list.stdout.encode())
+            if isinstance(raw_lplist, dict):
+                lplist = cast("dict[str, object]", raw_lplist)
+                raw_disks = lplist.get("AllDisksAndPartitions")
+                if isinstance(raw_disks, list):
+                    for raw_disk in cast("list[object]", raw_disks):
+                        if not isinstance(raw_disk, dict):
+                            continue
+                        disk = cast("dict[str, object]", raw_disk)
+                        raw_parts = disk.get("Partitions")
+                        part_list: list[object] = cast("list[object]", raw_parts) if isinstance(raw_parts, list) else []
+                        entries: list[object] = [disk, *part_list]
+                        for raw_entry in entries:
+                            if not isinstance(raw_entry, dict):
+                                continue
+                            pmp = cast("dict[str, object]", raw_entry).get("MountPoint", "")
+                            if isinstance(pmp, str) and pmp:
+                                return pmp, True
+    except (OSError, subprocess.SubprocessError, ValueError, xml.parsers.expat.ExpatError) as e:
+        dbg(f"_device_mount_point: list {device}: {type(e).__name__}: {e}")
+    return "", True
+
+
+def optical_mount() -> str:
+    """Where macOS mounted the disc in the optical drive, or "" when none is
+    mounted: asks `drutil status` for the optical device(s), then `diskutil`
+    for its mount point (whole disc first, then its partitions); only a path
+    `mounted()` confirms counts."""
+    try:
+        devices = sorted(optical_devices())
+    except (OSError, subprocess.SubprocessError) as e:
+        dbg(f"optical_mount: drutil failed: {type(e).__name__}: {e}")
+        devices = []
+    explicit = False
+    for device in devices:
+        mp, saw = _device_mount_point(device)
+        explicit = explicit or saw
+        if mp and mounted(mp):
+            in_scratch(mp, "the mounted disc")
+            return mp
+    s = test_mode()
+    if s and not explicit:
+        try:
+            mp = Path(s, "mounted").read_text().strip()
+        except FileNotFoundError:
+            return ""
+        if mp:
+            in_scratch(mp, "the mounted disc")
+            return mp
+    return ""
+
+
+def wait_for_mount(timeout: float, poll_interval: float) -> str:
+    """Wait for the disc in the optical drive to mount. Returns its mount point
+    path (e.g. '/Volumes/DVD_VR'), or "" if it did not mount within timeout.
 
     If the disc hasn't mounted halfway through the timeout, attempts a manual
     mount (for when macOS display sleep has suppressed auto-mount).
     """
-    vrb(f"  Waiting for disc to mount at {mount_point} (timeout: {timeout}s)...")
-    dbg(f"wait_for_mount: mount_point={mount_point}, timeout={timeout}s, poll={poll_interval}s")
+    vrb(f"  Waiting for disc to mount (timeout: {timeout:g}s)...")
+    dbg(f"wait_for_mount: timeout={timeout}s, poll={poll_interval}s")
     start = time.time()
     manual_mount_tried = False
 
     while True:
         if interrupted:
             dbg("wait_for_mount: interrupted")
-            return False
-        is_mount = mounted(mount_point)   # a folder at the mount point is no mount
-        ddbg(f"wait_for_mount: is_mount={is_mount}, elapsed={time.time() - start:.1f}s")
-        if is_mount:
-            dbg(f"wait_for_mount: mounted after {time.time() - start:.1f}s")
-            vrb(f"  Disc mounted at {mount_point}")
-            return True
+            return ""
+        mp = optical_mount()   # asks the drive; a plain folder is no mount
+        ddbg(f"wait_for_mount: mp={mp!r}, elapsed={time.time() - start:.1f}s")
+        if mp:
+            dbg(f"wait_for_mount: mounted at {mp} after {time.time() - start:.1f}s")
+            vrb(f"  Disc mounted at {mp}")
+            return mp
         if time.time() - start >= timeout:   # after the look: the manual mount can hang past the end
             dbg(f"wait_for_mount: timed out after {timeout}s")
-            return False
+            return ""
         # Halfway through timeout: try manual mount (display-sleep workaround)
         if not manual_mount_tried and time.time() - start >= timeout / 2:
             warn("  Disc not mounted yet — trying manual mount (display-sleep workaround)...")
@@ -6290,11 +6368,18 @@ def wait_for_mount(mount_point: str, timeout: float, poll_interval: float) -> bo
         time.sleep(poll_interval)
 
 
-def unmounted_evidence(mount_point: str, timeout: float) -> str:
-    """Why wait_for_mount returned False, for the stop line of a disc that stays
+def unmounted_evidence(timeout: float) -> str:
+    """Why wait_for_mount returned "", for the stop line of a disc that stays
     in the drive: a timeout (a signal that ended the wait stopped at the
-    caller's check_point before)."""
-    return f"the disc did not mount at {mount_point} within {timeout:g} s"
+    caller's check_point before). Names what `drutil status` saw so the line
+    never claims a disc did not mount without looking at the drive."""
+    try:
+        devices = sorted(optical_devices())
+    except (OSError, subprocess.SubprocessError):
+        return f"the disc did not mount within {timeout:g} s (`drutil status` gave no answer)"
+    if devices:
+        return f"the disc did not mount within {timeout:g} s ({', '.join(devices)}: no mount point)"
+    return f"the disc did not mount within {timeout:g} s (`drutil status` names no device)"
 
 
 def _rotate_file(path: str) -> None:
@@ -6330,8 +6415,8 @@ def unmount_disc(mount_point: str, force: bool = True, say: bool = True) -> str 
     reader has ended before this is called; `unmount` passes False: a reader
     it cannot see may read the disc.
     """
-    if not mounted(mount_point):
-        dbg(f"Not mounted: {mount_point}")
+    if not mount_point or not mounted(mount_point):
+        dbg(f"Not mounted: {mount_point or '(none)'}")
         return None
 
     vrb(f"  Unmounting {mount_point}...")
@@ -6380,16 +6465,19 @@ def unmount_or_wait(status: BatchStatus, mount_point: str, nr: int, check: Calla
     that waits goes on by itself once the hold passes; one that stops stands
     until a person comes. Only a stop request ends the wait: CHECK, the
     caller's check_point with its own code and place, is given the point's name."""
+    target = mount_point or optical_mount()
+    if not target:
+        return
     start = time.monotonic()
     said: float | None = None
-    while (why := unmount_disc(mount_point, say=False)) is not None:
+    while (why := unmount_disc(target, say=False)) is not None:
         now = time.monotonic()
         if said is None or now - said >= UNMOUNT_SAY_S:
             said = now
             status.update(f"waiting: macOS keeps #{nr} mounted")
             lines = wrap_kept(f"macOS keeps #{nr} mounted, for {status.fmt_elapsed(now - start)} so far: {why}",
                               STOP_WIDTH - 11, "", "    ")
-            for part in (f"a file on it is open in: {open_on(mount_point)}",
+            for part in (f"a file on it is open in: {open_on(target)}",
                          f"it is tried again every {UNMOUNT_PAUSE_S:g} s; the run goes on by itself once it works",
                          "Ctrl-C ends the run, the disc in the closed drive"):
                 lines += wrap_kept(part, STOP_WIDTH, "    - ", "      ")
@@ -6425,6 +6513,8 @@ def _mount_to_device(mount_point: str):
     Used by dvdbackup which needs the raw device, not the mount point.
     Returns the device path, or the mount_point itself if resolution fails.
     """
+    if not mount_point:
+        return ""
     try:
         result = run_tool("diskutil", "info", "-plist", mount_point, timeout=5)
         if result.returncode == 0:
@@ -6479,7 +6569,8 @@ def _ensure_dvdbackup_flags(cmd: str, mount_point: str) -> str:
                 words = m[2].split()
             added = "" if any(w.startswith(("-r", "--error")) for w in words) else " -r a"
             if not any(w.startswith(("-n", "--name")) for w in words):
-                added += f' -n "{os.path.basename(mount_point)}"'
+                vol = os.path.basename(mount_point.rstrip("/")) or "DVD"
+                added += f' -n "{vol}"'
             dbg(f"_ensure_dvdbackup_flags: added{added or ' nothing'}")
             part = f"{m[1]}{added} {m[2].strip()}"
         modified.append(part)
@@ -8373,7 +8464,6 @@ def resolve_batch_flavor(config: configparser.ConfigParser, flavor: str | None,
 # Commands
 # ---------------------------------------------------------------------------
 def cmd_load(nimbie: NimbieDevice, config: configparser.ConfigParser, _args: argparse.Namespace):
-    mount_point = config.get("nimbie", "mount_point")
     mount_timeout = config.getfloat("batch", "mount_timeout")
     poll_interval = config.getfloat("batch", "poll_interval")
     settle_time = config.getfloat("batch", "load_settle_time")
@@ -8406,17 +8496,18 @@ def cmd_load(nimbie: NimbieDevice, config: configparser.ConfigParser, _args: arg
     check_point("176", Place("D"), "after the load")
 
     if dry_run:
-        msg(f"  [DRY-RUN] Would wait {settle_time:g}s to settle, then wait for mount at {mount_point} (timeout {mount_timeout:g}s)")
+        msg(f"  [DRY-RUN] Would wait {settle_time:g}s to settle, then wait for mount (timeout {mount_timeout:g}s)")
         return
 
     vrb(f"  Waiting {settle_time}s for disc to settle...")
     time.sleep(settle_time)
 
-    if not wait_for_mount(mount_point, mount_timeout, poll_interval):
+    mount_point = wait_for_mount(mount_timeout, poll_interval)
+    if not mount_point:
         check_point("178", Place("D"), "during the wait for the mount")
-        stop("075", "the mount", Place("D"), unmounted_evidence(mount_point, mount_timeout))
+        stop("075", "the mount", Place("D"), unmounted_evidence(mount_timeout))
 
-    msg("  Disc loaded and mounted.")
+    msg(f"  Disc loaded and mounted.\n  Mount:      {mount_point}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -8975,9 +9066,9 @@ def _accept(nimbie: NimbieDevice, m0: Marker | None, state: NimbieState, result_
 
 def cmd_unmount(_nimbie: NimbieDevice | None, config: configparser.ConfigParser, _args: argparse.Namespace) -> None:
     """Unmount the disc from the optical drive."""
-    mount_point = config.get("nimbie", "mount_point")
-    if not mounted(mount_point):
-        msg(f"Not mounted: {mount_point}")
+    mount_point = optical_mount()
+    if not mount_point:
+        msg("Not mounted (the optical drive has no mounted disc).")
         return
     if unmount_disc(mount_point, force=False) is None:
         msg(f"Unmounted {mount_point}")
@@ -9045,8 +9136,8 @@ def _drop_by_hand(nimbie: NimbieDevice, config: configparser.ConfigParser, accep
     nr = None if r is None else r.nr
     read = r is not None and r.read_ok
     n = f"#{'?' if nr is None else nr}"
-    mount_point = config.get("nimbie", "mount_point")
-    if mounted(mount_point):
+    mount_point = optical_mount()
+    if mount_point:
         msg(f"Unmounting {mount_point}...")
         if unmount_disc(mount_point) is not None:
             text = (f"Cannot unmount {mount_point} — disc may be in use\n\n  Try: diskutil unmount force {mount_point}\n"
@@ -10311,13 +10402,13 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
     rescue goes on in place of the read, into the folder it is the rescue of."""
     global _IN_RUN
     dbg("cmd_next: starting")
-    mount_point = config.get("nimbie", "mount_point")
+    mount_point = ""
     on_validate = config.get("commands", "on_validate")
     mount_timeout = config.getfloat("batch", "mount_timeout")
     poll_interval = config.getfloat("batch", "poll_interval")
     settle_time = config.getfloat("batch", "load_settle_time")
 
-    dbg(f"cmd_next: mount_point={mount_point}, mount_timeout={mount_timeout}s, "
+    dbg(f"cmd_next: mount_timeout={mount_timeout}s, "
         f"poll_interval={poll_interval}s, settle_time={settle_time}s")
     dbg(f"cmd_next: on_validate={'(none)' if not on_validate else on_validate}")
 
@@ -10340,11 +10431,12 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
     }
     dbg(f"cmd_next: cli_naming={cli_naming}")
 
-    def target_folder() -> str:
+    def target_folder(preview: bool = False) -> str:
         """The disc's folder, by its name; of a saved rescue the folder it is the rescue of."""
         if saved:
             return saved.removesuffix(RESCUE)
-        name = build_dir_name(config, disc_nr, mount_point, flavor, cli_naming)
+        mp: str | None = None if preview and not mount_point else mount_point
+        name = build_dir_name(config, disc_nr, mp, flavor, cli_naming)
         return os.path.join(target_dir, name) if target_dir else name
 
     flavor_label = flavor or "default"
@@ -10371,18 +10463,11 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
                 err("053", f"Validation command not found: {val_binary}\n\n"
                     f"  Check your config: [commands] on_validate")
 
-    mount_parent = os.path.dirname(mount_point)
-    dbg(f"cmd_next: mount parent '{mount_parent}' exists: {os.path.isdir(mount_parent)}")
-    if not os.path.isdir(mount_parent):
-        err("054", f"Mount point parent directory does not exist: {mount_parent}\n\n"
-            f"  The mount_point is set to: {mount_point}\n"
-            f"  Check your config: [nimbie] mount_point")
-
     dbg("cmd_next: pre-flight checks passed")
 
     disc_nr = 1
     dbg(f"cmd_next: disc_nr={disc_nr}")
-    dir_name = target_folder()
+    dir_name = target_folder(preview=True)
 
     # Track status for 'my-nimbie status' queries
     # Resolve effective idx_offset for status display
@@ -10425,7 +10510,6 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
 
         msg(f"Processing next disc (flavor: {flavor_label})")
         msg(f"  Command:    {on_load}")
-        msg(f"  Mount:      {mount_point}")
         msg(f"  Target dir: {target_dir}")
         msg(f"  Dir name:   {dir_name}")
 
@@ -10443,11 +10527,11 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
                 if hw["disc_in_tray"] and hw["tray_out"]:   # a person closes it: the close rule allows no close here
                     stop("160", "--use-loaded", Place("T", None, status.flavor, "next"),
                          f"bit 3 and bit 5 read 1 ({hw['raw']}): the disc is on the open tray")
-                if not saved and not mounted(mount_point):
+                if not saved and not optical_mount():
                     # Disc is in closed drive but not mounted — try to mount it
                     status.update("mounting")
-                    msg(f"  Disc not mounted — mounting...")
-                    run_tool("diskutil", "mount", mount_point, timeout=30)
+                    msg("  Disc not mounted — mounting...")
+                    _force_mount_optical()
         else:
             # Load
             status.update("loading")
@@ -10483,19 +10567,23 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
 
         unmounted = ""   # why the disc in the drive is not mounted: only its rescue can read it then
         if not dry_run:
-            if not mounted(mount_point):
-                status.update("waiting for mount")
-                vrb(f"  Waiting {settle_time}s for disc to settle...")
-                time.sleep(settle_time)
-
-            dbg(f"cmd_next: waiting for mount at {mount_point}")
-            # a rescue reads the raw disc: it need not be mounted
-            if not saved and not wait_for_mount(mount_point, mount_timeout, poll_interval):
-                check_point("180", Place("D"), "during the wait for the mount")
-                unmounted = unmounted_evidence(mount_point, mount_timeout)
-                if way is None:
-                    stop("076", "the mount", Place("D"), unmounted)
-            dbg(f"cmd_next: {'the raw disc is enough' if saved or unmounted else 'disc mounted successfully'}")
+            mount_point = optical_mount()
+            if not saved:
+                if not mount_point:
+                    status.update("waiting for mount")
+                    vrb(f"  Waiting {settle_time}s for disc to settle...")
+                    time.sleep(settle_time)
+                    dbg("cmd_next: waiting for disc to mount")
+                    mount_point = wait_for_mount(mount_timeout, poll_interval)
+                if not mount_point:
+                    check_point("180", Place("D"), "during the wait for the mount")
+                    unmounted = unmounted_evidence(mount_timeout)
+                    if way is None:
+                        stop("076", "the mount", Place("D"), unmounted)
+            status.mount_point = mount_point
+            dbg(f"cmd_next: {'the raw disc is enough' if saved or unmounted else f'disc mounted at {mount_point}'}")
+            if mount_point:
+                msg(f"  Mount:      {mount_point}")
 
         # Clear DVD title cache for new disc
         _dvd_title_cache.clear()
@@ -10546,7 +10634,8 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
         how = "rescued" if read.by_rescue else "command succeeded"   # the ACCEPTING line's why
         while rc != 0 and (getattr(args, "pause_on_err", False) or is_pause_cmd):
             msg(pause_header(rc, is_pause_cmd))
-            msg(f"  Disc is still mounted at: {mount_point}")
+            msg(f"  Disc is still mounted at: {mount_point}" if mount_point
+                else "  Disc is not mounted (in the closed drive)")
             msg(f"  Output directory: {dir_name}")
             msg(f"\n  Waiting for command from another terminal:")
             if not is_pause_cmd:
@@ -10593,8 +10682,9 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
                  (verify_fail_reason or read.why or read_failure(rc, limit, dir_name, source_size)) + answered)
 
         index_val = disc_nr + (effective_offset or 0)
-        if not dry_run and mount_point and mounted(mount_point):
-            preserve_video_ts_times(mount_point, dir_name)
+        mp_now = (mount_point if mount_point and mounted(mount_point) else optical_mount()) if not dry_run else ""
+        if mp_now:
+            preserve_video_ts_times(mp_now, dir_name)
         elif read.by_rescue:
             msg(NOT_MOUNTED.format(index_val))
 
@@ -10650,7 +10740,6 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
     when something else than the disc failed (not_the_disc)."""
     global batch_status, _IN_RUN
 
-    mount_point = config.get("nimbie", "mount_point")
     on_validate = config.get("commands", "on_validate")
     max_discs = args.max if args.max is not None else config.getint("batch", "max_discs")
     front_holds = args.front_bin if args.front_bin is not None else bin_holds(config, below=False)
@@ -10701,13 +10790,6 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 err("058", f"Validation command not found: {val_binary}\n\n"
                     f"  Check your config: [commands] on_validate")
 
-    # 4. Mount point path must be a valid parent directory
-    mount_parent = os.path.dirname(mount_point)
-    if not os.path.isdir(mount_parent):
-        err("059", f"Mount point parent directory does not exist: {mount_parent}\n\n"
-            f"  The mount_point is set to: {mount_point}\n"
-            f"  Check your config: [nimbie] mount_point")
-
     # Initialize status tracking
     effective_offset = cli_naming.get("idx_offset")
     if effective_offset is None:
@@ -10717,7 +10799,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
     recorded = BatchStatus.read_stop()   # the last run's stop, before the rotation moves STATUS_FILE away
     if not dry_run:
         _rotate_run_files(status_json=status_json)
-    status = BatchStatus(flavor, mount_point, target_dir, idx_offset=effective_offset, mode="batch", result_file=result_file,
+    status = BatchStatus(flavor, "", target_dir, idx_offset=effective_offset, mode="batch", result_file=result_file,
                          dry_run=dry_run, max_discs=max_discs)
     status.front_holds = front_holds
     status.lower_holds = lower_holds
@@ -10786,7 +10868,6 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
 
         msg(f"Batch mode started (flavor: {flavor_label})")
         msg(f"  Command:    {on_load}")
-        msg(f"  Mount:      {mount_point}")
         if target_dir:
             msg(f"  Target dir: {target_dir}")
         if max_discs > 0:
@@ -10802,7 +10883,8 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
         msg(f"  Live query: kill -USR1 {os.getpid()}")
 
         # Show naming preview
-        preview_dir_name = build_dir_name(config, 1, mount_point if mounted(mount_point) else None, flavor, cli_naming)
+        preview_mp = (optical_mount() or None) if not dry_run and use_loaded else None
+        preview_dir_name = build_dir_name(config, 1, preview_mp, flavor, cli_naming)
         msg(f"  Dir naming: {preview_dir_name}  (preview for disc #{1 + (effective_offset or 0)})")
 
         first_disc_from_tray = tray_closed_disc
@@ -10842,6 +10924,8 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             msg(f"{'=' * 60}")
 
             # Load — skip if disc was just closed from open tray, or --use-loaded and first disc
+            mount_point = ""
+            status.mount_point = ""
             status.start_disc_timer()
             if first_disc_from_tray:
                 msg(f"  Tray closed for disc #{index_val} — waiting for disc to mount...")
@@ -10853,7 +10937,7 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 first_disc_use_loaded = False  # only skip loading for first disc
                 # Disc may not be mounted (e.g. unmounted before crash).
                 # macOS only mounts on a physical tray insertion — open + close tray to trigger it.
-                if not dry_run and not mounted(mount_point):
+                if not dry_run and not optical_mount():
                     status.update("mounting", status.disc_nr)
                     if _remount(nimbie, index_val, status.flavor):
                         msg(f"  Tray closed — waiting for disc to mount...")
@@ -10879,14 +10963,18 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
 
             unmounted = ""   # why the disc in the drive is not mounted: only its rescue can read it then
             if not dry_run:
-                if not mounted(mount_point):
+                mount_point = optical_mount()
+                if not mount_point:
                     status.update("waiting for mount", status.disc_nr)
                     vrb(f"  Waiting {settle_time}s for disc to settle...")
                     time.sleep(settle_time)
-
-                if not wait_for_mount(mount_point, mount_timeout, poll_interval):
+                    mount_point = wait_for_mount(mount_timeout, poll_interval)
+                if not mount_point:
                     check_point("188", Place("D"), "during the wait for the mount")
-                    unmounted = unmounted_evidence(mount_point, mount_timeout)
+                    unmounted = unmounted_evidence(mount_timeout)
+                status.mount_point = mount_point
+                if mount_point:
+                    msg(f"  Mount:      {mount_point}")
                 if unmounted and way is None:
                     why = unmounted
                     failed.append(index_val)
@@ -10940,7 +11028,8 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
             how = "rescued" if read.by_rescue else "command succeeded"   # the ACCEPTING line's why
             while rc != 0 and (args.pause_on_err or is_pause_cmd):
                 msg(pause_header(rc, is_pause_cmd))
-                msg(f"  Disc #{index_val} is still mounted at: {mount_point}")
+                msg(f"  Disc #{index_val} is still mounted at: {mount_point}" if mount_point
+                    else f"  Disc #{index_val} is not mounted (in the closed drive)")
                 msg(f"  Output directory: {dir_name}")
                 msg(f"\n  Waiting for command from another terminal:")
                 if not is_pause_cmd:
@@ -10993,8 +11082,9 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                                 os.path.join(f"{dir_name}{RESCUE}", "copy") if read.rescued == "gaps" else "")
                 continue
 
-            if not dry_run and mount_point and mounted(mount_point):
-                preserve_video_ts_times(mount_point, dir_name)
+            mp_now = (mount_point if mount_point and mounted(mount_point) else optical_mount()) if not dry_run else ""
+            if mp_now:
+                preserve_video_ts_times(mp_now, dir_name)
             elif read.by_rescue:
                 msg(NOT_MOUNTED.format(index_val))
 
@@ -15323,11 +15413,10 @@ def wait_flag(flag: str) -> str:
 
 
 def _scratch_conf(s: str) -> str:
-    """The example config, pointed at scratch S: mount point S/mnt, every target
+    """The example config, pointed at scratch S: every target
     S/out, every on_load_* and on_validate S/bin/reader."""
     reader = os.path.join(s, "bin", "reader")
     text = generate_example_config()
-    text = re.sub(r"(?m)^(    mount_point =).*$", rf"\g<1> {s}/mnt", text)
     text = re.sub(r"(?m)^(    (?:rip_dvd|rip_audiocd|read_dvd) =).*$", rf"\g<1> {s}/out", text)
     text = re.sub(r"(?m)^    # default =.*$", f"    default = {s}/out", text)
     text = re.sub(r"(?m)^(    on_load_[A-Z_]+ =).*$", rf"\g<1> {reader}", text)
@@ -21424,7 +21513,7 @@ class TestPoison(unittest.TestCase):
             with open(os.path.join(s, "conf")) as f:
                 text = f.read()
             with open(os.path.join(s, "conf-volumes"), "w") as f:
-                f.write(re.sub(r"(?m)^    mount_point =.*$", "    mount_point = /Volumes/X", text))
+                f.write(re.sub(r"(?m)^    read_dvd =.*$", "    read_dvd = /Volumes/X", text))
             conf = os.path.join(s, "conf")
             for args in (["--config", os.path.join(outside, "conf"), "status"],
                          ["--config", os.path.join(s, "conf-volumes"), "status"],
@@ -21433,6 +21522,10 @@ class TestPoison(unittest.TestCase):
                 r = self._child(*args)
                 self.assertEqual(r.returncode, 2, f"{args}: {(r.stdout + r.stderr)[-600:]}")
                 self.assertIn("ERROR 071 [2]", r.stderr, args)
+            Path(s, "mounted").write_text("/Volumes/X\n")
+            r = self._child("--config", conf, "unmount")
+            self.assertEqual(r.returncode, 2, (r.stdout + r.stderr)[-600:])
+            self.assertIn("ERROR 071 [2]", r.stderr)
         finally:
             shutil.rmtree(outside, ignore_errors=True)
 
@@ -22757,7 +22850,7 @@ class TestMountTimeout(unittest.TestCase):
                 self.assertNotIn(move, fakedev_log(s)[start:], f"{verb}: {out[-800:]}")
             self.assertEqual(rc, 1, f"{verb}: {out[-800:]}")
             self.assertIn(f"ERROR {code} [1]: stopped at the mount: {nr} in the closed drive", out)
-            self.assertIn(f"the disc did not mount at {s}/mnt within 1 s", out)
+            self.assertIn("the disc did not mount within 1 s (`drutil status` names no device)", out)
 
     def test_a_a_disc_that_does_not_mount_stays_in_the_drive(self) -> None:
         self._stops_in_every_verb()
@@ -22778,7 +22871,7 @@ class TestMountTimeout(unittest.TestCase):
 [ "$*" = "mount /dev/disk4" ] && echo '{S}/mnt' > '{S}/mounted'
 """)
         with FakeClock():
-            self.assertTrue(wait_for_mount(os.path.join(s, "mnt"), 60, 1))
+            self.assertEqual(wait_for_mount(60, 1), os.path.join(s, "mnt"))
         self.assertEqual(self._mounts(), ["diskutil mount /dev/disk4"])
 
     def test_c_a_disc_that_mounts_while_the_mount_by_hand_hangs_counts(self) -> None:
@@ -22791,11 +22884,11 @@ class TestMountTimeout(unittest.TestCase):
             Path(s, "mounted").write_text(f"{s}/mnt\n")
             return False
         with FakeClock(), mock.patch.dict(globals(), _force_mount_optical=hangs):
-            self.assertTrue(wait_for_mount(os.path.join(s, "mnt"), 60, 1))
+            self.assertEqual(wait_for_mount(60, 1), os.path.join(s, "mnt"))
 
     def test_d_without_media_nothing_is_mounted_by_hand(self) -> None:
         with FakeClock():
-            self.assertFalse(wait_for_mount(os.path.join(scratch(), "mnt"), 60, 1))
+            self.assertEqual(wait_for_mount(60, 1), "")
         self.assertIn("drutil status", calls(scratch()))
         self.assertEqual(self._mounts(), [])
 
@@ -22805,8 +22898,109 @@ class TestMountTimeout(unittest.TestCase):
 printf '           Type: No Media Inserted\\n\\n           Type: DVD-ROM              Name: /dev/disk12\\n'
 """)
         with FakeClock():
-            self.assertFalse(wait_for_mount(os.path.join(scratch(), "mnt"), 60, 1))
+            self.assertEqual(wait_for_mount(60, 1), "")
         self.assertEqual(self._mounts(), ["diskutil mount /dev/disk12"])
+
+    def test_f_optical_mount_reads_diskutil_info_mount_point(self) -> None:
+        s = scratch()
+        vr = os.path.join(s, "DVD_VR")
+        write_fake_tool(s, "drutil", _LoadRun.DRUTIL_MEDIA)
+        write_fake_tool(s, "diskutil", """printf '%s\\n' "diskutil $*" >> '{S}/calls'
+case "$1" in
+  info) cat '{S}/plist'; exit 0 ;;
+  *) exit 1 ;;
+esac
+""")
+        Path(s, "plist").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            f'<plist version="1.0"><dict><key>MountPoint</key><string>{vr}</string></dict></plist>\n')
+        # Plain folder without an OS mount does not count
+        os.makedirs(os.path.join(vr, "VIDEO_TS"))
+        self.assertEqual(optical_mount(), "")
+        # Mounted at DVD_VR: found via diskutil info -plist
+        Path(s, "mounted").write_text(f"{vr}\n")
+        self.assertEqual(optical_mount(), vr)
+        self.assertIn("diskutil info -plist /dev/disk4", calls(s))
+        # Explicit empty MountPoint from diskutil means not mounted (no fallback)
+        Path(s, "plist").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<plist version="1.0"><dict><key>MountPoint</key><string></string></dict></plist>\n')
+        self.assertEqual(optical_mount(), "")
+
+    def test_g_optical_mount_reads_partition_from_diskutil_list(self) -> None:
+        s = scratch()
+        cd = os.path.join(s, "Audio CD")
+        write_fake_tool(s, "drutil", _LoadRun.DRUTIL_MEDIA)
+        write_fake_tool(s, "diskutil", """printf '%s\\n' "diskutil $*" >> '{S}/calls'
+case "$1" in
+  info) printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>MountPoint</key><string></string></dict></plist>\\n'; exit 0 ;;
+  list) cat '{S}/list.plist'; exit 0 ;;
+  *) exit 1 ;;
+esac
+""")
+        Path(s, "list.plist").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<plist version="1.0"><dict><key>AllDisksAndPartitions</key><array><dict>'
+            '<key>DeviceIdentifier</key><string>disk4</string><key>Partitions</key><array><dict>'
+            f'<key>DeviceIdentifier</key><string>disk4s1</string><key>MountPoint</key><string>{cd}</string>'
+            '</dict></array></dict></array></dict></plist>\n')
+        Path(s, "mounted").write_text(f"{cd}\n")
+        self.assertEqual(optical_mount(), cd)
+        self.assertIn("diskutil list -plist /dev/disk4", calls(s))
+
+    def test_h_unmounted_evidence_names_what_drutil_saw(self) -> None:
+        s = scratch()
+        self.assertEqual(unmounted_evidence(120),
+                         "the disc did not mount within 120 s (`drutil status` names no device)")
+        write_fake_tool(s, "drutil", _LoadRun.DRUTIL_MEDIA)
+        self.assertEqual(unmounted_evidence(120),
+                         "the disc did not mount within 120 s (/dev/disk4: no mount point)")
+        write_fake_tool(s, "drutil", "exit 1\n")
+        self.assertEqual(unmounted_evidence(120),
+                         "the disc did not mount within 120 s (`drutil status` names no device)")
+        from unittest import mock
+        with mock.patch.object(sys.modules[__name__], "optical_devices", side_effect=OSError("missing")):
+            self.assertEqual(unmounted_evidence(120),
+                             "the disc did not mount within 120 s (`drutil status` gave no answer)")
+
+    def test_i_unmount_and_eject_use_the_drives_mount_point(self) -> None:
+        s = scratch()
+        vr = os.path.join(s, "DVD_VR")
+        write_fake_tool(s, "drutil", _LoadRun.DRUTIL_MEDIA)
+        write_fake_tool(s, "diskutil", f"""printf '%s\\n' "diskutil $*" >> '{s}/calls'
+case "$1" in
+  info) printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>MountPoint</key><string>{vr}</string></dict></plist>\\n'; exit 0 ;;
+  unmount) rm -f '{s}/mounted'; exit 0 ;;
+  *) exit 1 ;;
+esac
+""")
+        Path(s, "mounted").write_text(f"{vr}\n")
+        rc, out = TestNoPowerCycle._main(["unmount"])   # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"Unmounted {vr}", out)
+        self.assertIn(f"diskutil unmount {vr}", calls(s))
+        self.assertFalse(os.path.exists(os.path.join(s, "mounted")))
+        # eject go also unmounts DVD_VR from the drive
+        Path(s, "mounted").write_text(f"{vr}\n")
+        Path(s, "calls").write_text("")
+        dev = IdleDev("000100000")
+        dev.script(CMD_LIFT_DISC, FakeRead(b"OK"), FakeRead(AT_OK.encode(), hook=lambda: setattr(dev, "state", "000010000")))
+        dev.script(CMD_ACCEPT, FakeRead(b"OK"), FakeRead(AT_OK.encode(), hook=lambda: setattr(dev, "state", "000000000")))
+        rc, out = TestNoPowerCycle._main(["eject", "go"], dev)   # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"Unmounting {vr}...", out)
+        self.assertIn(f"diskutil unmount {vr}", calls(s))
+        self.assertFalse(os.path.exists(os.path.join(s, "mounted")))
+
+    def test_k_config_drops_mount_point_and_ignores_old_key(self) -> None:
+        self.assertNotIn("mount_point", DEFAULT_CONFIG["nimbie"])
+        self.assertNotIn("mount_point =", generate_example_config())
+        s = scratch()
+        cfg = Path(s, "conf")
+        cfg.write_text(cfg.read_text().replace(
+            "[nimbie]\n", "[nimbie]\n    mount_point = /Volumes/DVD_VIDEO_RECORDER\n", 1))
+        loaded = load_config(str(cfg))
+        self.assertEqual(loaded.get("nimbie", "vid"), "0x1723")
 
 
 class TestTrashTarget(unittest.TestCase):
@@ -23502,7 +23696,7 @@ case " $(cat '{S}/bad') " in *" $1 "*) exit 2 ;; esac
             pass
         rc, out = TestStop._child("empty-after-5", "batch")   # pyright: ignore[reportPrivateUsage]
         self.assertEqual((rc, self._drops()), (0, ["front 1", "below 2", "front 3", "front 4", "front 5"]), out[-1500:])
-        self.assertIn(f"Disc #2 cannot be read: the disc did not mount at {scratch()}/mnt within 1 s", out)
+        self.assertIn("Disc #2 cannot be read: the disc did not mount within 1 s (`drutil status` names no device)", out)
 
     def test_f_a_target_folder_that_is_gone_drops_no_disc(self) -> None:
         rc, out = self._batch("1", reader=self.READER.replace("echo x", "rm -r '{S}/out'; echo x"))
@@ -25209,24 +25403,114 @@ class TestRescueRun(_DamagedDisc):
             for faults, end in (({}, "front 42"), ({"bad": [(300, 329)]}, "below 42" if verb == "batch" else None)):
                 with self.subTest(verb=verb, faults=faults):
                     self.setUp()
-                    said = f"the disc did not mount at {self.s}/mnt within 1 s"
+                    said = "the disc did not mount within 1 s (/dev/disk4: no mount point)"
                     rc, out = self.go(verb, "readdvd", "--offset", "41", hopper=[faults], mounts=False)
                     self.assertEqual((rc, self.drops), (0 if end else 1, [end] if end else []), out)
                     self.assertIn(f"WARNING: Disc #42: {said}; the rescue starts\n", out)
                     self.assertEqual(self.names(), ["042 - DVD"] if not faults else ["042 - DVD.RESCUE"])
                     if not faults:
-                        self.is_whole(f"{self.s}/out/042 - DVD", "mnt")
+                        self.is_whole(f"{self.s}/out/042 - DVD", "DVD")
                         self.assertIn("  Disc #42 is not mounted: its files keep the times of the copy\n", out)
                     self.assertEqual(len(Path(self.s, "reads").read_text().splitlines()), 1)   # the image alone
         with self.subTest("the drive shows no disc either"):
             self.setUp()
-            said = f"the disc did not mount at {self.s}/mnt within 1 s"
+            said = "the disc did not mount within 1 s (/dev/disk4: no mount point)"
 
             def none(*_a: object) -> None:
                 return None
             rc, out = self.go("batch", "--offset", "41", "readdvd", hopper=[{}], mounts=False, raw_disc=none)
             self.assertEqual((rc, self.drops, self.names()), (0, ["below 42"], []), out)
             self.assertIn(f"WARNING: Disc #42 cannot be read: {said}\n", out)
+
+    def test_a_healthy_dvd_with_another_volume_name_is_read_at_once(self) -> None:
+        # real case macado 2026-12-29 15:31: disc 3 mounted at /Volumes/DVD_VR (VIDEO_TS + VIDEO_RM)
+        # while config still had mount_point = /Volumes/DVD_VIDEO_RECORDER
+        for verb in ("batch", "next"):
+            with self.subTest(verb=verb):
+                self.setUp()
+                vr = os.path.join(self.s, "DVD_VR")
+                os.makedirs(os.path.join(vr, "VIDEO_RM"), exist_ok=True)
+                for x in self.files:
+                    path = Path(vr, "VIDEO_TS", x.name)
+                    path.parent.mkdir(exist_ok=True)
+                    path.touch()
+                    os.truncate(path, x.sectors * SECTOR)
+                    os.utime(path, (1_000_000_000, 1_000_000_000))
+                # Old config key naming a different volume: must be ignored; drive's actual mount wins
+                cfg_path = Path(self.s, "conf")
+                cfg_text = cfg_path.read_text()
+                if "mount_point =" in cfg_text:
+                    cfg_text = re.sub(r"(?m)^    mount_point =.*$",
+                                      f"    mount_point = {self.s}/DVD_VIDEO_RECORDER", cfg_text)
+                else:
+                    cfg_text = cfg_text.replace("[nimbie]\n",
+                                                f"[nimbie]\n    mount_point = {self.s}/DVD_VIDEO_RECORDER\n", 1)
+                cfg_path.write_text(cfg_text)
+                plist = ('<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>'
+                         f"<key>Size</key><integer>{self.sectors * SECTOR}</integer>"
+                         f"<key>TotalSize</key><integer>614400</integer>"
+                         f"<key>MountPoint</key><string>{vr}</string></dict></plist>\n")
+                Path(self.s, "plist").write_text(plist)
+                real_in_drive = self.in_drive
+
+                def mount_as_vr(there: bool, mounts: bool = True) -> None:
+                    real_in_drive(there, mounts=False)
+                    if there and mounts:
+                        Path(self.s, "mounted").write_text(f"{vr}\n")
+
+                from unittest import mock
+                with mock.patch.object(self, "in_drive", mount_as_vr):
+                    rc, out = self.go(verb, "readdvd", "--offset", "41", hopper=[{}])
+                self.assertEqual((rc, self.drops), (0, ["front 42"]), out)
+                self.assertNotIn("did not mount", out)
+                self.assertNotIn("the rescue starts", out)
+                self.assertEqual(self.names(), ["042 - DVD"])
+                self.assertEqual(Path(self.s, "reads").read_text().splitlines(),
+                                 [f"{vr} as DVD_VR into {self.s}/out/042 - DVD"])
+                self.is_whole(f"{self.s}/out/042 - DVD", "DVD_VR")
+                self.assertNotIn("[rescued]", self.results()[0])
+                for x in self.files:
+                    self.assertEqual(os.stat(f"{self.s}/out/042 - DVD/DVD_VR/VIDEO_TS/{x.name}").st_mtime,
+                                     1_000_000_000)
+                self.assertIn(f"diskutil unmount {vr}", calls(self.s))
+
+    def test_a_batch_reads_discs_with_different_volume_names(self) -> None:
+        volumes = ("DVD_VIDEO_RECORDER", "DVD_VR", "MY_DISC")
+        for vol in volumes:
+            for x in self.files:
+                path = Path(self.s, vol, "VIDEO_TS", x.name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+                os.truncate(path, x.sectors * SECTOR)
+                os.utime(path, (1_000_000_000, 1_000_000_000))
+        queue = list(volumes)
+        real_in_drive = self.in_drive
+
+        def mount_next(there: bool, mounts: bool = True) -> None:
+            real_in_drive(there, mounts=False)
+            if there and mounts and queue:
+                mp = os.path.join(self.s, queue.pop(0))
+                plist = ('<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>'
+                         f"<key>Size</key><integer>{self.sectors * SECTOR}</integer>"
+                         f"<key>TotalSize</key><integer>614400</integer>"
+                         f"<key>MountPoint</key><string>{mp}</string></dict></plist>\n")
+                Path(self.s, "plist").write_text(plist)
+                Path(self.s, "mounted").write_text(f"{mp}\n")
+
+        from unittest import mock
+        with mock.patch.object(self, "in_drive", mount_next):
+            rc, out = self.go("batch", "readdvd", "--offset", "41", hopper=[{}, {}, {}])
+        self.assertEqual((rc, self.drops), (0, ["front 42", "front 43", "front 44"]), out)
+        self.assertNotIn("did not mount", out)
+        self.assertNotIn("the rescue starts", out)
+        self.assertEqual(Path(self.s, "reads").read_text().splitlines(), [
+            f"{self.s}/DVD_VIDEO_RECORDER as DVD_VIDEO_RECORDER into {self.s}/out/042 - DVD",
+            f"{self.s}/DVD_VR as DVD_VR into {self.s}/out/043 - DVD",
+            f"{self.s}/MY_DISC as MY_DISC into {self.s}/out/044 - DVD",
+        ])
+        for nr, vol in ((42, "DVD_VIDEO_RECORDER"), (43, "DVD_VR"), (44, "MY_DISC")):
+            self.is_whole(f"{self.s}/out/0{nr} - DVD", vol)
+            self.assertIn(f"diskutil unmount {self.s}/{vol}", calls(self.s))
 
     def test_a_film_behind_the_end_the_drive_shows_is_named(self) -> None:
         # disc 435, 2026-12-25 19:07: macOS ended the disc behind its third film, its list of files names a fourth; every
@@ -25357,9 +25641,9 @@ esac
                                   hopper=() if flags else one_disc, mounts=False)
                 self.assertEqual((rc, self.drops), (0, ["front 43"]), out)
                 self.assertEqual(self.names(), ["043 - DVD", "043 - DVD.FAILED"])
-                self.is_whole(self.folder, "mnt")
+                self.is_whole(self.folder, "DVD")
                 self.assertEqual(Path(self.s, "reads").read_text(),
-                                 f"{self.saved}/disc.iso as mnt into {self.saved}/copy\n")   # no first read
+                                 f"{self.saved}/disc.iso as DVD into {self.saved}/copy\n")   # no first read
                 self.assertRegex(self.results()[-1], rf"^43 successful rc=0 .* {re.escape(self.folder)} \[rescued\]$")
                 self.assertEqual(self.trash_at[-1], len(self.results()))
                 size = _format_size(self.sectors * SECTOR)
@@ -32945,7 +33229,7 @@ Create a template:
   my-nimbie create-config /custom/path  → /custom/path
 
 Config sections:
-  [nimbie]      device settings (mount_point, usb_vendor_id, ...)
+  [nimbie]      device settings (vid, pid)
   [commands]    per-flavor commands (on_load_RIP_DVD, on_load_READ_DVD, ...)
   [target_dirs] output directories   (rip_dvd, rip_audiocd, read_dvd; encoded, for `catalog`'s encoder)
   [naming]      per-disc name pattern (name_prefix, name, name_postfix)
@@ -32957,11 +33241,11 @@ Config sections:
                 (its list, its name in the library, other words the DVDs' menus use for it)
 
 Variables in [commands] ($VAR or ${{VAR}} syntax):
-  $MOUNT_POINT  — disc mount point (from [nimbie] mount_point)
+  $MOUNT_POINT  — where macOS mounted the disc in the Nimbie's drive
   $TARGET_DIR   — base output directory (from [target_dirs] or --target-dir)
   $DIR_NAME     — full per-disc output path: TARGET_DIR / <name from [naming]>
   $DISC_NR      — sequential disc number (1, 2, 3, ...)
-  $DEVICE       — raw device path (e.g. /dev/disk4), resolved from mount_point
+  $DEVICE       — raw device path (e.g. /dev/disk4), resolved from the mounted disc
 
 {NAMING_VARS_HELP}"""
 
@@ -33202,9 +33486,10 @@ reject answers no paused batch or next (accept, retry or stop do).""")
                         description="""\
 Unmount the disc from the macOS filesystem without physically ejecting it.
 
-Calls "diskutil eject" on the configured mount point. Use this when you want
-to release the filesystem lock before calling "eject" or doing a manual
-disc swap. The disc stays in the drive tray until physically ejected.""")
+Unmounts whichever volume macOS mounted from the Nimbie's optical drive
+(via "diskutil unmount"). Use this when you want to release the filesystem
+lock before calling "eject" or doing a manual disc swap. The disc stays in
+the drive tray until physically ejected.""")
     _p.epilog = _GLOBAL_EPILOG
 
     _p = sub.add_parser("status",

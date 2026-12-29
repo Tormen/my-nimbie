@@ -316,13 +316,12 @@ a path it is printed to stdout)
 
 ### Config Sections
 
-**`[nimbie]`** -- device identification and mount point:
+**`[nimbie]`** -- device identification (the disc's mount point is asked from the optical drive on macOS, whatever volume label the disc has):
 
 ```ini
 [nimbie]
     vid = 0x1723                # USB Vendor ID
     pid = 0x0945                # USB Product ID
-    mount_point = /Volumes/DVD_VIDEO_RECORDER   # MANDATORY
 ```
 
 **`[commands]`** -- shell commands executed for each batch flavor:
@@ -349,11 +348,11 @@ Available variables in commands (`$VAR` or `${VAR}` syntax):
 
 | Variable | Description |
 |----------|-------------|
-| `$MOUNT_POINT` | Where the disc is mounted (from config) |
+| `$MOUNT_POINT` | Where macOS mounted the disc in the Nimbie's drive |
 | `$TARGET_DIR` | Base output directory |
 | `$DIR_NAME` | Full per-disc output path: `TARGET_DIR/<generated name>` |
 | `$DISC_NR` | Sequential disc number (1, 2, 3, ...) |
-| `$DEVICE` | Raw device path (e.g. `/dev/disk4`), resolved from mount_point |
+| `$DEVICE` | Raw device path (e.g. `/dev/disk4`), resolved from the mounted disc |
 
 **`[target_dirs]`** -- base output directories per flavor:
 
