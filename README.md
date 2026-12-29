@@ -1074,7 +1074,12 @@ Each verb's tray opens by `drutil tray eject`, then bit 5 must read 1 at two rea
 1 s apart within 15 s; when it does not, the verb stops at the tray (ERROR 119)
 and the line names what drutil answered after the bits: "`drutil -drive 1 tray
 eject` rc 0", "... rc 1: <its first stderr line>", or "... failed: <why>" (a
-timeout, drutil missing).
+timeout, drutil missing). If `drutil tray eject` is still waiting after 15 s
+(for example while a macOS file system probe such as `ufsd_ExtFS.util -p diskN`
+checks the disc), the run waits it out instead of killing it, prints the program
+holding the disc (or waits up to 5 min when no holder is seen), retries every
+5 s if `drutil` returns while a program still holds the disc, and goes on once
+the tray opens; Ctrl-C ends the wait cleanly and kills the waiting `drutil`.
 
 `eject go` and `reject go` then poll bit 3 for 5 s (no disc: G, a HAND marker),
 write the LIFT marker and send LIFT. `AT+O` with bit 3 then reading 0 and bit 4

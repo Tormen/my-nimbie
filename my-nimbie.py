@@ -888,8 +888,13 @@ STATE_BIT_DISC_LIFTED      = 4  # disc held by gripper
 STATE_BIT_TRAY_OUT         = 5  # drive tray is ejected/open
 
 # The waits of `load` (the design's Timing table; LOAD_SETTLE_S is the config's load_settle_time)
-TRAY_OPEN_S: Final = 15.0     # TRAY_OPEN_OK: bit 5 reads 1 at two reads 1 s apart within this
-BIT3_WAIT_S: Final = 5.0      # bit 3 is polled (1 s) this long after an open: how late it reports is not observed
+TRAY_OPEN_S: Final = 15.0        # TRAY_OPEN_OK: bit 5 reads 1 at two reads 1 s apart within this
+TRAY_EJECT_WAIT_S: Final = 15.0  # first wait for `drutil tray eject` before saying who holds the disc and waiting it out
+TRAY_EJECT_POLL_S: Final = 1.0   # poll interval while waiting on a held `drutil tray eject`
+TRAY_EJECT_CHECK_S: Final = 5.0  # how often to re-check which program holds the disc during a held eject
+TRAY_EJECT_PAUSE_S: Final = 5.0  # pause before retrying `drutil tray eject` when it returns while a program holds the disc
+TRAY_EJECT_SAY_S: Final = 300.0  # how often a run says that it still waits for the tray to open
+BIT3_WAIT_S: Final = 5.0         # bit 3 is polled (1 s) this long after an open: how late it reports is not observed
 RETRACT_S: Final = 0.8        # after S07, before the state read and the close (README "Dropper Retraction Delay")
 DRUTIL_S: Final = 30.0        # `drutil status`
 DRIVE_BUSY_S: Final = 300.0   # how long it is asked again: a drive at a bad spot of its disc answers nobody for minutes
@@ -4156,19 +4161,57 @@ def tool_path(name: str) -> str:
     return os.path.join(s, "bin", name) if s else TOOLS[name]
 
 
+_WALL_MONOTONIC: Final = time.monotonic   # real wall clock, matching subprocess.Popen.wait outside FakeClock
+
+
 def run_tool(name: str, *args: str, timeout: float | None = None,
-             log_output: bool = True) -> subprocess.CompletedProcess[str]:
+             log_output: bool = True,
+             on_wait: Callable[[int, float], float | None] | None = None) -> subprocess.CompletedProcess[str]:
     """Run the TOOLS program `name` to its end, its output captured as text and its
     rc not checked. A missing program raises FileNotFoundError and a timeout
     TimeoutExpired, as subprocess.run does. -D logs argv, rc and output (with
-    log_output False: the output's line counts instead)."""
+    log_output False: the output's line counts instead).
+
+    With ON_WAIT, TIMEOUT is the first wait slice; while the process still runs,
+    ON_WAIT(pid, elapsed_s) returns the next wait slice in seconds or None to
+    kill its process group and raise TimeoutExpired (any exception from ON_WAIT
+    kills the group too, so no child outlives a stop)."""
     if name == "drutil" and "tray" in args:
         raise_recorded()   # drutil tray moves the device: nothing moves after a stop
     argv = [tool_path(name), *args]
     dbg(f"run_tool: {' '.join(argv)} (timeout {timeout})")
     try:
-        # its own session: a Ctrl-C to the run (its process group) never kills a tool mid-step
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, start_new_session=True)
+        if on_wait is None:
+            # its own session: a Ctrl-C to the run (its process group) never kills a tool mid-step
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, start_new_session=True)
+        else:
+            started = _WALL_MONOTONIC()
+            with contextlib.ExitStack() as files:
+                out_f, err_f = (files.enter_context(tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace"))
+                                for _ in range(2))
+                p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f,
+                                     start_new_session=True)
+                step: float | None = timeout
+                try:
+                    while True:
+                        try:
+                            rc = p.wait(timeout=step)
+                            break
+                        except subprocess.TimeoutExpired:
+                            elapsed = _WALL_MONOTONIC() - started
+                            step = on_wait(p.pid, elapsed)
+                            if step is None:
+                                raise subprocess.TimeoutExpired(argv, round(elapsed, 1))
+                except BaseException:
+                    if p.poll() is None:
+                        with contextlib.suppress(ProcessLookupError, PermissionError):
+                            os.killpg(p.pid, signal.SIGKILL)
+                        with contextlib.suppress(subprocess.TimeoutExpired):
+                            p.wait(timeout=5)
+                    raise
+                out_f.seek(0)
+                err_f.seek(0)
+                r = subprocess.CompletedProcess(argv, rc, out_f.read(), err_f.read())
     except (OSError, subprocess.SubprocessError) as e:
         dbg(f"run_tool: {name} raised {type(e).__name__}: {e}")
         raise
@@ -5389,37 +5432,139 @@ class NimbieDevice:
 
     @_filmed("opening of the tray")
     def open_tray(self, place: Place | None = None) -> None:
-        """Open the drive's tray (drutil tray eject). With PLACE (the caller's
-        stop, for a tray that does not open): TRAY_OPEN_OK, bit 5 reads 1 at two
-        reads 1 s apart within TRAY_OPEN_S, each read through read_or_stop
-        (119 at PLACE when it does not, naming what drutil answered: the owner
-        checks the drive by it); without one, v2.3's poll (027)."""
+        """Open the drive's tray (drutil tray eject). While `drutil tray eject`
+        is held past TRAY_EJECT_WAIT_S (e.g. by a macOS file system probe such
+        as `ufsd_ExtFS.util -p disk8`), it is waited out rather than killed at
+        15 s, saying which program holds the disc (or up to DRIVE_BUSY_S when
+        no holder is seen), and retried if drutil returns while a program still
+        holds the disc. With PLACE (the caller's stop, for a tray that does not
+        open): TRAY_OPEN_OK, bit 5 reads 1 at two reads 1 s apart within
+        TRAY_OPEN_S, each read through read_or_stop (119 at PLACE when it does
+        not, naming what drutil answered: the owner checks the drive by it);
+        without one, v2.3's poll (027)."""
         drive = self._find_drutil_drive()
         vrb(f"  Opening tray (drutil drive {drive})...")
         cmd = ["drutil", "-drive", drive, "tray", "eject"]
-        try:
-            r = run_tool(*cmd, timeout=15)
-            said = f"`{shlex.join(cmd)}` rc {r.returncode}"
-            if r.returncode:
-                said += f": {(r.stderr.splitlines() or ['no stderr'])[0]}"
-        except Exception as e:
-            warn(f"drutil tray eject failed: {e}")
-            said = f"`{shlex.join(cmd)}` failed: {e}"
-        if place is None:
-            self.poll_state(lambda s: s["tray_out"], "tray to open", timeout=15)
-            return
-        end = time.monotonic() + TRAY_OPEN_S
-        before = False   # the read 1 s before this one showed bit 5 = 1
+        wait_place = place or Place("N")
+        start = time.monotonic()
+        waited_s = 0.0
+        known_devices: set[str] = set()
+        said_at: float | None = None
+        said_holders: tuple[str, ...] = ()
+
+        def elapsed_now(call_elapsed: float = 0.0) -> float:
+            nonlocal waited_s
+            waited_s = max(waited_s, time.monotonic() - start, call_elapsed)
+            return waited_s
+
+        def say_wait(elapsed_s: float, holders: list[str], why: str, bounded: bool) -> None:
+            nonlocal said_at, said_holders
+            if batch_status:
+                batch_status.update("waiting: tray held")
+            who = ", ".join(holders) if holders else (
+                "none seen (ps/lsof), so macOS or the drive itself is busy with it" if known_devices
+                else "none seen (drutil status named no device), so macOS or the drive itself is busy with it")
+            lines = wrap_kept(f"the tray has not opened yet, for {BatchStatus.fmt_elapsed(elapsed_s)} so far ({why})",
+                              STOP_WIDTH - 11, "", "    ")
+            how = (f"waiting up to {DRIVE_BUSY_S / 60:g} min; the run goes on by itself once the tray opens"
+                   if bounded else "waiting for it to finish; the run goes on by itself once the tray opens")
+            for part in (f"disc held by: {who}", how, "Ctrl-C ends the run, the tray still closed"):
+                lines += wrap_kept(part, STOP_WIDTH, "    - ", "      ")
+            warn("\n".join(lines))
+            said_at = elapsed_s
+            said_holders = tuple(holders)
+
+        def check_wait() -> None:
+            check_point("282", wait_place, "while waiting for the tray to open")
+
+        def pause_for_retry(holders: list[str], why: str) -> None:
+            elapsed = elapsed_now()
+            if said_at is None or elapsed - said_at >= TRAY_EJECT_SAY_S or not said_holders:
+                say_wait(elapsed, holders, f"{why}; retried every {TRAY_EJECT_PAUSE_S:g} s", bounded=False)
+            until = time.monotonic() + TRAY_EJECT_PAUSE_S
+            while time.monotonic() < until:
+                check_wait()
+                time.sleep(min(TRAY_EJECT_POLL_S, TRAY_EJECT_PAUSE_S))
+
         while True:
-            state = self.read_or_stop()
-            if state["tray_out"] and before:
-                dbg(f"open_tray: bit 5 reads 1 at two reads 1 s apart ({state['raw']})")
+            last_check: float | None = None
+            last_holder_at = 0.0
+            attempt_holders: list[str] = []
+
+            def on_wait(pid: int, call_elapsed: float) -> float | None:
+                nonlocal last_check, last_holder_at, attempt_holders
+                check_wait()
+                elapsed = elapsed_now(call_elapsed)
+                if last_check is None or elapsed - last_check >= TRAY_EJECT_CHECK_S:
+                    devs, attempt_holders = disc_holders(skip_pids={pid}, known=known_devices)
+                    known_devices.update(devs)
+                    last_check = elapsed
+                    if attempt_holders:
+                        last_holder_at = elapsed
+                if not attempt_holders and elapsed - last_holder_at >= DRIVE_BUSY_S:
+                    return None
+                need_say = (said_at is None
+                            or elapsed - said_at >= TRAY_EJECT_SAY_S
+                            or (attempt_holders and not said_holders))
+                if need_say:
+                    say_wait(elapsed, attempt_holders, f"`{shlex.join(cmd)}` is still waiting",
+                             bounded=not attempt_holders)
+                return TRAY_EJECT_POLL_S
+
+            retry_why = ""
+            try:
+                r = run_tool(*cmd, timeout=TRAY_EJECT_WAIT_S, on_wait=on_wait)
+                said = f"`{shlex.join(cmd)}` rc {r.returncode}"
+                if r.returncode:
+                    said += f": {(r.stderr.splitlines() or ['no stderr'])[0]}"
+                    retry_why = said
+            except Stopped:
+                raise
+            except Exception as e:
+                warn(f"drutil tray eject failed: {e}")
+                said = f"`{shlex.join(cmd)}` failed: {e}"
+                if isinstance(e, subprocess.TimeoutExpired):
+                    retry_why = said
+
+            if retry_why:
+                devs, holders = disc_holders(known=known_devices)
+                known_devices.update(devs)
+                if holders:
+                    pause_for_retry(holders, retry_why)
+                    continue
+
+            if place is None:
+                self.poll_state(lambda s: s["tray_out"], "tray to open", timeout=15)
+                if said_at is not None:
+                    msg(f"  Tray opened after {BatchStatus.fmt_elapsed(elapsed_now())}: the run goes on")
                 return
-            before = state["tray_out"]
-            if time.monotonic() + 1 > end:
-                stop("119", "the tray", place, f"the tray did not open: bit 5 did not read 1 at two reads 1 s apart "
-                     f"within {TRAY_OPEN_S:.0f} s (last {state['raw']}); {said}")
-            time.sleep(1)
+
+            end = time.monotonic() + TRAY_OPEN_S
+            before = False   # the read 1 s before this one showed bit 5 = 1
+            opened = False
+            while True:
+                state = self.read_or_stop()
+                if state["tray_out"] and before:
+                    dbg(f"open_tray: bit 5 reads 1 at two reads 1 s apart ({state['raw']})")
+                    opened = True
+                    break
+                before = state["tray_out"]
+                if time.monotonic() + 1 > end:
+                    break
+                time.sleep(1)
+            if opened:
+                if said_at is not None:
+                    msg(f"  Tray opened after {BatchStatus.fmt_elapsed(elapsed_now())}: the run goes on")
+                return
+
+            devs, holders = disc_holders(known=known_devices)
+            known_devices.update(devs)
+            if holders:
+                pause_for_retry(holders, said)
+                continue
+
+            stop("119", "the tray", place, f"the tray did not open: bit 5 did not read 1 at two reads 1 s apart "
+                 f"within {TRAY_OPEN_S:.0f} s (last {state['raw']}); {said}")
 
     def _try_close_tray(self) -> tuple[NimbieState, str] | None:
         """Send `drutil tray close` and wait for bit 5 = 0 held for 4 s within
@@ -6508,6 +6653,64 @@ def open_on(mount_point: str) -> str:
         elif line.startswith("c"):
             names.append(f"{line[1:]} (pid {pid})")
     return ", ".join(names) or "none of your programs (lsof), so macOS itself is busy with it"
+
+
+def disc_holders(skip_pids: Collection[int] = (), known: Collection[str] = ()) -> tuple[set[str], list[str]]:
+    """Optical device(s) seen (`drutil status`, falling back to KNOWN when none
+    or drutil fails) and the programs holding them: every user's `ps` entries
+    whose command line names one of those disk nodes (e.g. `ufsd_ExtFS.util -p
+    disk8 removable readonly`, as root), or `lsof` on `/dev/diskN` and
+    `/dev/rdiskN` when `ps` finds none. Excludes this process, its direct
+    children and SKIP_PIDS."""
+    devices: set[str]
+    try:
+        devices = optical_devices()
+    except (OSError, subprocess.SubprocessError) as e:
+        dbg(f"disc_holders: drutil status failed: {type(e).__name__}: {e}")
+        devices = set()
+    if not devices and known:
+        devices = set(known)
+    if not devices:
+        dbg("disc_holders: no optical device named")
+        return devices, []
+    disks = sorted(os.path.basename(d) for d in devices)
+    pat = re.compile(r"(?<![A-Za-z0-9_])r?(?:" + "|".join(re.escape(d) for d in disks) + r")(?:s\d+)?(?![A-Za-z0-9_])")
+    me = os.getpid()
+    skip = {me, *skip_pids}
+    holders: list[str] = []
+    seen_pids: set[int] = set()
+    try:
+        for ln in ps_answer("-axo", "pid=,ppid=,user=,command=", log_output=False):
+            f = ln.split(None, 3)
+            if len(f) != 4 or not f[0].isdigit() or not f[1].isdigit():
+                continue
+            pid, ppid, user, command = int(f[0]), int(f[1]), f[2], f[3]
+            if pid in skip or ppid == me:
+                continue
+            if pat.search(command):
+                seen_pids.add(pid)
+                holders.append(f'{" ".join(command.split())[:160]} (pid {pid}, {user})')
+    except (Unanswered, OSError, subprocess.SubprocessError) as e:
+        dbg(f"disc_holders: ps failed: {type(e).__name__}: {e}")
+    if not holders:
+        nodes = [p for dev in sorted(devices)
+                 for p in (dev, os.path.join(os.path.dirname(dev), "r" + os.path.basename(dev)))]
+        try:
+            listed = run_tool("lsof", "-w", "-F", "pc", *nodes, timeout=10).stdout.splitlines()
+        except (OSError, subprocess.SubprocessError) as e:
+            dbg(f"disc_holders: lsof failed: {type(e).__name__}: {e}")
+            listed = []
+        pid_s = ""
+        for line in listed:
+            if line.startswith("p"):
+                pid_s = line[1:]
+            elif line.startswith("c") and pid_s.isdigit():
+                pid_i = int(pid_s)
+                if pid_i not in skip and pid_i not in seen_pids:
+                    seen_pids.add(pid_i)
+                    holders.append(f"{line[1:]} (pid {pid_i})")
+    dbg(f"disc_holders: devices={sorted(devices)} holders={holders}")
+    return devices, holders
 
 
 def unmount_or_wait(status: BatchStatus, mount_point: str, nr: int, check: Callable[[str], None]) -> None:
@@ -27016,6 +27219,81 @@ rm -f '{S}/mounted'
         write_fake_tool(s, "lsof", "printf 'p88\\ncFinder\\nf4\\nf5\\np901\\ncQuick Look\\nf3\\n'\n")
         self.assertEqual(open_on("/x"), "Finder (pid 88), Quick Look (pid 901)")
 
+    def test_ic_disc_holders_names_ps_and_lsof_programs(self) -> None:
+        s = new_scratch()
+        self.assertEqual(disc_holders(), (set(), []))
+        write_fake_tool(s, "drutil", _FAKE_TOOLS["drutil"].replace(
+            "Type: No Media Inserted", "Type: DVD+R Name: /dev/disk8"))
+        holder = "/Library/Filesystems/ufsd_ExtFS.fs/Contents/Resources/ufsd_ExtFS.util -p disk8 removable readonly"
+        Path(s, "ps-ax").write_text(
+            f" 4123     1 root     {holder}\n"
+            " 4124     1 root     /sbin/fsck_hfs /dev/rdisk80\n"
+            " 4125     1 root     /usr/bin/drutil -drive 1 tray eject\n"
+        )
+        self.assertEqual(disc_holders(), ({"/dev/disk8"}, [f"{holder} (pid 4123, root)"]))
+        self.assertEqual(disc_holders(skip_pids={4123}), ({"/dev/disk8"}, []))
+        Path(s, "ps-ax").write_text("")
+        write_fake_tool(s, "lsof", "printf 'p88\\ncFinder\\nf4\\n'\n")
+        self.assertEqual(disc_holders(), ({"/dev/disk8"}, ["Finder (pid 88)"]))
+
+    def test_id_real_drutil_held_is_waited_out_and_ctrl_c_kills_it(self) -> None:
+        # Real Popen subprocess path (no mock of run_tool): held drutil waits and goes on; Ctrl-C kills the child
+        import contextlib, io
+        from unittest import mock
+        global interrupted
+        s = new_scratch()
+        holder = "ufsd_ExtFS.util -p disk8 removable readonly"
+        Path(s, "ps-ax").write_text(f" 4123     1 root     {holder}\n")
+        Path(s, "tray").write_text("in\n")
+        write_fake_tool(s, "drutil", _FAKE_TOOLS["drutil"].replace(
+            "Type: No Media Inserted", "Type: DVD+R Name: /dev/disk8").replace(
+            """*" tray eject "*) echo out > '{S}/tray' ;;""",
+            """*" tray eject "*) sleep 0.6; echo out > '{S}/tray' ;;"""))
+        dev = IdleDev("000000000")
+        nimbie = NimbieDevice(ctx="run")
+        nimbie.dev = dev
+        buf = io.StringIO()
+        with mock.patch.dict(globals(), TRAY_EJECT_WAIT_S=0.2, TRAY_EJECT_POLL_S=0.1, TRAY_EJECT_CHECK_S=0.2), \
+                contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            nimbie.open_tray(Place("D", 7))
+        flat = " ".join(buf.getvalue().split())
+        self.assertIn(f"disc held by: {holder} (pid 4123, root)", flat)
+        self.assertRegex(flat, r"Tray opened after 0m \d\ds: the run goes on")
+        self.assertEqual(Path(s, "tray").read_text().strip(), "out")
+
+        # Ctrl-C during a stuck real drutil kills its process group and stops 282 (rc 130)
+        s2 = new_scratch()
+        Path(s2, "ps-ax").write_text(f" 4123     1 root     {holder}\n")
+        Path(s2, "tray").write_text("in\n")
+        write_fake_tool(s2, "drutil", _FAKE_TOOLS["drutil"].replace(
+            "Type: No Media Inserted", "Type: DVD+R Name: /dev/disk8").replace(
+            """*" tray eject "*) echo out > '{S}/tray' ;;""",
+            """*" tray eject "*) echo $$ > '{S}/child'; sleep 30; echo out > '{S}/tray' ;;"""))
+        nimbie2 = NimbieDevice(ctx="run")
+        nimbie2.dev = IdleDev("000000000")
+        buf2 = io.StringIO()
+
+        def interrupt_soon() -> None:
+            deadline = _real_monotonic() + 10
+            while not os.path.exists(os.path.join(s2, "child")) and _real_monotonic() < deadline:
+                _real_sleep(0.05)
+            _real_sleep(0.25)
+            globals()["interrupted"] = True
+
+        stopper = threading.Thread(target=interrupt_soon, daemon=True)
+        stopper.start()
+        try:
+            with mock.patch.dict(globals(), TRAY_EJECT_WAIT_S=0.15, TRAY_EJECT_POLL_S=0.1, TRAY_EJECT_CHECK_S=0.2), \
+                    contextlib.redirect_stdout(buf2), contextlib.redirect_stderr(buf2), \
+                    self.assertRaises(Stopped) as stopped:
+                nimbie2.open_tray(Place("D", 7))
+        finally:
+            stopper.join(5)
+            interrupted = False
+        self.assertEqual((stopped.exception.stop.code, stopped.exception.stop.rc), ("282", 130))
+        self.assertFalse(outlives(s2), "hung drutil survived Ctrl-C")
+        self.assertEqual(Path(s2, "tray").read_text().strip(), "in")
+
     def test_j_on_load_pause_prints_no_command_failed_or_pause_on_err(self) -> None:
         # v2.8 set rc = 1 for on_load = pause and entered the shared pause loop, printing
         # 'COMMAND FAILED (exit code 1) — disc kept in drive (--pause-on-err)'
@@ -28569,6 +28847,102 @@ class TestEjectGo(_EjectRun):
             self.assertIn("ERROR 136 [1]", out)
             self.assertEqual(len(empty_times), 2, f"{verb} go empty must ask drutil twice: {empty_times}")
             self.assertGreaterEqual(empty_times[0] - t0, 5.0, f"{verb} go empty must wait load_settle_time: {empty_times}")
+
+    def test_o_held_tray_is_waited_out_60s_and_names_holder(self) -> None:
+        # macado, 2026-12-29 17:58 & 18:01: ufsd_ExtFS.util held disk8 ~1 min, drutil tray eject timed out at 15 s -> 119
+        from unittest import mock
+        s = new_scratch()
+        dev = self._ready()
+        drutil_disk8 = _FAKE_TOOLS["drutil"].replace(
+            "Type: No Media Inserted", "Type: DVD+R Name: /dev/disk8")
+        self._drutil(drutil_disk8)
+        holder = "/Library/Filesystems/ufsd_ExtFS.fs/Contents/Resources/ufsd_ExtFS.util -p disk8 removable readonly"
+        Path(s, "ps-ax").write_text(f" 4123     1 root     {holder}\n")
+        real = run_tool
+
+        def held_60s(name: str, *args: str, timeout: float | None = None,
+                     on_wait: Callable[[int, float], float | None] | None = None,
+                     **kw: Any) -> subprocess.CompletedProcess[str]:
+            if name == "drutil" and "tray" in args and "eject" in args:
+                if on_wait is None:
+                    if timeout is not None and timeout < 60:
+                        time.sleep(timeout)
+                        raise subprocess.TimeoutExpired([name, *args], timeout)
+                    time.sleep(60)
+                    return real(name, *args, **kw)
+                step: float | None = timeout
+                elapsed = 0.0
+                while elapsed < 60.0:
+                    wait = 60.0 - elapsed if step is None else min(step, 60.0 - elapsed)
+                    time.sleep(wait)
+                    elapsed += wait
+                    if elapsed < 60.0:
+                        step = on_wait(99999, elapsed)
+                        if step is None:
+                            raise subprocess.TimeoutExpired([name, *args], round(elapsed, 1))
+                return real(name, *args, **kw)
+            return real(name, *args, **kw)
+
+        with mock.patch.dict(globals(), run_tool=held_60s):
+            rc, out = self._eject(dev, nr=7, read=True)
+        self.assertEqual(rc, 0, out)
+        flat = self._flat(out)
+        self.assertNotIn("ERROR 119", flat)
+        self.assertIn("WARNING: the tray has not opened yet, for 0m 15s so far", flat)
+        self.assertIn(f"disc held by: {holder} (pid 4123, root)", flat)
+        self.assertRegex(flat, r"Tray opened after 1m 0\ds: the run goes on")
+
+        # drutil returning rc 1 while a holder holds the disc is retried until the holder clears
+        s2 = new_scratch()
+        dev2 = self._ready()
+        self._drutil(drutil_disk8)
+        Path(s2, "ps-ax").write_text(f" 4123     1 root     {holder}\n")
+        tries = [0]
+
+        def busy_rc1(name: str, *args: str, **kw: Any) -> subprocess.CompletedProcess[str]:
+            if name == "drutil" and "tray" in args and "eject" in args:
+                tries[0] += 1
+                if tries[0] < 3:
+                    return subprocess.CompletedProcess([name, *args], 1, "", "drutil: resource busy\n")
+                Path(s2, "ps-ax").write_text("")
+            return real(name, *args, **kw)
+
+        with mock.patch.dict(globals(), run_tool=busy_rc1):
+            rc2, out2 = self._eject(dev2, nr=8, read=True)
+        self.assertEqual((rc2, tries[0]), (0, 3), out2)
+        flat2 = self._flat(out2)
+        self.assertIn(f"disc held by: {holder} (pid 4123, root)", flat2)
+        self.assertIn("retried every 5 s", flat2)
+        self.assertRegex(flat2, r"Tray opened after 0m \d\ds: the run goes on")
+
+        # drutil hanging past DRIVE_BUSY_S with NO holder stops 119 instead of waiting forever
+        s3 = new_scratch()
+        dev3 = self._ready()
+        self._drutil(drutil_disk8)
+        Path(s3, "ps-ax").write_text("")
+
+        def hangs_forever(name: str, *args: str, timeout: float | None = None,
+                          on_wait: Callable[[int, float], float | None] | None = None,
+                          **kw: Any) -> subprocess.CompletedProcess[str]:
+            if name == "drutil" and "tray" in args and "eject" in args and on_wait is not None:
+                step: float | None = timeout
+                elapsed = 0.0
+                while True:
+                    wait = 1.0 if step is None else step
+                    time.sleep(wait)
+                    elapsed += wait
+                    step = on_wait(99999, elapsed)
+                    if step is None:
+                        raise subprocess.TimeoutExpired([name, *args], round(elapsed, 1))
+            return real(name, *args, **kw)
+
+        with mock.patch.dict(globals(), run_tool=hangs_forever):
+            rc3, out3 = self._eject(dev3, nr=9, read=True)
+        self.assertEqual(rc3, 1, out3)
+        flat3 = self._flat(out3)
+        self.assertIn("ERROR 119 [1]: stopped at the tray:", flat3)
+        self.assertIn("none seen (ps/lsof), so macOS or the drive itself is busy with it", flat3)
+        self.assertIn("waiting up to 5 min", flat3)
 
     def test_n_the_read_rows(self) -> None:
         run = RunLine(("my-nimbie", "batch", "readdvd", "--offset", "205", "--max", "5", "-t", "/x"), 206, 5)
