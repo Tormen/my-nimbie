@@ -1760,6 +1760,17 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
   uninterruptible wait; whether the one causes the other is not proven. `drutil status` and reads
   of the other disks went on. A disc loaded shortly before did not mount within 120 s.
 
+#### 2026-12-29 18:05  #FROM:a DVD+R (OPTODISC OR8) of a DVD recorder, asked in the HL-DT-ST BD-RE WH16NS58: `drutil status`, `drutil trackinfo`, READ(10) of single places, `ps`
+
+- **A disc its recorder never finalised has no beginning:** track 1, kept for the index, is blank, so macOS does not
+  mount it and `ddrescue` ends with "Read error found before the first good read". `drutil status` calls it
+  "appendable", 0 sessions.
+- **Its film is whole all the same:** `drutil trackinfo` names the recorded tracks, and READ(10) gave every one of their
+  sectors (541,520 of the film's, in 1:37 min). A film track is a plain `.VOB`, one hour of it here.
+- **While macOS cannot tell what a disc is, the tray stays shut:** it asks each file system it knows, and one from
+  another maker (`ufsd_ExtFS.util -p`) looked for about a minute, ended and began anew. `drutil tray eject` waits for
+  the end of such a look; it answered after 12 s here, and not within 15 s before.
+
 #### 2026-12-29 17:10  #FROM:the images of two DVD-R of 2008 and 2009 from a DVD recorder, read whole (0 sectors missing), their ISO 9660 directory (`isoinfo -l`) held against the bytes at each place it names
 
 - **A recorder's disc can name a wrong place for a spare index file:** the directory puts `VTS_01_0.BUP` and
