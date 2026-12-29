@@ -6335,6 +6335,50 @@ def optical_mount() -> str:
     return ""
 
 
+def _is_unfinalised(status_out: str) -> bool:
+    """Whether `drutil status` output describes a disc that was never
+    finalised: 0 closed sessions and `Writability:` naming `appendable`."""
+    return (bool(re.search(r"(?m)^\s*Sessions:\s*0\b", status_out))
+            and bool(re.search(r"(?im)^\s*Writability:\s*.*\bappendable\b", status_out)))
+
+
+def _recorded_tracks(trackinfo_out: str) -> list[tuple[int, int, int]]:
+    """Non-blank tracks from `drutil trackinfo` as (track_nr, start_lba, blocks)."""
+    tracks: list[tuple[int, int, int]] = []
+    parts = re.split(r"(?m)^\s*Track\s+(\d+)\s+info:\s*$", trackinfo_out)
+    for i in range(1, len(parts) - 1, 2):
+        nr, body = int(parts[i]), parts[i + 1]
+        blank = re.search(r"(?m)^\s*blank:\s*(\S+)", body)
+        start = re.search(r"(?m)^\s*trackStartAddress:\s*(\d+)", body)
+        size = re.search(r"(?m)^\s*trackSize:\s*(\d+)", body)
+        if blank and blank[1].lower() == "false" and start and size and int(size[1]) > 0:
+            tracks.append((nr, int(start[1]), int(size[1])))
+    return tracks
+
+
+def unfinalised_disc() -> str:
+    """One-line reason when `drutil status` shows a disc that was never
+    finalised (`Sessions: 0`, `Writability: appendable`), naming any non-blank
+    tracks from `drutil trackinfo`; "" otherwise."""
+    try:
+        status_out = run_tool("drutil", "status", timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if not _is_unfinalised(status_out):
+        return ""
+    tracks: list[tuple[int, int, int]] = []
+    try:
+        r = run_tool("drutil", "trackinfo", timeout=10)
+        if r.returncode == 0:
+            tracks = _recorded_tracks(r.stdout)
+    except (OSError, subprocess.SubprocessError) as e:
+        dbg(f"unfinalised_disc: drutil trackinfo failed: {type(e).__name__}: {e}")
+    if tracks:
+        listed = ", ".join(f"#{nr} {start}+{size} ({_format_size(size * SECTOR)})" for nr, start, size in tracks)
+        return f"disc was never finalised (appendable, 0 sessions; recorded tracks: {listed})"
+    return "disc was never finalised (appendable, 0 sessions)"
+
+
 def wait_for_mount(timeout: float, poll_interval: float) -> str:
     """Wait for the disc in the optical drive to mount. Returns its mount point
     path (e.g. '/Volumes/DVD_VR'), or "" if it did not mount within timeout.
@@ -6357,6 +6401,12 @@ def wait_for_mount(timeout: float, poll_interval: float) -> str:
             dbg(f"wait_for_mount: mounted at {mp} after {time.time() - start:.1f}s")
             vrb(f"  Disc mounted at {mp}")
             return mp
+        try:
+            if _is_unfinalised(run_tool("drutil", "status", timeout=10).stdout):
+                dbg("wait_for_mount: disc was never finalised (appendable, 0 sessions)")
+                return ""
+        except (OSError, subprocess.SubprocessError):
+            pass
         if time.time() - start >= timeout:   # after the look: the manual mount can hang past the end
             dbg(f"wait_for_mount: timed out after {timeout}s")
             return ""
@@ -6370,9 +6420,11 @@ def wait_for_mount(timeout: float, poll_interval: float) -> str:
 
 def unmounted_evidence(timeout: float) -> str:
     """Why wait_for_mount returned "", for the stop line of a disc that stays
-    in the drive: a timeout (a signal that ended the wait stopped at the
-    caller's check_point before). Names what `drutil status` saw so the line
-    never claims a disc did not mount without looking at the drive."""
+    in the drive: an unfinalised disc or a timeout (a signal that ended the wait
+    stopped at the caller's check_point before). Names what `drutil status` saw
+    so the line never claims a disc did not mount without looking at the drive."""
+    if why := unfinalised_disc():
+        return why
     try:
         devices = sorted(optical_devices())
     except (OSError, subprocess.SubprocessError):
@@ -10577,8 +10629,9 @@ def cmd_next(nimbie: NimbieDevice, config: configparser.ConfigParser, args: argp
                     mount_point = wait_for_mount(mount_timeout, poll_interval)
                 if not mount_point:
                     check_point("180", Place("D"), "during the wait for the mount")
-                    unmounted = unmounted_evidence(mount_timeout)
-                    if way is None:
+                    unfinalised = unfinalised_disc()
+                    unmounted = unfinalised or unmounted_evidence(mount_timeout)
+                    if way is None or unfinalised:
                         stop("076", "the mount", Place("D"), unmounted)
             status.mount_point = mount_point
             dbg(f"cmd_next: {'the raw disc is enough' if saved or unmounted else f'disc mounted at {mount_point}'}")
@@ -10969,13 +11022,15 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                     vrb(f"  Waiting {settle_time}s for disc to settle...")
                     time.sleep(settle_time)
                     mount_point = wait_for_mount(mount_timeout, poll_interval)
+                unfinalised = ""
                 if not mount_point:
                     check_point("188", Place("D"), "during the wait for the mount")
-                    unmounted = unmounted_evidence(mount_timeout)
+                    unfinalised = unfinalised_disc()
+                    unmounted = unfinalised or unmounted_evidence(mount_timeout)
                 status.mount_point = mount_point
                 if mount_point:
                     msg(f"  Mount:      {mount_point}")
-                if unmounted and way is None:
+                if unmounted and (way is None or unfinalised):
                     why = unmounted
                     failed.append(index_val)
                     if 0 < stop_at <= len(failed):
@@ -23002,6 +23057,30 @@ esac
         loaded = load_config(str(cfg))
         self.assertEqual(loaded.get("nimbie", "vid"), "0x1723")
 
+    def test_l_unfinalised_disc_parsing_and_fast_exit(self) -> None:
+        self.assertTrue(_is_unfinalised("       Sessions: 0\n    Writability: appendable\n"))
+        self.assertFalse(_is_unfinalised("       Sessions: 1\n    Writability: \n"))
+        self.assertFalse(_is_unfinalised("       Sessions: 1\n    Writability: appendable\n"))
+        self.assertFalse(_is_unfinalised("           Type: No Media Inserted\n"))
+        tracks = _recorded_tracks(
+            "  Track 1 info:\n    blank: true\n    trackStartAddress: 0\n    trackSize: 15872\n"
+            "  Track 2 info:\n    blank: false\n    trackStartAddress: 15888\n    trackSize: 1152\n"
+            "  Track 4 info:\n    blank: false\n    trackStartAddress: 31152\n    trackSize: 541520\n"
+            "  Track 5 info:\n    blank: true\n    trackStartAddress: 572688\n    trackSize: 1722416\n")
+        self.assertEqual(tracks, [(2, 15888, 1152), (4, 31152, 541520)])
+        s = scratch()
+        write_fake_tool(s, "drutil", """printf '%s\\n' "drutil $*" >> '{S}/calls'
+case " $* " in
+  *" status "*) printf '           Type: DVD+R                Name: /dev/disk8\\n       Sessions: 0\\n    Writability: appendable\\n' ;;
+  *" trackinfo "*) exit 1 ;;
+esac
+exit 0
+""")
+        with FakeClock():
+            self.assertEqual(wait_for_mount(120, 1), "")
+        self.assertEqual(self._mounts(), [])
+        self.assertEqual(unfinalised_disc(), "disc was never finalised (appendable, 0 sessions)")
+
 
 class TestTrashTarget(unittest.TestCase):
     """A target folder read again goes to the Trash first: v2.3 deleted it with
@@ -25511,6 +25590,84 @@ class TestRescueRun(_DamagedDisc):
         for nr, vol in ((42, "DVD_VIDEO_RECORDER"), (43, "DVD_VR"), (44, "MY_DISC")):
             self.is_whole(f"{self.s}/out/0{nr} - DVD", vol)
             self.assertIn(f"diskutil unmount {self.s}/{vol}", calls(self.s))
+
+    def test_an_unfinalised_disc_skips_rescue_and_names_recorded_tracks(self) -> None:
+        # real case macado 2026-12-29 17:57: unfinalised DVD+R (0 sessions, appendable; track 1 blank,
+        # recorded tracks 2..4); batch skips rescue, drops below with the one-line reason, and reads the next disc
+        unfin_status = (
+            " Vendor   Product           Rev \n"
+            " HL-DT-ST BD-RE  WH16NS58   1.V9\n\n"
+            "           Type: DVD+R                Name: /dev/disk8\n"
+            "       Sessions: 0                  Tracks: 4 \n"
+            "     Space Used:  127:14:74         blocks:   572624 /   1.17GB /   1.09GiB\n"
+            "    Writability: appendable\n"
+        )
+        trackinfo = (
+            " Vendor   Product           Rev \n"
+            " HL-DT-ST BD-RE  WH16NS58   1.V9\n\n"
+            "  Track 1 info:\n"
+            "                    blank: true\n"
+            "        trackStartAddress: 0\n"
+            "                trackSize: 15872\n\n"
+            "  Track 2 info:\n"
+            "                    blank: false\n"
+            "        trackStartAddress: 15888\n"
+            "                trackSize: 1152\n\n"
+            "  Track 3 info:\n"
+            "                    blank: false\n"
+            "        trackStartAddress: 17056\n"
+            "                trackSize: 14080\n\n"
+            "  Track 4 info:\n"
+            "                    blank: false\n"
+            "        trackStartAddress: 31152\n"
+            "                trackSize: 541520\n\n"
+            "  Track 5 info:\n"
+            "                    blank: true\n"
+            "        trackStartAddress: 572688\n"
+            "                trackSize: 1722416\n"
+        )
+        Path(self.s, "trackinfo").write_text(trackinfo)
+        drutil_body = TestRawDisc.DRUTIL.replace(
+            '*" list "*)',
+            '*" trackinfo "*) cat \'{S}/trackinfo\' ;;\n  *" list "*)')
+        os.unlink(f"{self.s}/bin/drutil")
+        write_fake_tool(self.s, "drutil", drutil_body)
+        discs = [True, False]   # disc 1 unfinalised, disc 2 normal mounted DVD
+        real_in_drive = self.in_drive
+
+        def load_disc_state(there: bool, mounts: bool = True) -> None:
+            if not there:
+                real_in_drive(False, mounts=False)
+                return
+            if discs and discs.pop(0):
+                Path(self.s, "media").write_text(unfin_status)
+                Path(self.s, "mounted").unlink(missing_ok=True)
+            else:
+                real_in_drive(True, mounts=mounts)
+
+        from unittest import mock
+        with mock.patch.object(self, "in_drive", load_disc_state):
+            rc, out = self.go("batch", "readdvd", "--offset", "41", hopper=[{}, {}])
+        expected_reason = (f"disc was never finalised (appendable, 0 sessions; recorded tracks: "
+                           f"#2 15888+1152 ({_format_size(1152 * SECTOR)}), "
+                           f"#3 17056+14080 ({_format_size(14080 * SECTOR)}), "
+                           f"#4 31152+541520 ({_format_size(541520 * SECTOR)}))")
+        self.assertEqual((rc, self.drops), (0, ["below 42", "front 43"]), out)
+        self.assertIn(f"WARNING: Disc #42 cannot be read: {expected_reason}\n", out)
+        self.assertNotIn("the rescue starts", out)
+        self.assertEqual(self.starts(), [])
+        self.assertEqual(self.names(), ["043 - DVD"])
+        self.assertIn(expected_reason, self.results()[0])
+        # next stops 076 with the same reason and starts no rescue
+        self.setUp()
+        Path(self.s, "trackinfo").write_text(trackinfo)
+        os.unlink(f"{self.s}/bin/drutil")
+        write_fake_tool(self.s, "drutil", drutil_body)
+        discs[:] = [True]
+        with mock.patch.object(self, "in_drive", load_disc_state):
+            said = self.stopped("076", "next", "readdvd", "--offset", "41", hopper=[{}])
+        self.assertIn(expected_reason, said)
+        self.assertEqual(self.starts(), [])
 
     def test_a_film_behind_the_end_the_drive_shows_is_named(self) -> None:
         # disc 435, 2026-12-25 19:07: macOS ended the disc behind its third film, its list of files names a fourth; every

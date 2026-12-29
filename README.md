@@ -722,7 +722,10 @@ ddrescue; empty: no rescue), a `readdvd` that failed because of the disc is foll
 rescue, in `batch` and in `next`: `ddrescue` copies the raw disc into
 `<folder>.RESCUE/disc.iso`. It takes the good parts first and comes back to the bad spots last.
 Then your `on_load_READ_DVD` runs again, with that image as `$MOUNT_POINT`, and writes the
-files as it always does.
+files as it always does. A disc whose recorder never finalised it (`drutil status`: `Sessions: 0`,
+`Writability: appendable`) skips the rescue, drops below the Nimbie in `batch` (or stops in
+`next`/`load`), and reports in one line that it was never finalised together with the recorded
+tracks from `drutil trackinfo`.
 
 - **Every sector of the disc's files was read:** the disc counts as read and goes to the front
   bin. The result file says `successful`, with `[rescued]`. Your `on_validate` runs on it too;
