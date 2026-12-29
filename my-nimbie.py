@@ -22986,6 +22986,23 @@ class TestFrontBin(unittest.TestCase):
             self.assertLess(_real_monotonic(), deadline, child_output(scratch()))
             _real_sleep(0.05)
 
+    def _until_batch_ends_without_pausing(self, child: subprocess.Popen[bytes], expected_discs: int) -> None:
+        """Wait for each expected result and the batch's exit, with a bound on time without progress."""
+        completed = 0
+        deadline = _real_monotonic() + 60
+        while child.poll() is None:
+            count = min(self._discs(), expected_discs)
+            if count > completed:
+                completed = count
+                deadline = _real_monotonic() + 60
+            if os.path.exists(PAUSE_FILE):
+                self.fail(f"the batch paused after {completed}/{expected_discs} discs\n{child_output(scratch())}")
+            if _real_monotonic() >= deadline:
+                self.fail(f"the batch made no progress for 60 s ({completed}/{expected_discs} discs)\n"
+                          f"{child_output(scratch())}")
+            _real_sleep(0.05)
+        self.assertEqual(child.returncode, 0, child_output(scratch()))
+
     def test_a_it_waits_at_each_full_bin_until_unpause_and_reads_all_five(self) -> None:
         child = self._start()
         for times in (1, 2):
@@ -23017,7 +23034,8 @@ class TestFrontBin(unittest.TestCase):
             self._holds(config)
             child = self._start(*argv)
             if discs == 5:
-                self.assertEqual(child.wait(timeout=60), 0, child_output(scratch()))
+                # The 2.22 release hit a 60 s deadline for the whole zero-capacity batch.
+                self._until_batch_ends_without_pausing(child, discs)
                 self.assertNotIn("Front bin:", child_output(scratch()))
             else:
                 self._until_full(child, 1, "PAUSED: the front bin is full (3 discs)")
