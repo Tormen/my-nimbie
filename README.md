@@ -1758,6 +1758,14 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
   uninterruptible wait; whether the one causes the other is not proven. `drutil status` and reads
   of the other disks went on. A disc loaded shortly before did not mount within 120 s.
 
+#### 2026-12-29 17:10  #FROM:the images of two DVD-R of 2008 and 2009 from a DVD recorder, read whole (0 sectors missing), their ISO 9660 directory (`isoinfo -l`) held against the bytes at each place it names
+
+- **A recorder's disc can name a wrong place for a spare index file:** the directory puts `VTS_01_0.BUP` and
+  `VTS_02_0.BUP` 256 sectors before where they lie, into the end of the film. The `.IFO` files and all films
+  are where it says.
+- `dvdbackup` writes the `.IFO`'s bytes into both files, so the copy is right and only the disc's directory is
+  wrong. A rescue therefore takes a `.BUP` that holds its `.IFO`'s bytes as whole.
+
 #### 2026-12-25 18:10  #FROM:a DVD-R (Intenso, 3.96 GB) with bad spots in its outer eighth, read by `ddrescue` 1.30 (`-J`) in the HL-DT-ST BD-RE WH16NS58 through my-nimbie; `diskutil info -plist` and `drutil status` of macOS 26.6
 
 - **At a bad spot the drive loses the whole disc:** a read stands for minutes, cannot be ended

@@ -7843,33 +7843,45 @@ class RescueStopped(Exception):
     """Why a rescue cannot go on though the disc could: the target's fault."""
 
 
+def _same_bytes(path: str, disc: IO[bytes], first: int, sectors: int, check: Callable[[str], None]) -> bool:
+    """Whether the file at PATH begins with the bytes of these SECTORS of the open image, FIRST the first."""
+    left = sectors * SECTOR
+    disc.seek(first * SECTOR)
+    with open(path, "rb") as f:
+        while left:
+            check("while the copy was compared with the image")
+            part = disc.read(min(left, 8 * 1048576))
+            if not part or f.read(len(part)) != part:
+                return False
+            left -= len(part)
+    return True
+
+
 def same_files(copy: str, image: str, files: Iterable[DiscFile], check: Callable[[str], None]) -> str:
     """How the VIDEO_TS in COPY differs from the disc's FILES as its IMAGE holds
     them; "" when each file is there with the bytes of its sectors, and no other
-    index or film file is."""
+    index or film file is. A .BUP is the spare of its .IFO: it may hold the
+    .IFO's bytes instead of its own, as a disc whose list of files names a wrong
+    place for the .BUP gives nothing there that is an index."""
     video_ts = _find_video_ts(copy, max_depth=1)
     if video_ts is None:
         return "the copy has no VIDEO_TS"
-    listed = tuple(files)
+    listed = {x.name: x for x in files}
     try:
-        other = {x.name for x in _dvd_files(Path(video_ts))} - {x.name for x in listed}
+        other = {x.name for x in _dvd_files(Path(video_ts))} - set(listed)
         if other:
             return f"the copy holds {min(other)}, which the disc does not list"
         with open(image, "rb") as disc:
-            for x in listed:
-                path, left = os.path.join(video_ts, x.name), x.sectors * SECTOR
+            for x in listed.values():
+                path = os.path.join(video_ts, x.name)
                 if not os.path.isfile(path):
                     return f"the copy lacks {x.name}"
-                disc.seek(x.first * SECTOR)
-                with open(path, "rb") as f:
-                    while left:
-                        check("while the copy was compared with the image")
-                        part = disc.read(min(left, 8 * 1048576))
-                        if not part or f.read(len(part)) != part:
-                            return f"{x.name} of the copy is not what the disc gave"
-                        left -= len(part)
-                    if f.read(1):
-                        return f"{x.name} of the copy is longer than the disc's"
+                ifo = listed.get(f"{x.name[:-4]}.IFO") if x.name.endswith(".BUP") else None
+                places = [x.first, *([ifo.first] if ifo is not None and ifo.sectors == x.sectors else [])]
+                if not any(_same_bytes(path, disc, first, x.sectors, check) for first in places):
+                    return f"{x.name} of the copy is not what the disc gave"
+                if os.path.getsize(path) > x.sectors * SECTOR:
+                    return f"{x.name} of the copy is longer than the disc's"
     except OSError as e:
         return f"the copy cannot be compared with the image: {e.filename}: {e.strerror}"
     return ""
@@ -24470,6 +24482,10 @@ with open(src if image else scratch + '/rdisk4', 'rb') as disc:
                  if x[0] < first + sectors and x[1] >= first]
         disc.seek(first * SEC)
         data = disc.read((sectors if image or not spots else max(0, spots[0][0] - first)) * SEC)
+        if image and fault.get('ifo_twice') and name.endswith('.BUP'):
+            at = next(x[1] for x in files if x[0] == name[:-4] + '.IFO')
+            disc.seek(at * SEC)
+            data = disc.read(sectors * SEC)
         if image and fault.get('alters') == name:
             data = b'?' + data[1:]
         if not image or fault.get('drops') != name:
@@ -24948,6 +24964,7 @@ the hopper, then:
 
     def test_a_copy_that_is_not_the_image_is_not_whole(self) -> None:
         for fault, why in (({"alters": "VTS_01_0.IFO"}, "VTS_01_0.IFO of the copy is not what the disc gave"),
+                           ({"alters": "VTS_01_0.BUP"}, "VTS_01_0.BUP of the copy is not what the disc gave"),
                            ({"drops": "VTS_02_0.BUP"}, "the copy lacks VTS_02_0.BUP"),
                            ({"adds": "VTS_03_1.VOB"}, "the copy holds VTS_03_1.VOB, which the disc does not list")):
             with self.subTest(why):
@@ -24956,6 +24973,21 @@ the hopper, then:
                 end, _ = self.rescued()
                 self.assertEqual((end.end, end.why), ("gaps", f"{why}; see '{self.missing}'"))
                 self.assertFalse(os.path.exists(self.folder))
+
+    def test_a_disc_whose_list_names_a_wrong_place_for_the_spare_index_is_whole(self) -> None:
+        # 2026-12-29: a recorder's disc named the place of VTS_01_0.BUP 256 sectors too early, amid the film; the
+        # reader wrote the .IFO's bytes into both files, no sector was missing, and the disc dropped as unreadable
+        with open(self.raw, "r+b") as f:
+            f.seek(self.first("VTS_01_1.VOB") * SECTOR)
+            film = f.read(SECTOR)
+            f.seek(self.first("VTS_01_0.BUP") * SECTOR)
+            f.write(film)
+        self.faults(ifo_twice=True)
+        end, out = self.rescued()
+        self.assertEqual(end.end, "whole", out)
+        self.assertTrue(out.endswith("\n  Disc #43: rescued, every sector of its files is in\n"), out)
+        copied = Path(self.folder, "DVD", "VIDEO_TS")
+        self.assertEqual((copied / "VTS_01_0.BUP").read_bytes(), (copied / "VTS_01_0.IFO").read_bytes())
 
     def test_a_gap_outside_every_file_is_none(self) -> None:
         self.faults(bad=[(0, 3), (21, 23)])
