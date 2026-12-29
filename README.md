@@ -206,13 +206,18 @@ See also the vendor's [Operation manual](#operation-manual-the-vendors).
 | `status`, or no command | The running batch or next, else the device state; and how full both bins are |
 | `next <flavor>` | Process exactly one disc (same setup as batch, for testing) |
 | `batch <flavor>` | Batch mode: load and read disc after disc until the hopper is empty; a disc it read goes to the front bin, one it cannot read drops below the Nimbie |
+| `monitor` | The running batch and the USB bus, live, until Ctrl-C |
+| `pause`, `unpause` (or `continue`) | Hold a running batch/next at any moment, its read included, and let it go on |
 | `accept` | Tell a paused batch/next to accept the current disc if its folder passes the read check (else it is a failed read) |
 | `retry` | Tell a paused batch/next to retry the command |
 | `stop` | Tell a paused batch or next to stop; the disc stays in the drive |
 | `empty [below]` | Once you emptied the front bin (plain `empty`) or the space below the Nimbie (`empty below`), with or without a batch running: sets its count to 0, prints old/new count and next pause, and resumes a batch paused for that full bin |
 | `cancel` | Cancel a running batch/next (sends SIGINT to the process) |
 | `reset` | Show the device state; bootloader recovery; `--check-gripper`, the marker's last exit |
+| `probe [--raw HEX]` | Send one read-only packet, the state or the diagnostics, and print the reply; refuses any other |
 | `catalog` | List the recordings on the finished DVD copies, one list for each show, give them to an encoder, and bring its films into the library (see [Naming Recordings with `catalog`](#naming-recordings-with-catalog)) |
+| `config`, `create-config [PATH]` | Explain the config file and its variables; print the example config, or write it to PATH |
+| `help [COMMAND]`, `version`, `run-tests [FILTER]` | The help; version, commit and build; the built-in tests, which need no hardware |
 
 ### Global Options
 
@@ -1206,7 +1211,8 @@ lay about 5 mm off centre under a pile of 15 discs in the hopper, invisible unti
 lifted out; once centred and the tray closed by hand — bits `0000001xx` — the disc read with
 rc 0).
 
-my-nimbie does not retry closing on its own. At a terminal, `load`, `next` and `batch` report
+my-nimbie does not retry closing on its own, but for a tray the drive opened by itself during a
+rescue (below). At a terminal, `load`, `next` and `batch` report
 what happened (with the bits and `drutil`'s exit status/error) and guide you through the steps:
 
 1. Lift the other discs out of the hopper as one pile: they hide the disc on the tray (omitted
@@ -1233,14 +1239,19 @@ With nobody at the terminal (or in `my-nimbie close-tray`), the run stops with `
 naming the same steps, then `my-nimbie close-tray` (or closing the tray by hand) and the
 command that reads the disc with `--use-loaded`.
 
+**A tray the drive opens by itself.** While a damaged disc is rescued, the drive can put its tray out
+unasked, with the disc on it. That is no disc off centre, as the tray had closed before: my-nimbie says
+so and closes it once more. If it opens again, the run stops with `ERROR 278`, the disc on the open tray.
+
 ### The close rule
 
 2.4 closes the tray by itself only with bit 4 just read 0 (or 1 explained by a
 marker) and bit 3 0, or 1 for the disc it just placed or opened out: in `load` once
 the hopper read empty and after `AT+S07`; in `eject go` and `reject go` after the
 lift, before the drop; in `batch --use-loaded`'s remount; on `y` at the open-tray
-prompt under a PLACE marker; and at a stop request
-between the open and PLACE. Every other close is `my-nimbie close-tray`, your act.
+prompt under a PLACE marker; at a stop request
+between the open and PLACE; and once in a rescue, when the drive opened the tray by
+itself with the disc on it. Every other close is `my-nimbie close-tray`, your act.
 
 ### Bit 4
 
@@ -1761,6 +1772,11 @@ Maxell M1-371, which has a rough rim (the owner), alone and flat in the hopper.
 - Another disc, whose copy had lacked 47,616 sectors, was read whole on another day in the same
   drive without being cleaned; why is not known.
 - `drutil tray close` 4 seconds after `drutil tray eject` did nothing once: the tray stayed out.
+- **The drive can open its tray by itself** during a rescue, with the disc on it (bits 3 and 5 at 1).
+- **`drutil status` can hang** while the drive is busy with a bad spot, once for 5 min 7 s: longer than
+  a wait of 5 minutes, so my-nimbie asks once more when one call alone has taken all of it.
+- **Reading backwards** (`ddrescue -R -c 1024`) brought the last fifth of a damaged disc quickly, where
+  reading forwards met one bad spot after the other.
 
 #### 2026-12-25 05:14  #FROM:`HandBrakeCLI` 1.12.0 on rescued copies with holes, on a damaged copy of a disc, and on seven intact ones
 
