@@ -907,6 +907,10 @@ BIT4_CLEAR_S: Final = 10.0    # the bit-4 poll (1 s) after a drop: bit 4 reads 0
 UNMOUNT_TRY_S: Final = 30.0   # one `diskutil unmount`
 UNMOUNT_PAUSE_S: Final = 10.0 # a run's pause between two tries while macOS keeps the disc mounted
 UNMOUNT_SAY_S: Final = 300.0  # how often a run says that it still waits for that
+MIN_ADAPTER_WATTS: Final = 45 # minimum AC adapter wattage on a battery-powered Mac before starting a film or disc
+MIN_BATTERY_PCT: Final = 20   # minimum battery percentage before starting a film or disc
+POWER_POLL_S: Final = 30.0    # how often to re-check `pmset` while waiting for enough power
+POWER_SAY_S: Final = 300.0    # how often to repeat the weak-power wait line
 SIZE_LOOK_S: Final = 30.0     # how long a mounted disc may take to tell its size before its read
 RECLOSE_WAIT_S: Final = 3.0       # pause with tray out before closing again to recheck a drive that answered No Media
 RECHECK_MEDIA_S: Final = 16.0     # after re-closing the tray, poll drutil status this long for the drive to see the disc
@@ -4145,6 +4149,7 @@ TOOLS: Final[dict[str, str]] = {
     "caffeinate": "/usr/bin/caffeinate",
     "trash": "/usr/bin/trash",
     "ps": "/bin/ps",
+    "pmset": "/usr/bin/pmset",
     "tee": "/usr/bin/tee",
     "open": "/usr/bin/open",
     "codesign": "/usr/bin/codesign",
@@ -6757,6 +6762,133 @@ def unmount_read(status: BatchStatus, mount_point: str, nr: int, dir_name: str, 
     except Stopped:
         record_read_ok(status, nr, dir_name, source_size, elapsed, status.get_disc_total_elapsed(), "not unmounted")
         raise
+
+
+@dataclasses.dataclass(frozen=True)
+class PowerState:
+    """What `pmset -g batt` and `pmset -g adapter` report on macOS.
+    HAS_BATTERY is False on a desktop Mac (or when pmset is unavailable)."""
+    has_battery: bool
+    on_ac: bool = True
+    battery_pct: int | None = None
+    discharging: bool = False
+    watts: int | None = None
+
+
+def _parse_batt(text: str) -> tuple[bool, bool, int | None, bool]:
+    """Parse `pmset -g batt`: (has_battery, on_ac, battery_pct, discharging)."""
+    on_ac = "AC Power" in text
+    for line in text.splitlines():
+        if "InternalBattery" in line or "%" in line:
+            m = re.search(r"(\d+)\s*%", line)
+            if m:
+                discharging = bool(re.search(r";\s*discharging\b", line, re.I))
+                return True, on_ac, int(m.group(1)), discharging
+    return False, on_ac, None, False
+
+
+def _parse_adapter(text: str) -> int | None:
+    """Parse `pmset -g adapter`: wattage in W, 0 when 'No adapter attached', or None if unknown."""
+    m = re.search(r"(?i)\bWattage\s*=\s*(\d+)\s*W?\b", text)
+    if m:
+        return int(m.group(1))
+    if "no adapter attached" in text.lower():
+        return 0
+    return None
+
+
+def read_power() -> PowerState:
+    """Query `pmset -g batt` and `pmset -g adapter` on macOS. Returns
+    PowerState(has_battery=False) on desktop Macs or when `pmset` is unavailable."""
+    try:
+        batt = run_tool("pmset", "-g", "batt", timeout=10)
+    except (OSError, subprocess.SubprocessError) as e:
+        dbg(f"read_power: pmset -g batt failed: {type(e).__name__}: {e}")
+        return PowerState(has_battery=False)
+    if batt.returncode != 0:
+        dbg(f"read_power: pmset -g batt rc={batt.returncode}")
+        return PowerState(has_battery=False)
+    has_battery, on_ac, pct, discharging = _parse_batt(batt.stdout)
+    if not has_battery:
+        dbg("read_power: no internal battery (desktop Mac)")
+        return PowerState(has_battery=False, on_ac=on_ac)
+    watts: int | None = None
+    try:
+        adapter = run_tool("pmset", "-g", "adapter", timeout=10)
+        if adapter.returncode == 0:
+            watts = _parse_adapter(adapter.stdout)
+    except (OSError, subprocess.SubprocessError) as e:
+        dbg(f"read_power: pmset -g adapter failed: {type(e).__name__}: {e}")
+    state = PowerState(has_battery=True, on_ac=on_ac, battery_pct=pct, discharging=discharging, watts=watts)
+    dbg(f"read_power: {state}")
+    return state
+
+
+def power_issue(state: PowerState) -> str:
+    """Why STATE is too weak to start a film or disc, naming the raw values,
+    or '' when power is sufficient (always '' without an internal battery)."""
+    if not state.has_battery:
+        return ""
+    batt = f"battery {state.battery_pct} %" if state.battery_pct is not None else "battery unknown"
+    if not state.on_ac:
+        return f"on battery ({state.battery_pct} %)" if state.battery_pct is not None else "on battery, no AC power"
+    if state.watts is not None and state.watts < MIN_ADAPTER_WATTS:
+        if state.watts == 0:
+            return f"no charger attached, {batt}"
+        return f"charger {state.watts} W (< {MIN_ADAPTER_WATTS} W), {batt}"
+    if state.discharging:
+        chg = f", charger {state.watts} W" if state.watts is not None else ""
+        return (f"battery discharging ({state.battery_pct} %){chg}" if state.battery_pct is not None
+                else f"battery discharging{chg}")
+    if state.battery_pct is not None and state.battery_pct < MIN_BATTERY_PCT:
+        chg = f", charger {state.watts} W" if state.watts is not None else ""
+        return f"battery {state.battery_pct} % (< {MIN_BATTERY_PCT} %){chg}"
+    return ""
+
+
+def _power_ok_summary(state: PowerState) -> str:
+    parts: list[str] = []
+    if state.watts is not None and state.watts > 0:
+        parts.append(f"charger {state.watts} W")
+    elif state.on_ac:
+        parts.append("AC power")
+    if state.battery_pct is not None:
+        parts.append(f"battery {state.battery_pct} %")
+    return ", ".join(parts) or "AC power"
+
+
+def wait_for_power(what: str, check: Callable[[], None] = lambda: None,
+                   on_wait: Callable[[str], None] = lambda _s: None) -> None:
+    """Wait before starting WHAT (a film or disc) while this Mac runs on a weak
+    power supply (`pmset -g adapter` and `pmset -g batt`). Prints one line when
+    waiting (repeated every POWER_SAY_S) and one line once power is back; calls
+    CHECK every second while waiting so Ctrl-C stops cleanly."""
+    if dry_run:
+        return
+    start = time.monotonic()
+    said: float | None = None
+    while True:
+        state = read_power()
+        why = power_issue(state)
+        if not why:
+            if said is not None:
+                msg(f"  Power OK ({_power_ok_summary(state)}) after "
+                    f"{BatchStatus.fmt_elapsed(time.monotonic() - start)}: continuing")
+            return
+        now = time.monotonic()
+        if said is None or now - said >= POWER_SAY_S:
+            said = now
+            on_wait(f"waiting: {why}")
+            need = (f"need >= {MIN_ADAPTER_WATTS} W AC"
+                    if (not state.on_ac or (state.watts is not None and state.watts < MIN_ADAPTER_WATTS)
+                        or state.discharging)
+                    else f"waiting for battery >= {MIN_BATTERY_PCT} %")
+            warn(f"waiting for power before {what}: {why}; {need} (Ctrl-C stops)")
+            sys.stderr.flush()
+        until = now + POWER_POLL_S
+        while time.monotonic() < until:
+            check()
+            time.sleep(min(1.0, POWER_POLL_S))
 
 
 # ---------------------------------------------------------------------------
@@ -11175,6 +11307,12 @@ def cmd_batch(nimbie: NimbieDevice, config: configparser.ConfigParser, args: arg
                 why = quit_at
                 break
 
+            power_place = Place("D" if (first_disc_from_tray or first_disc_use_loaded) else "N",
+                                index_val, status.flavor, "batch", run=status.run)
+            wait_for_power(f"disc #{index_val}",
+                           check=lambda: check_point("283", power_place, "while waiting for enough power"),
+                           on_wait=status.update)
+
             msg(f"\n{'=' * 60}")
             msg(f"  Disc {disc_label(status.disc_nr, effective_offset)}")
             msg(f"{'=' * 60}")
@@ -13905,11 +14043,27 @@ def _encode(config: configparser.ConfigParser, folder: Path, series: Mapping[str
             msg("  [DRY-RUN] No list was written, no encoder started")
         if not count or held is None:
             return rc
-        with tempfile.TemporaryFile("w+", encoding="utf-8", errors="surrogateescape", newline="\n") as rows:
-            rows.write(table)
-            rows.seek(0)
-            sys.stdout.flush()   # what is said here stands before what the encoder says
-            return run_on_terminal(argv, "catalog", "this ends when it has ended", rows, (held,))[0]
+        lines = table.splitlines(keepends=True)
+        header, film_rows = lines[0], lines[1:]
+        exit_rc = 0
+        for row_line in film_rows:
+            cols = row_line.rstrip("\r\n").split("\t")
+            label = f"disc {cols[0]} title {cols[1]}" if len(cols) >= 2 else "film"
+            interrupted_says(" while waiting for enough power; no further film started")
+            wait_for_power(label)
+            interrupted_says("; the lists are up to date")
+            with tempfile.TemporaryFile("w+", encoding="utf-8", errors="surrogateescape", newline="\n") as rows:
+                rows.write(header + row_line)
+                rows.seek(0)
+                sys.stdout.flush()   # what is said here stands before what the encoder says
+                row_rc, was_int = run_on_terminal(argv, "catalog", "this ends when it has ended", rows, (held,))
+            if was_int or row_rc == 130:
+                return 130
+            if row_rc == 127:
+                return 127
+            if row_rc != 0:
+                exit_rc = row_rc
+        return exit_rc
 
 
 def _sort_folder(config: configparser.ConfigParser, reply: SeriesReply | None = None) -> Path:
@@ -15633,6 +15787,13 @@ if [ "$*" = "-axo pid=,ppid=,user=,command=" ]; then
   exit 0
 fi
 exec /bin/ps "$@"
+""",
+    "pmset": """printf '%s\\n' "pmset $*" >> '{S}/calls'
+case " $* " in
+  *" adapter "*) echo 'Wattage = 96W' ;;
+  *" batt "*) printf "Now drawing from 'AC Power'\\n -InternalBattery-0 (id=1)\\t100%%; charged; 0:00 remaining present: true\\n" ;;
+esac
+exit 0
 """,
     "tee": """exec /usr/bin/tee "$@"
 """,
@@ -27294,6 +27455,75 @@ rm -f '{S}/mounted'
         self.assertFalse(outlives(s2), "hung drutil survived Ctrl-C")
         self.assertEqual(Path(s2, "tray").read_text().strip(), "in")
 
+    def test_ie_power_check_parses_pmset_and_batch_waits_on_weak_supply(self) -> None:
+        # Desktop Mac (no InternalBattery line): never waits
+        self.assertEqual(_parse_batt("Now drawing from 'AC Power'\n"), (False, True, None, False))
+        self.assertEqual(power_issue(PowerState(has_battery=False)), "")
+        # Laptop cases
+        self.assertEqual(_parse_batt("Now drawing from 'AC Power'\n"
+                                     " -InternalBattery-0 (id=1)\t38%; discharging; 3:40 remaining present: true\n"),
+                         (True, True, 38, True))
+        self.assertEqual(_parse_adapter("Wattage = 10W\nCurrent = 2000mA\n"), 10)
+        self.assertEqual(_parse_adapter("Wattage = 96W\n"), 96)
+        self.assertEqual(_parse_adapter("No adapter attached.\n"), 0)
+        self.assertIn("charger 10 W", power_issue(PowerState(True, True, 38, True, 10)))
+        self.assertIn("charger 10 W", power_issue(PowerState(True, True, 95, False, 10)))
+        self.assertIn("on battery (80 %)", power_issue(PowerState(True, False, 80, True, 0)))
+        self.assertIn("battery discharging (55 %)", power_issue(PowerState(True, True, 55, True, 60)))
+        self.assertIn("battery 15 %", power_issue(PowerState(True, True, 15, False, 96)))
+        self.assertEqual(power_issue(PowerState(True, True, 38, False, 96)), "")
+        self.assertEqual(power_issue(PowerState(True, True, 100, False, 96)), "")
+        self.assertEqual(power_issue(PowerState(True, True, 80, False, 67)), "")
+        # Missing pmset fails open (does not block non-macOS)
+        s = new_scratch()
+        os.unlink(os.path.join(s, "bin", "pmset"))
+        self.assertEqual(read_power(), PowerState(has_battery=False))
+
+        # batch starts no disc on 10 W / 38 % and stops cleanly on Ctrl-C (283), then runs once 96 W is attached
+        s2 = new_scratch()
+        write_fake_tool(s2, "reader", _FAKE_TOOLS["reader"] + self.WRITES)
+        write_fake_tool(s2, "pmset", """printf '%s\\n' "pmset $*" >> '{S}/calls'
+if [ -f '{S}/strong-power' ]; then
+  case " $* " in
+    *" adapter "*) echo 'Wattage = 96W' ;;
+    *" batt "*) printf "Now drawing from 'AC Power'\\n -InternalBattery-0 (id=1)\\t38%%; charging; 1:30 remaining present: true\\n" ;;
+  esac
+else
+  case " $* " in
+    *" adapter "*) echo 'Wattage = 10W' ;;
+    *" batt "*) printf "Now drawing from 'AC Power'\\n -InternalBattery-0 (id=1)\\t38%%; discharging; 3:40 remaining present: true\\n" ;;
+  esac
+fi
+exit 0
+""")
+        empty_out(s2)
+        start = len(child_output(s2))
+        child = start_child_case("stopped", "normal", "batch", "--max", "1")
+        try:
+            deadline = _real_monotonic() + 30
+            while "charger 10 W" not in BatchStatus.read_file().get("state", ""):
+                assert child.poll() is None, child_output(s2)[start:]
+                assert _real_monotonic() < deadline, child_output(s2)[start:]
+                _real_sleep(0.05)
+            os.killpg(child.pid, signal.SIGINT)
+            child.wait(timeout=30)
+        finally:
+            if child.poll() is None:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+        rc, out = child.returncode, child_output(s2)[start:]
+        self.assertEqual(rc, 130, out[-1500:])
+        self.assertIn("WARNING: waiting for power before disc #1: charger 10 W (< 45 W), battery 38 %", out)
+        self.assertIn("WARNING 283 [130]", out)
+        self.assertNotIn("Loading disc from hopper", out)
+        # Switch to 96 W: batch reads disc #1 normally
+        Path(s2, "strong-power").write_text("ok\n")
+        empty_out(s2)
+        rc2, out2 = TestStop._child("normal", "batch", "--max", "1")   # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(rc2, 0, out2[-1500:])
+        self.assertNotIn("waiting for power", out2)
+        self.assertIn("Disc #1", out2)
+
     def test_j_on_load_pause_prints_no_command_failed_or_pause_on_err(self) -> None:
         # v2.8 set rc = 1 for on_load = pause and entered the shared pause loop, printing
         # 'COMMAND FAILED (exit code 1) — disc kept in drive (--pause-on-err)'
@@ -32544,6 +32774,70 @@ class TestCatalogEncode(_CatalogTest):
         self.encoder("")
         self.assertEqual(self.run_it("--encode", "quiz-night")[:2],
                          (0, [*out[:2], f"1 to encode: {self.s}/bin/encoder tsv - encode 'a preset'"]))
+
+    def test_weak_power_waits_before_each_film_and_encodes_on_96w(self) -> None:
+        # macado, 2026-12-30: catalog --encode ran on a 10 W charger until battery hit 1% and hibernated
+        from unittest import mock
+        self.copy("243 - DVD", text="Quiz Night 23.1.17")
+        self.copy("244 - DVD", text="Quiz Night 16.1.17")
+        self.run_it()   # build lists & menu reader once
+        # Encoder records each encoded disc/title and drops charger to 10 W after disc 243 to test per-film checking
+        self.encoder("tail -n +2 '{S}/rows' >> '{S}/all-rows'\nrm -f '{S}/strong-power' '{S}/weak-count'\n")
+        write_fake_tool(self.s, "pmset", """printf '%s\\n' "pmset $*" >> '{S}/calls'
+if [ -f '{S}/strong-power' ]; then
+  case " $* " in
+    *" adapter "*) echo 'Wattage = 96W' ;;
+    *" batt "*) printf "Now drawing from 'AC Power'\\n -InternalBattery-0 (id=1)\\t38%%; charging; 1:30 remaining present: true\\n" ;;
+  esac
+else
+  case " $* " in
+    *" adapter "*)
+      n=$(cat '{S}/weak-count' 2>/dev/null || echo 0)
+      n=$((n + 1))
+      echo "$n" > '{S}/weak-count'
+      if [ "$n" -ge 2 ]; then echo ok > '{S}/strong-power'; fi
+      echo 'Wattage = 10W' ;;
+    *" batt "*) printf "Now drawing from 'AC Power'\\n -InternalBattery-0 (id=1)\\t38%%; discharging; 3:40 remaining present: true\\n" ;;
+  esac
+fi
+exit 0
+""")
+        # 1. Start on 10 W / 38 %: waits before film 1, then encodes film 1 once 96 W arrives; drops back to 10 W
+        #    after film 1 -> waits before film 2 too, then encodes film 2 once 96 W arrives again!
+        with mock.patch.dict(globals(), POWER_POLL_S=0.05):
+            rc, out, said = self.run_it("--encode", "quiz-night")
+        self.assertEqual(rc, 0, f"{out}\n{said}")
+        self.assertEqual(len(self.encodings()), 2, self.encodings())
+        self.assertEqual((Path(self.s) / "all-rows").read_text(), self.row(243) + self.row(244))
+        self.assertIn("WARNING: waiting for power before disc 243 title 1: charger 10 W (< 45 W), battery 38 %", said)
+        self.assertIn("WARNING: waiting for power before disc 244 title 1: charger 10 W (< 45 W), battery 38 %", said)
+        self.assertEqual(sum("Power OK (charger 96 W, battery 38 %)" in ln for ln in out), 2, out)
+
+        # 2. Subprocess on 10 W / 38 % starts no film and exits 130 cleanly on Ctrl-C
+        Path(self.s, "strong-power").unlink(missing_ok=True)
+        Path(self.s, "calls").unlink(missing_ok=True)
+        write_fake_tool(self.s, "pmset", """printf '%s\\n' "pmset $*" >> '{S}/calls'
+case " $* " in
+  *" adapter "*) echo 'Wattage = 10W' ;;
+  *" batt "*) printf "Now drawing from 'AC Power'\\n -InternalBattery-0 (id=1)\\t38%%; discharging; 3:40 remaining present: true\\n" ;;
+esac
+exit 0
+""")
+        run = self.start("catalog", "--encode", "quiz-night")
+        try:
+            deadline = _real_monotonic() + 15
+            while not any(c.startswith("pmset ") for c in calls(self.s)) and run.poll() is None and _real_monotonic() < deadline:
+                _real_sleep(0.05)
+            _real_sleep(0.2)
+            os.killpg(run.pid, signal.SIGINT)
+            out2, said2 = run.communicate(timeout=30)
+        finally:
+            if run.poll() is None:
+                os.killpg(run.pid, signal.SIGKILL)
+                run.wait(timeout=10)
+        self.assertEqual((run.returncode, self.encodings()), (130, []), out2 + said2)
+        self.assertIn("charger 10 W (< 45 W), battery 38 %", said2)
+        self.assertIn("while waiting for enough power", said2)
 
     def test_without_a_row_no_encoder_is_started(self) -> None:
         self.copy("243 - DVD")

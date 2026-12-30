@@ -29,6 +29,8 @@ run_tool	TestToolSession.test_a_sigint_during_the_remount_close_leaves_drutil_ru
 open_tray	TestEjectGo.test_o_held_tray_is_waited_out_60s_and_names_holder	macado 2026-12-29: ufsd_ExtFS.util held disk8 ~1 min, drutil tray eject timed out at 15 s (ERROR 119)
 disc_holders	TestFailedRead.test_ic_disc_holders_names_ps_and_lsof_programs	find root/user program holding optical disc via ps/lsof
 open_tray	TestFailedRead.test_id_real_drutil_held_is_waited_out_and_ctrl_c_kills_it	real Popen drutil tray eject held waits out and Ctrl-C kills process group
+wait_for_power	TestCatalogEncode.test_weak_power_waits_before_each_film_and_encodes_on_96w	macado 2026-12-30: 10 W charger drained battery to 1% during catalog --encode
+wait_for_power	TestFailedRead.test_ie_power_check_parses_pmset_and_batch_waits_on_weak_supply	pmset adapter/batt parsing and batch weak-power wait + Ctrl-C 283
 cmd_batch	TestStop.test_a_an_err_in_a_run_prints_last_after_the_summary	batch: an err in the run printed mid-run, no summary, no STOPPED trailer
 cmd_next	TestStop.test_a_an_err_in_a_run_prints_last_after_the_summary	next: an err in the run printed mid-run, no summary, no STOPPED trailer
 end_stopped	TestStop.test_g_a_signal_exit_with_no_record_stops_with_its_own_code_at_m	Ctrl-C in next: exit 130 with no stop line

@@ -528,7 +528,10 @@ show, or give `[series]` a line for it.
 **Encoding.** `--encode SERIES` starts the encoder of `[commands] encode` with the
 recordings of that show that are not encoded yet; name some, such as `D-042.2`, to take
 only those. `--ready SERIES` prints the same selection and starts nothing. Both bring the
-lists up to date first, so an answer typed a moment ago counts. The encoder names each
+lists up to date first, so an answer typed a moment ago counts. On a battery-powered Mac,
+`--encode` checks `pmset -g adapter` and `pmset -g batt` before each film (and `batch`
+before each disc): on battery, below 45 W AC, discharging, or below 20 % battery, it waits
+and says why in one line until enough power is attached. The encoder names each
 film by the recording and its copy, `[D-042.2] 3f9a21.mkv`, in the folder `[target_dirs]
 encoded`. A day or a number that is still open holds nothing, as the name for good is
 enough to find the film again. To encode one again, move its film away first. Leave a DVD
@@ -1119,7 +1122,9 @@ takes it to the front bin, recorded successful. A disc that could not be read wa
 same way before it drops below the Nimbie (WARNING 227 [130], its FAILED line written).
 
 `batch` does not start with the tray out (ERROR 159: look, then `my-nimbie
-close-tray`). A run's start asks `drutil status` when the tray is in and bit 3
+close-tray`). On a battery-powered Mac, `batch` checks `pmset -g adapter` and `pmset -g
+batt` before each disc and waits (saying why in one line; Ctrl-C stops with WARNING 283
+[130]) while power is too weak (< 45 W AC, on battery, discharging, or < 20 % battery). A run's start asks `drutil status` when the tray is in and bit 3
 sees no disc; its failure stops N (ERROR 127) before anything moves. Under
 `--use-loaded`, a closed drive that shows no disc stops N (ERROR 218: "stopped at
 --use-loaded: the drive shows no disc (000000000; `drutil status`: No Media); ...;
