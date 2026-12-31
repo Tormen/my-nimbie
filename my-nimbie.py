@@ -32540,6 +32540,17 @@ class TestCatalog(_CatalogTest):
             self.assertEqual([a for a in answers.by_recording.values() if a.unreadable], [])
 
 
+class TestPowerHelp(unittest.TestCase):
+    """What the help says of the power check is what the check does."""
+
+    def test_help_of_batch_and_catalog_name_the_power_limits(self) -> None:
+        parsers = subcommand_parsers(build_parser())
+        for verb in ("batch", "catalog"):
+            text = " ".join((parsers[verb].description or "").split())
+            self.assertIn(f"on battery, with a charger below {MIN_ADAPTER_WATTS} W, while the battery discharges or "
+                          f"is below {MIN_BATTERY_PCT} %, it waits, says why, and goes on by itself", text, verb)
+
+
 class TestCatalogEncode(_CatalogTest):
     """`catalog --ready` and `--encode`: which recordings an encoder gets, and how."""
 
@@ -34503,6 +34514,10 @@ counts. --ready and --encode then select what is not encoded yet and not in the
 library. SERIES is a show of [series], by its list or its name; RECORDING ...
 takes only these, such as D-042.2.
 
+--encode starts the encoder once for each film. On a Mac with a battery it first
+looks at the power: on battery, with a charger below 45 W, while the battery
+discharges or is below 20 %, it waits, says why, and goes on by itself.
+
 --import moves each encoded film that has an episode number, under its name, into
 the show's folder for new recordings ([catalog] sort_folder), runs [commands]
 sort_episodes, and says where each film is then.
@@ -34513,7 +34528,8 @@ its menu's text and its note.
 
 Exit 0 done, also when nothing was to do; 1 a menu or an answer could not be
 read, a show could not be looked up or something could not be written; 2 usage;
-130 interrupted. --encode ends with its encoder's status. --import ends with 0
+130 interrupted. --encode ends with its encoder's status, that of the last film
+that failed when one did. --import ends with 0
 when each film arrived or waits for an answer, with 1 when one did not arrive or
 was left for another reason, or a command failed.
 
@@ -34692,6 +34708,10 @@ for accept, retry or stop first). Repeats until the hopper is empty or max_discs
 the disc in the drive, at stop_after_failures unreadable discs in a row, or
 when the disc is not the cause (the target folder gone, not writable or full;
 the reader not found).
+
+On a Mac with a battery it looks at the power before each disc: on battery, with
+a charger below 45 W, while the battery discharges or is below 20 %, it waits,
+says why, and goes on by itself. Ctrl-C ends the wait and the run.
 
 With dvd_rescue set in the config, a readdvd that failed at a bad spot is
 followed by a rescue (not under --pause-on-err): ddrescue reads what the disc

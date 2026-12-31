@@ -57,6 +57,8 @@ disc backup).
   - [Undocumented Commands: AT+I00 and AT+I99](#undocumented-commands-ati00-and-ati99)
 - [Known Issues / Crash Log](#known-issues--crash-log)
   - [LIFT_DISC AT+E09 — Batch Crash 2026-03-29](#lift_disc-ate09--batch-crash-2026-03-29)
+  - [macOS Display Sleep Causes DVD Mount Failure → Bad Reject (2026-03-29)](#macos-display-sleep-causes-dvd-mount-failure--bad-reject-2026-03-29)
+  - [A Weak Charger Empties the Battery Under a Run (2026-12-30)](#a-weak-charger-empties-the-battery-under-a-run-2026-12-30)
 
 ---
 
@@ -528,8 +530,9 @@ show, or give `[series]` a line for it.
 **Encoding.** `--encode SERIES` starts the encoder of `[commands] encode` with the
 recordings of that show that are not encoded yet; name some, such as `D-042.2`, to take
 only those. `--ready SERIES` prints the same selection and starts nothing. Both bring the
-lists up to date first, so an answer typed a moment ago counts. On a battery-powered Mac,
-`--encode` checks `pmset -g adapter` and `pmset -g batt` before each film (and `batch`
+lists up to date first, so an answer typed a moment ago counts. `--encode` starts the
+encoder once for each film, and ends with the status of the last film that failed, when one
+did. On a battery-powered Mac, it checks `pmset -g adapter` and `pmset -g batt` before each film (and `batch`
 before each disc): on battery, below 45 W AC, discharging, or below 20 % battery, it waits
 and says why in one line until enough power is attached. The encoder names each
 film by the recording and its copy, `[D-042.2] 3f9a21.mkv`, in the folder `[target_dirs]
@@ -550,7 +553,8 @@ nothing is encoded or imported: it may be meant for one that would be. A `#` in 
 such a line for later.
 
 **Encoder interface.** `--ready` prints, and `--encode` passes on standard input, a table in
-UTF-8 with a tab between the columns and a header: `disc title length dir output`. `dir` is
+UTF-8 with a tab between the columns and a header: `disc title length dir output`. Under
+`--encode` each start of the encoder gets the header and one film's row. `dir` is
 the absolute folder that holds `VIDEO_TS`, `title` the title in it to encode, `length`,
 `H:MM:SS`, how long that runs, and `output` the absolute path of the film to write, without
 its suffix: `.mkv`, `.mp4`, `.m4v` or `.avi`. Until the film is whole, it has another name,
@@ -1124,7 +1128,8 @@ same way before it drops below the Nimbie (WARNING 227 [130], its FAILED line wr
 `batch` does not start with the tray out (ERROR 159: look, then `my-nimbie
 close-tray`). On a battery-powered Mac, `batch` checks `pmset -g adapter` and `pmset -g
 batt` before each disc and waits (saying why in one line; Ctrl-C stops with WARNING 283
-[130]) while power is too weak (< 45 W AC, on battery, discharging, or < 20 % battery). A run's start asks `drutil status` when the tray is in and bit 3
+[130]) while power is too weak: see "A Weak Charger Empties the Battery Under a Run"
+in the crash log. A run's start asks `drutil status` when the tray is in and bit 3
 sees no disc; its failure stops N (ERROR 127) before anything moves. Under
 `--use-loaded`, a closed drive that shows no disc stops N (ERROR 218: "stopped at
 --use-loaded: the drive shows no disc (000000000; `drutil status`: No Media); ...;
@@ -3041,6 +3046,30 @@ requests. The batch crashed mid-accept sequence.
 unmount is refused or takes more than 30 s (for `eject` and the batch,
 after their own reader ended; `unmount` never forces). Force unmount overrides
 the loginwindow veto. Confirmed working on subsequent discs.
+
+---
+
+### A Weak Charger Empties the Battery Under a Run (2026-12-30)
+
+**Symptom:** a laptop that encoded overnight, plugged in, was off in the morning. The disk
+on its USB port had lost its power in the middle of a film; the film was lost, and every
+film after it failed at once, as the disk was gone.
+
+**What the system's own record showed** (`pmset -g log`, `pmset -g adapter`): the supply gave
+10 W (5 V, 2 A), as a USB port or a small charger does. macOS said "AC Power" and "charging"
+all along. Two-pass hardware encoding of DVDs took the battery from 100 % at 00:49 to 73 % at
+01:27, 11 % at 02:47 and 1 % at 05:37, when macOS hibernated ("Low Power Sleep"). It woke
+seven hours later without a restart, and the programs went on. With 60 W the same work
+charged the battery from 67 % to 100 % in 3 h.
+
+So "plugged in" says nothing; the watts and the battery do.
+
+**Now** (2.26): before each disc of a `batch` and each film of `catalog --encode`, my-nimbie
+reads `pmset -g adapter` and `pmset -g batt`. On battery, below 45 W, while the battery
+discharges, or below 20 %, it waits, says why in one line (again every 5 minutes), and goes on
+by itself. What has begun is finished: a disc or a film is short beside a battery of 20 %. A
+Mac without a battery is not asked. `caffeinate`, which `batch` holds, does not help here: it
+keeps a Mac awake, not powered.
 
 ---
 
