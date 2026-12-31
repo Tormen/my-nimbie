@@ -3976,6 +3976,11 @@ def generate_example_config():
     # For "catalog --import": takes the new recordings of one show out of its folder for them,
     # [catalog] sort_folder, and puts each into its season, by the number in front of its name.
     # {{series}} is as above, e.g. my-plex {{series}} --sort-new
+    # When get_episode_infos ends with a failure for a show, as for one the library does not have
+    # yet, it also runs once before any film moves: it may make the show's folder then. It runs on
+    # your terminal, so it can ask, as my-plex does, which library a new show goes into; over ssh
+    # that takes `ssh -t`. With my-plex's --yes nothing is asked: while several libraries hold
+    # series, it then makes a folder only when my-plex's config names LIBRARY_FOR_NEW_SERIES
     sort_episodes =             # default: (empty)
 
 [target_dirs]
@@ -12825,7 +12830,8 @@ class SeriesReply:
     """What the lookup says of one show. FAILED is why it says nothing, else "".
     STATE is how much of the GUIDE it has, FOLDER the show's own, where its
     guide lies or would; HELD are the library's files. NEXT is the show's next
-    free number when that was asked for, and NO_NEXT why there is none."""
+    free number when that was asked for, and NO_NEXT why there is none. RC is
+    the exit status of a lookup that failed by it, else 0."""
     failed: str = ""
     state: Literal["", "complete", "partial", "missing"] = ""
     folder: Path = Path()
@@ -12833,9 +12839,10 @@ class SeriesReply:
     held: tuple[HeldFile, ...] = ()
     next: str = ""
     no_next: str = ""
+    rc: int = 0
 
     def __post_init__(self) -> None:
-        if bool(self.failed) == bool(self.state) or (self.next and self.no_next):
+        if bool(self.failed) == bool(self.state) or (self.next and self.no_next) or (self.rc and not self.failed):
             raise ValueError(f"SeriesReply: {self}")
 
 
@@ -12980,7 +12987,7 @@ def known_episodes(command: str, series: str, ask_next: bool = False) -> SeriesR
     said = " ".join(said.split())
     dbg(f"known_episodes: rc={rc} stdout {len(text)} characters, stderr={said!r}")
     if rc != 0:
-        return SeriesReply(f"{name} ended with {rc}" + (f": {said}" if said else ""))
+        return SeriesReply(f"{name} ended with {rc}" + (f": {said}" if said else ""), rc=rc)
     try:
         return _series_reply(text, series, ask_next, said)
     except ValueError as e:
@@ -13738,11 +13745,13 @@ class _Needed:
     """The one SHOW whose lookup a run cannot do without: what is DONE with its
     recordings, `encoded` or `imported`, and the WAY_ON for a person when it is
     not, as the lookup failed. ASK_NEXT is whether its next free number is
-    wanted too."""
+    wanted too. TRIED_AGAIN is whether the run tries once more by itself after a
+    lookup that ended with a status of its own: that one is not final yet."""
     show: str
     done: str
     way_on: str
     ask_next: bool = False
+    tried_again: bool = False
 
 
 def _look_up(command: str, shows: Collection[Series], needed: _Needed | None, form: str) -> dict[str, SeriesReply]:
@@ -13760,7 +13769,7 @@ def _look_up(command: str, shows: Collection[Series], needed: _Needed | None, fo
         most = needed if needed is not None and needed.show == show.name else None
         reply = replies[show.name] = known_episodes(command, show.name, most is not None and most.ask_next)
         entries = len(reply.guide)
-        if reply.failed and most is not None:
+        if reply.failed and most is not None and not (most.tried_again and reply.rc):
             _tell(f"{show.name}: nothing of it can be {most.done} now", reply.failed, most.way_on)
         elif reply.failed:
             failed.setdefault(reply.failed.replace(show.name, "<show>"), []).append(show.name)
@@ -14215,21 +14224,65 @@ def _place_each(take: Iterable[tuple[Row, Path]], show: Series, sort_folder: Pat
     return placed, wrong
 
 
+def _films_in(encoded: Path) -> tuple[Path, ...]:
+    """The files in the folder ENCODED, by their names; no hidden one, as that is
+    no film but a Mac's note on one: `._[D-042.1] 3f9a21.mkv`."""
+    return tuple(film for name in sorted(_encoded_files(encoded))
+                 if not name.startswith(".") and _is_there(film := encoded / name))
+
+
+def _sort_first(argv: Sequence[str], show: Series, rows: Iterable[Row], encoded: Path, form: str,
+                held: int | None) -> bool:
+    """Run the sorter ARGV before any film moves, as the lookup ended with a
+    failure for SHOW: the library may not have it yet, and the sorter can make
+    its folder. Only when the folder ENCODED has a film of ROWS, named by FORM,
+    that may go there: no show is made for nothing. The sorter keeps the lock
+    HELD, None with --dry. Whether it ran without a Ctrl-C; each time said."""
+    films = _files_named((HeldFile(str(film), (), ()) for film in _films_in(encoded)), form)
+    waiting = sum(len(films.get(row.recording, ())) for row in rows if not row.omit)
+    if not waiting:
+        _say(f"Nothing is sorted: {encoded} has no film of {show.name} to import")
+        return False
+    command = shlex.join(argv)
+    lacking = (f"{waiting} {'film waits' if waiting == 1 else 'films wait'}, and the library may not have {show.name} "
+               f"yet;")
+    if held is None:
+        msg(f"{lacking} before any moves this would run: {command}")
+        msg("  [DRY-RUN] No list was written, no film moved, nothing sorted")
+        return False
+    msg(f"{lacking} sorting before any moves: {command}")
+    sys.stdout.flush()   # what is said here stands before what the sorter says
+    rc, interrupted = run_on_terminal(argv, "catalog", "when it has ended, no film is moved", keep=(held,))
+    if rc != 0:
+        _say(f"The sort command ended with {rc}")
+    if interrupted:
+        _say(f"Nothing is imported: the films stay in {encoded}")
+    return not interrupted
+
+
 def _import(config: configparser.ConfigParser, folder: Path, series: Mapping[str, Series], min_minutes: float,
             order: _Order) -> int:
     """`catalog --import`: place what is encoded of ORDER, start the config's
-    sorter, and say where each film is. It holds a lock of its own as long as it
-    or its sorter runs: only one import at a time gives names. 0 when each film
-    arrived or waits for an answer, else 1."""
+    sorter, and say where each film is. A show the lookup ends with a failure for
+    is sorted once before that, and looked up again. It holds a lock of its own
+    as long as it or its sorter runs: only one import at a time gives names. 0
+    when each film arrived or waits for an answer, else 1."""
     show = order.show
     argv = _command_for(config, "sort_episodes", show, "sorts the new recordings of a show into its seasons")
     _sort_folder(config)
     with (contextlib.nullcontext() if dry_run
           else _held_alone(folder, "import.lock", "another `my-nimbie catalog --import`, or the sort command it "
                                                   "started, is at work")) as held:
-        needed = _Needed(show.name, "imported", "put that right and run the same command again", order.force)
+        needed = _Needed(show.name, "imported", f"its films stay in {order.encoded}: put that right and run the same "
+                         f"command again", order.force, tried_again=True)
         brought = _bring_up_to_date(config, folder, series, min_minutes, needed)
         rows, reply = _rows_named(brought, show, order.words), brought.replies.get(show.name)
+        if reply is not None and reply.rc:
+            if _omit_lost(brought, "imported") or not _sort_first(argv, show, rows, order.encoded, brought.form, held):
+                return 1
+            needed = dataclasses.replace(needed, tried_again=False)
+            brought = _bring_up_to_date(config, folder, series, min_minutes, needed)
+            rows, reply = _rows_named(brought, show, order.words), brought.replies.get(show.name)
         if reply is None:
             _tell(f"{show.name}: nothing of it can be imported now",
                   "only [commands] get_episode_infos tells what the library has, and it is not set")
@@ -14238,9 +14291,7 @@ def _import(config: configparser.ConfigParser, folder: Path, series: Mapping[str
         sort_folder = _sort_folder(config, reply)
         if not dry_run:
             _drop_parts(sort_folder, brought.form)
-        # a hidden one is no film but a Mac's note on one: `._[D-042.1] 3f9a21.mkv`
-        films = tuple(film for name in sorted(_encoded_files(order.encoded))
-                      if not name.startswith(".") and _is_there(film := order.encoded / name))
+        films = _films_in(order.encoded)
         _tell_strays(films, brought, order.encoded)
         tagged = _files_named((file for its in brought.replies.values() for file in its.held), brought.form)
         chosen = to_import(rows, films, tagged, reply, order.force)
@@ -30924,8 +30975,8 @@ class TestKnownEpisodes(unittest.TestCase):
     def test_a_show_the_library_lacks_says_what_the_command_said(self) -> None:
         got = self.ask("", "\nERROR 168 [1]: no series of the library is called 'Quiz Night'\n  Its title counts.\n", 1)
         self.assertEqual(got, SeriesReply(f"{self.tool} --infos ended with 1: ERROR 168 [1]: no series of the library "
-                                          f"is called 'Quiz Night' Its title counts."))
-        self.assertEqual(self.ask(self.reply(), rc=3), SeriesReply(f"{self.tool} --infos ended with 3"),
+                                          f"is called 'Quiz Night' Its title counts.", rc=1))
+        self.assertEqual(self.ask(self.reply(), rc=3), SeriesReply(f"{self.tool} --infos ended with 3", rc=3),
                          "a whole reply of a command that failed")
 
     def test_the_show_is_one_argument_and_no_shell_reads_it(self) -> None:
@@ -32986,10 +33037,11 @@ class TestCatalogImport(_CatalogTest):
                                      "2017-02-27 S03E08 Part two", "2017-03-06 S03E09 x", "2017-03-06 S03E11 y"],
                       "Cooking Duel": []}
         self.failing: dict[str, str] = {}
+        self.failing_rc = 1   # 0: it failed without a status of its own
         self.no_next = ""
         self.asked: list[tuple[str, bool]] = []
         self.sorted: list[list[str]] = []
-        self.sort_rc, self.sorter = 0, self.sort_all
+        self.sort_rc, self.sorter, self.sort_interrupted = 0, self.sort_all, False
         self.while_asked: Callable[[], object] = lambda: None
         self.discs({209: ("Extra", "Quiz Night"), 243: ("Mo-Quiz 23.1.17", ("Mo-Quiz Publikum 27.2.17", 5400))})
         self.patch("known_episodes", self.lookup)
@@ -33027,7 +33079,7 @@ class TestCatalogImport(_CatalogTest):
         """The stand-in lookup: it walks the folder of the show, as the real one does."""
         self.asked.append((series, ask_next))
         if series in self.failing:
-            return SeriesReply(self.failing[series])
+            return SeriesReply(self.failing[series], rc=self.failing_rc)
         show = self.library / series
         rows = ["\t".join([*line.split(None, 2), "-"]) for line in self.guide[series]]
         for path in sorted(path for path in show.rglob("[!.]*") if path.is_file() and path.stat().st_size):
@@ -33046,7 +33098,20 @@ class TestCatalogImport(_CatalogTest):
         self.sorted.append(list(argv))
         print("  (what the sorter says)")
         self.sorter()
-        return self.sort_rc, False
+        return self.sort_rc, self.sort_interrupted
+
+    def a_show_the_library_lacks(self) -> None:
+        """The lookup knows Quiz Night only once a sorter has made its folder, as my-plex does."""
+        self.failing["Quiz Night"] = "guide ended with 1: no such show"
+        shutil.rmtree(self.quiz)
+
+        def sorter() -> None:
+            if "Quiz Night" not in self.failing:
+                return self.sort_all()
+            self.assertEqual((self.library.exists(), self.quiz.exists()), (True, False), "nothing is moved before")
+            self.quiz.mkdir()
+            del self.failing["Quiz Night"]
+        self.sorter = sorter
 
     def sort_all(self, but: str = "nothing") -> None:
         """Take each film out of the folder for new recordings into its season, as a sorter does, BUT that one."""
@@ -33232,14 +33297,115 @@ exec sleep 30
 
     # -- nothing is moved --
 
-    def test_nothing_is_moved_while_the_lookup_fails(self) -> None:
+    LACKS: Final = ("Quiz Night: the lookup failed, so no numbers, and nothing is known of the library why: guide ended "
+                    "with 1: no such show")
+
+    def test_a_show_the_library_lacks_is_sorted_once_first_and_imported(self) -> None:
+        self.a_show_the_library_lacks()
+        self.film("D-243.1")
+        self.film("D-243.2")
+        rc, out, said = self.import_it()
+        self.assertEqual((rc, out), (0, [
+            f"2 films wait, and the library may not have Quiz Night yet; sorting before any moves: {self.COMMAND}",
+            "  (what the sorter says)",
+            f"D-243.1  {self.NAMES['D-243.1']}", f"D-243.2  {self.NAMES['D-243.2']}",
+            f"2 placed; sorting: {self.COMMAND}", "  (what the sorter says)",
+            f"D-243.1  arrived: s03/{self.NAMES['D-243.1']}", f"D-243.2  arrived: s03/{self.NAMES['D-243.2']}",
+            "2 arrived"]))
+        self.assertIn(self.LACKS, said)
+        self.assertNotIn("nothing of it can be imported", said)
+        self.assertEqual((self.there(), len(self.sorted)), (self.in_library("D-243.1", "D-243.2"), 2))
+        self.film("D-209.2")   # the next import finds the show and sorts once
+        self.assertEqual((self.import_it("-F")[0], len(self.sorted)), (0, 3))
+
+    def test_a_show_the_library_lacks_with_the_configs_own_commands(self) -> None:
+        name = self.NAMES["D-243.1"]
+        self.shows("quiz-night = Quiz Night | mo-quiz")
+        self.quiz.rmdir()
+        guide = write_fake_tool(self.s, "guide", """echo guide >> '{S}/calls'
+cd '{S}/library'/"$1" 2> /dev/null || { echo "ERROR 168 [1]: no series is called '$1'" >&2; exit 1; }
+printf '# guide\\tcomplete\\t%s/episodes.tsv\\t-\\n2017-01-23\\tS03E05\\tFolge 788\\t-\\n' "$PWD"
+find "$PWD" -name '*.mkv' -exec printf '%s\\t-\\t-\\t%s\\n' - {} \\;
+printf '# end\\t%s\\t%s\\n' "$(($(find "$PWD" -name '*.mkv' | wc -l) + 1))" "$1"
+""")
+        sorter = write_fake_tool(self.s, "sorter", f"""echo "sorter $(ls '{{S}}/encoded')" >> '{{S}}/calls'
+cd '{{S}}/library' && {{ [ -d "$1" ] || exec mkdir "$1"; }} && cd "$1" && mkdir s03 && mv '{self.NEW}/{name}' s03/
+""")
+        self.set("get_episode_infos", f"{guide} {{{{series}}}}")
+        self.set("sort_episodes", f"{sorter} {{{{series}}}} --sort-new")
+        film = self.film("D-243.1").name
+        run = self.start("catalog", "--import", "quiz-night")
+        out, said = run.communicate(timeout=30)
+        self.assertEqual((run.returncode, out.splitlines()[-1:]), (0, ["1 arrived"]), out + said)
+        self.assertIn("ended with 1: ERROR 168 [1]: no series is called 'Quiz Night'", " ".join(said.split()))
+        self.assertEqual((calls(self.s), self.there()), (
+            ["guide", f"sorter {film}", "guide", "sorter ", "guide"], self.in_library("D-243.1")))
+
+    def test_a_show_still_unknown_after_the_sort_keeps_its_films(self) -> None:
         self.film("D-243.1")
         before = self.there()
-        self.failing["Quiz Night"] = "guide ended with 1: the show's folder is not there"
+        self.failing["Quiz Night"] = "guide ended with 1: no such show"
+        self.sorter = lambda: None
+        for n, self.sort_rc in enumerate((0, 1), 1):   # its status is no word on the show: the lookup's is
+            with self.subTest(sort_rc=self.sort_rc):
+                rc, out, said = self.import_it()
+                self.assertEqual((rc, len(self.sorted), self.there()), (1, n, before))
+                self.assertEqual(out[1:], ["  (what the sorter says)"])
+                self.assertIn(self.LACKS, said)
+                self.assertEqual("The sort command ended with 1" in said, self.sort_rc == 1, said)
+                self.assertTrue(said.endswith(
+                    "Quiz Night: nothing of it can be imported now why: guide ended with 1: no such show way on: its films "
+                    f"stay in {self.encoded}: put that right and run the same command again"), said)
+
+    def test_a_sort_that_fails_and_makes_the_show_known_is_enough(self) -> None:
+        self.a_show_the_library_lacks()
+        self.film("D-243.1")
+        knows = self.sorter
+
+        def sorter() -> None:
+            knows()
+            self.sort_rc = 1 if len(self.sorted) == 1 else 0
+        self.sorter = sorter
+        rc, out, said = self.import_it()
+        self.assertEqual((rc, out[-1], self.there()), (0, "1 arrived", self.in_library("D-243.1")), said)
+
+    def test_a_ctrl_c_to_the_first_sort_moves_nothing(self) -> None:
+        self.a_show_the_library_lacks()
+        self.film("D-243.1")
+        self.sort_interrupted = True
+        rc, _, said = self.import_it()
+        self.assertEqual((rc, len(self.sorted), self.there()), (1, 1, ["encoded/[D-243.1] 3f9a21.mkv"]))
+        self.assertTrue(said.endswith(f"Nothing is imported: the films stay in {self.encoded}"), said)
+
+    def test_dry_sorts_nothing_for_a_show_the_library_lacks(self) -> None:
+        self.a_show_the_library_lacks()
+        self.film("D-243.1")
+        self.patch("dry_run", True)
+        self.assertEqual(self.import_it()[:2], (1, [
+            f"1 film waits, and the library may not have Quiz Night yet; before any moves this would run: {self.COMMAND}",
+            "  [DRY-RUN] No list was written, no film moved, nothing sorted"]))
+        self.assertEqual((self.sorted, self.there()), ([], ["encoded/[D-243.1] 3f9a21.mkv"]))
+
+    def test_no_show_is_made_when_no_film_of_it_could_go_there(self) -> None:
+        self.a_show_the_library_lacks()
+        self.discs({243: ("Quiz Night 23.1.17", "Cooking Duel", "Quiz Night 6.3.17")}, answers="D-243.3 omit\n")
+        self.film("D-243.2")   # another show's
+        self.film("D-243.3")   # never to be imported
+        rc, out, said = self.import_it()
+        self.assertEqual((rc, out, self.sorted, self.quiz.exists()), (1, [], [], False))
+        self.assertTrue(said.endswith(f"Nothing is sorted: {self.encoded} has no film of Quiz Night to import"), said)
+        self.film("D-243.1")
+        self.answer("D-234.1 omit\n")   # it may mean one of them
+        self.assertEqual((self.import_it()[0], self.sorted), (1, []))
+
+    def test_a_lookup_that_failed_without_a_status_sorts_nothing(self) -> None:
+        self.film("D-243.1")
+        before = self.there()
+        self.failing["Quiz Night"], self.failing_rc = "`guide 'Quiz Night'` timed out after 120 s", 0
         for argv in ((), ("-F",)):
             self.assertEqual(self.import_it(*argv), (1, [], (
-                "Quiz Night: nothing of it can be imported now why: guide ended with 1: the show's folder is not there "
-                "way on: put that right and run the same command again")))
+                "Quiz Night: nothing of it can be imported now why: `guide 'Quiz Night'` timed out after 120 s way on: "
+                f"its films stay in {self.encoded}: put that right and run the same command again")))
         self.failing.clear()
         self.set("get_episode_infos", "")
         rc, out, said = self.import_it()
@@ -34520,7 +34686,9 @@ discharges or is below 20 %, it waits, says why, and goes on by itself.
 
 --import moves each encoded film that has an episode number, under its name, into
 the show's folder for new recordings ([catalog] sort_folder), runs [commands]
-sort_episodes, and says where each film is then.
+sort_episodes, and says where each film is then. When the lookup fails for the
+show, as for one the library does not have yet, it first runs sort_episodes once,
+which can make the show's folder, and looks up again; still unknown, no film moves.
 
 --dry reads and says the same, writes no list, moves no film and starts neither
 encoder nor sort command; -V also names each recording, with its day, its episode,

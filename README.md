@@ -626,6 +626,15 @@ and does neither; whether a film is there already it tells only by its tag.
 `sort_folder` is the folder, in each show's own, that your sort command takes new
 recordings from; it is made when it is missing.
 
+A show the library does not have yet: `get_episode_infos` ends with a failure for it, so
+`--import` runs your sort command once before any film moves, then looks up again. If the
+show is known now, the import goes on; if not, its films stay where they are, and it says
+so. The sort command runs on your terminal, so it can ask: `my-plex {{series}} --sort-new`
+shows the new show and asks before it makes the folder, and which library it goes into when
+several hold series. Over ssh that takes `ssh -t`. With `--yes` nothing is asked, and with
+several such libraries my-plex makes the folder only when its own config names
+`LIBRARY_FOR_NEW_SERIES`.
+
 `--ready`, `--encode` and `--import` take a show by its list too: `quiz-night.tsv`.
 
 **What is kept.** `.catalog/discs.json`, beside the copies, holds what was read from each
