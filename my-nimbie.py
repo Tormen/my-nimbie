@@ -6888,7 +6888,8 @@ def wait_for_power(what: str, check: Callable[[], None] = lambda: None,
                     if (not state.on_ac or (state.watts is not None and state.watts < MIN_ADAPTER_WATTS)
                         or state.discharging)
                     else f"waiting for battery >= {MIN_BATTERY_PCT} %")
-            warn(f"waiting for power before {what}: {why}; {need} (Ctrl-C stops)")
+            warn("\n".join(wrap_kept(f"waiting for power before {what}: {why}; {need} (Ctrl-C stops)",
+                                     STOP_WIDTH - 11, "", "    ")))   # 11: what warn puts before it
             sys.stderr.flush()
         until = now + POWER_POLL_S
         while time.monotonic() < until:
@@ -14243,14 +14244,14 @@ def _sort_first(argv: Sequence[str], show: Series, rows: Iterable[Row], encoded:
     if not waiting:
         _say(f"Nothing is sorted: {encoded} has no film of {show.name} to import")
         return False
-    command = shlex.join(argv)
     lacking = (f"{waiting} {'film waits' if waiting == 1 else 'films wait'}, and the library may not have {show.name} "
-               f"yet;")
+               f"yet; ")
+    what = "before any moves this would run:" if held is None else "sorting before any moves:"
+    msg("\n".join(wrap_kept(lacking + what, STOP_WIDTH, "", "  ")))
+    msg(f"  {shlex.join(argv)}")   # not wrapped: a command is one
     if held is None:
-        msg(f"{lacking} before any moves this would run: {command}")
         msg("  [DRY-RUN] No list was written, no film moved, nothing sorted")
         return False
-    msg(f"{lacking} sorting before any moves: {command}")
     sys.stdout.flush()   # what is said here stands before what the sorter says
     rc, interrupted = run_on_terminal(argv, "catalog", "when it has ended, no film is moved", keep=(held,))
     if rc != 0:
@@ -32198,12 +32199,14 @@ class _CatalogTest(_CopiesTest):
         return cmd_catalog(load_config(str(self.conf)), build_parser().parse_args(["catalog", *argv]), self.table)
 
     def run_it(self, *argv: str) -> tuple[int, list[str], str]:
-        """`catalog`'s status, its lines, and what it says on stderr as one line."""
+        """`catalog`'s status, its lines, and what it says on stderr as one line. A line is at most STOP_WIDTH
+        columns, the test's folder in it not counted: its length is another wherever the suite runs."""
         out, said = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(said):
             rc = self.catalog(*argv)
         lines = said.getvalue().splitlines()
-        self.assertLessEqual(max(map(len, [*lines, *out.getvalue().splitlines()]), default=0), STOP_WIDTH + len(self.s))
+        for line in [*lines, *out.getvalue().splitlines()]:
+            self.assertLessEqual(len(line.replace(self.s, "")), STOP_WIDTH, line)
         return rc, out.getvalue().splitlines(), " ".join(" ".join(x for x in lines if "Building the" not in x).split())
 
     def stopped(self, *argv: str) -> str:
@@ -33307,8 +33310,8 @@ exec sleep 30
         self.film("D-243.2")
         rc, out, said = self.import_it()
         self.assertEqual((rc, out), (0, [
-            f"2 films wait, and the library may not have Quiz Night yet; sorting before any moves: {self.COMMAND}",
-            "  (what the sorter says)",
+            "2 films wait, and the library may not have Quiz Night yet; sorting before any moves:",
+            f"  {self.COMMAND}", "  (what the sorter says)",
             f"D-243.1  {self.NAMES['D-243.1']}", f"D-243.2  {self.NAMES['D-243.2']}",
             f"2 placed; sorting: {self.COMMAND}", "  (what the sorter says)",
             f"D-243.1  arrived: s03/{self.NAMES['D-243.1']}", f"D-243.2  arrived: s03/{self.NAMES['D-243.2']}",
@@ -33351,7 +33354,7 @@ cd '{{S}}/library' && {{ [ -d "$1" ] || exec mkdir "$1"; }} && cd "$1" && mkdir 
             with self.subTest(sort_rc=self.sort_rc):
                 rc, out, said = self.import_it()
                 self.assertEqual((rc, len(self.sorted), self.there()), (1, n, before))
-                self.assertEqual(out[1:], ["  (what the sorter says)"])
+                self.assertEqual(out[1:], [f"  {self.COMMAND}", "  (what the sorter says)"])
                 self.assertIn(self.LACKS, said)
                 self.assertEqual("The sort command ended with 1" in said, self.sort_rc == 1, said)
                 self.assertTrue(said.endswith(
@@ -33383,7 +33386,8 @@ cd '{{S}}/library' && {{ [ -d "$1" ] || exec mkdir "$1"; }} && cd "$1" && mkdir 
         self.film("D-243.1")
         self.patch("dry_run", True)
         self.assertEqual(self.import_it()[:2], (1, [
-            f"1 film waits, and the library may not have Quiz Night yet; before any moves this would run: {self.COMMAND}",
+            "1 film waits, and the library may not have Quiz Night yet; before any moves this would run:",
+            f"  {self.COMMAND}",
             "  [DRY-RUN] No list was written, no film moved, nothing sorted"]))
         self.assertEqual((self.sorted, self.there()), ([], ["encoded/[D-243.1] 3f9a21.mkv"]))
 
