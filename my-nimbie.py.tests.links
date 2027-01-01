@@ -339,6 +339,7 @@ cmd_catalog	TestCatalogEncode.test_what_it_needs_is_checked_before_anything_is_r
 _encoder_table	TestCatalogEncode.test_the_rows_name_the_folder_behind_every_link	
 _write_table	TestCatalogEncode.test_stdout_holds_the_rows_alone	-D -L beside --ready, and a reader that is gone
 _encode	TestCatalogEncode.test_encode_gives_the_encoder_the_rows_and_ends_as_it_does	
+_encode	TestCatalogEncode.test_encode_counts_all_three_titles_and_reports_a_middle_failure	disc 517 reported 1/1 and a one-title verdict for each of three recordings
 _encode	TestCatalogEncode.test_without_a_row_no_encoder_is_started	
 _encode	TestCatalogEncode.test_an_answer_typed_a_moment_ago_counts	
 _encode	TestCatalogEncode.test_dry_starts_no_encoder_and_writes_nothing	

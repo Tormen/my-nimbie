@@ -531,8 +531,9 @@ show, or give `[series]` a line for it.
 recordings of that show that are not encoded yet; name some, such as `D-042.2`, to take
 only those. `--ready SERIES` prints the same selection and starts nothing. Both bring the
 lists up to date first, so an answer typed a moment ago counts. `--encode` starts the
-encoder once for each film, and ends with the status of the last film that failed, when one
-did. On a battery-powered Mac, it checks `pmset -g adapter` and `pmset -g batt` before each film (and `batch`
+encoder once for each film. Progress runs from `1/N` to `N/N` and the final line counts
+the results for the whole selection. The exit status is that of the last film that
+failed, if any. On a battery-powered Mac, it checks `pmset -g adapter` and `pmset -g batt` before each film (and `batch`
 before each disc): on battery, below 45 W AC, discharging, or below 20 % battery, it waits
 and says why in one line until enough power is attached. The encoder names each
 film by the recording and its copy, `[D-042.2] 3f9a21.mkv`, in the folder `[target_dirs]

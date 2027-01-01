@@ -12943,11 +12943,12 @@ def _command_words(key: str, command: str, fillings: dict[str, str]) -> list[str
 
 
 def run_on_terminal(argv: Sequence[str], who: str, meanwhile: str, stdin: IO[str] | None = None,
-                    keep: Sequence[int] = ()) -> tuple[int, bool]:
+                    keep: Sequence[int] = (), stdout_line: Callable[[str], None] | None = None) -> tuple[int, bool]:
     """Run ARGV on this terminal to its end, on STDIN when given, the
     descriptors KEEP open in it: its rc (128+N for a signal N, 127 when it
     cannot start), and whether a Ctrl-C came. That reaches the command, which
-    shares the terminal; here WHO only says so, and what holds MEANWHILE."""
+    shares the terminal; here WHO only says so, and what holds MEANWHILE.
+    When given, STDOUT_LINE receives the child's stdout as it is written."""
     interrupted_here = False
 
     def on_int(_signum: int, _frame: FrameType | None) -> None:
@@ -12958,10 +12959,16 @@ def run_on_terminal(argv: Sequence[str], who: str, meanwhile: str, stdin: IO[str
     old = signal.signal(signal.SIGINT, on_int)
     try:
         try:
-            p = subprocess.Popen(argv, stdin=stdin, pass_fds=keep)
+            p = subprocess.Popen(argv, stdin=stdin, pass_fds=keep,
+                                 stdout=subprocess.PIPE if stdout_line is not None else None)
         except OSError as e:
             print(f"  {who}: cannot start {argv[0]}: {e.strerror}", file=sys.stderr)
             return 127, interrupted_here
+        if stdout_line is not None:
+            assert p.stdout is not None
+            with io.TextIOWrapper(p.stdout, encoding="utf-8", errors="surrogateescape", newline="") as output:
+                for line in output:
+                    stdout_line(line)
         rc = p.wait()
         return 128 - rc if rc < 0 else rc, interrupted_here
     finally:
@@ -14043,9 +14050,22 @@ def _command_for(config: configparser.ConfigParser, key: str, show: Series, does
 def _encode(config: configparser.ConfigParser, folder: Path, series: Mapping[str, Series], min_minutes: float,
             order: _Order) -> int:
     """`catalog --encode`: start the config's encoder with what is to encode of
-    ORDER, and end with its status. It holds a lock of its own as long as it
-    runs, whatever becomes of this run, so there is only ever one."""
+    ORDER, one title at a time, and report the whole selection's outcome.
+    The encoder holds a lock as long as it runs, whatever becomes of this run."""
     argv = _command_for(config, "encode", order.show, "encodes the rows it gets on its standard input")
+
+    already_there = False
+
+    def say_encoder_line(line: str) -> None:
+        # my-handbrake's table counts describe one row. Keep its file and log messages.
+        nonlocal already_there
+        if line.startswith(">>> 1/1 is there already: "):
+            already_there = True
+            line = "  " + line.removeprefix(">>> 1/1 ")
+        if not line.startswith((">>> 1 title(s) to encode with ", ">>> 1 title(s): ", ">>> 1/1: disc ")):
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
     with (contextlib.nullcontext() if dry_run
           else _held_alone(folder, "encode.lock", "an encoder that `my-nimbie catalog --encode` started is at work")) as held:
         table, count, rc = _to_encode_now(config, folder, series, min_minutes, order, shlex.join(argv))
@@ -14053,26 +14073,38 @@ def _encode(config: configparser.ConfigParser, folder: Path, series: Mapping[str
             msg("  [DRY-RUN] No list was written, no encoder started")
         if not count or held is None:
             return rc
-        lines = table.splitlines(keepends=True)
-        header, film_rows = lines[0], lines[1:]
+        header, *film_rows = table.removesuffix("\n").split("\n")
+        assert count == len(film_rows)
+        encoded = already = failed = 0
         exit_rc = 0
-        for row_line in film_rows:
-            cols = row_line.rstrip("\r\n").split("\t")
-            label = f"disc {cols[0]} title {cols[1]}" if len(cols) >= 2 else "film"
+        for index, row_line in enumerate(film_rows, 1):
+            disc, title, length, _, _ = row_line.split("\t")
             interrupted_says(" while waiting for enough power; no further film started")
-            wait_for_power(label)
+            wait_for_power(f"disc {disc} title {title}")
             interrupted_says("; the lists are up to date")
+            msg(f">>> {index}/{count}: disc {disc}, title {title}, {length}")
+            already_there = False
             with tempfile.TemporaryFile("w+", encoding="utf-8", errors="surrogateescape", newline="\n") as rows:
-                rows.write(header + row_line)
+                rows.write(f"{header}\n{row_line}\n")
                 rows.seek(0)
                 sys.stdout.flush()   # what is said here stands before what the encoder says
-                row_rc, was_int = run_on_terminal(argv, "catalog", "this ends when it has ended", rows, (held,))
+                row_rc, was_int = run_on_terminal(argv, "catalog", "this ends when it has ended", rows, (held,),
+                                                  stdout_line=say_encoder_line)
             if was_int or row_rc == 130:
                 return 130
             if row_rc == 127:
                 return 127
             if row_rc != 0:
+                failed += 1
                 exit_rc = row_rc
+            elif already_there:
+                already += 1
+            else:
+                encoded += 1
+        assert count == encoded + already + failed
+        outcome = ", ".join(f"{n} {label}" for n, label in
+                            ((encoded, "encoded"), (already, "there already"), (failed, "FAILED")) if n)
+        msg(f">>> {count} title(s): {outcome}")
         return exit_rc
 
 
@@ -32832,14 +32864,58 @@ class TestCatalogEncode(_CatalogTest):
         self.copy("244 - DVD")
         self.answer("D-244.1 omit\n")
         rc, out, _ = self.run_it("--encode", "quiz-night")
-        self.assertEqual((rc, out), (3, ["1 held:", "  D-244.1  you said omit",
-                                         f"1 to encode: {self.s}/bin/encoder tsv - encode 'a preset'"]))
+        start = ["1 held:", "  D-244.1  you said omit",
+                 f"1 to encode: {self.s}/bin/encoder tsv - encode 'a preset'",
+                 ">>> 1/1: disc 243, title 1, 0:45:00"]
+        self.assertEqual((rc, out), (3, [*start, ">>> 1 title(s): 1 FAILED"]))
         self.assertEqual(self.encodings(), ["encoder tsv - encode a preset"])
         self.assertEqual((Path(self.s) / "rows").read_text(), self.HEAD + self.row(243))
-        self.assertEqual(self.table.getvalue(), "", "stdout is the encoder's")
+        self.assertEqual(self.table.getvalue(), "", "the rows go only to the encoder")
         self.encoder("")
         self.assertEqual(self.run_it("--encode", "quiz-night")[:2],
-                         (0, [*out[:2], f"1 to encode: {self.s}/bin/encoder tsv - encode 'a preset'"]))
+                         (0, [*start, ">>> 1 title(s): 1 encoded"]))
+
+    def test_encode_counts_all_three_titles_and_reports_a_middle_failure(self) -> None:
+        # Disc 517's three recordings (2026-12-30): three 1/1 lines and a one-title verdict.
+        self.set("recording_tag", "MI-{{disc}}.{{title}}")
+        self.copy("517 - DVD")
+        self.one_set([(2700, [(0, 29)]), (2700, [(30, 59)]), (2700, [(60, 99)])], 100)
+        self.menu_film(self.video_ts, [line for n in range(1, 4) for line in self.cell(n, "Quiz Night")])
+        write_fake_tool(self.s, "pmset", "echo 'Now drawing from AC Power'\n")
+        for middle, expected_rc, summary in (
+            ("encoded", 0, "3 encoded"),
+            ("failed", 1, "2 encoded, 1 FAILED"),
+            ("there", 0, "2 encoded, 1 there already"),
+        ):
+            with self.subTest(middle=middle):
+                self.encoder(f"""title=$(awk 'NR == 2 {{print $2}}' '{{S}}/rows')
+echo '>>> 1 title(s) to encode with a preset'
+if [ "$title" = 2 ] && [ '{middle}' = there ]; then
+    echo '>>> 1/1 is there already: film 2'
+    echo '>>> 1 title(s): 0 encoded, 1 there already'
+    exit 0
+fi
+echo ">>> 1/1: disc 517, title $title, 0:45:00: film $title"
+if [ "$title" = 2 ] && [ '{middle}' = failed ]; then
+    echo '>>> 1 title(s): 0 encoded, 1 FAILED'
+    echo 'encoder error for title 2' >&2
+    exit 1
+fi
+echo "encoder log for title $title"
+echo '>>> 1 title(s): 1 encoded'
+""")
+                with self.start("catalog", "--encode", "quiz-night") as run:
+                    out, said = run.communicate(timeout=30)
+                self.assertEqual(run.returncode, expected_rc, out + said)
+                self.assertEqual(re.findall(r"(?m)^>>> (\d+/\d+): disc 517, title (\d+)", out),
+                                 [("1/3", "1"), ("2/3", "2"), ("3/3", "3")], out)
+                self.assertNotIn(">>> 1/1", out)
+                self.assertNotIn(">>> 1 title(s)", out)
+                self.assertEqual(out.splitlines()[-1], f">>> 3 title(s): {summary}", out)
+                self.assertIn("encoder log for title 3", out)
+                if middle == "failed":
+                    self.assertIn("encoder error for title 2", said)
+        self.assertEqual(list(self.cells("quiz-night.tsv")), ["MI-517.1", "MI-517.2", "MI-517.3"])
 
     def test_weak_power_waits_before_each_film_and_encodes_on_96w(self) -> None:
         # macado, 2026-12-30: catalog --encode ran on a 10 W charger until battery hit 1% and hibernated
@@ -32940,7 +33016,8 @@ exit 0
         os.killpg(run.pid, signal.SIGINT)
         out, said = run.communicate(timeout=30)
         self.assertEqual((run.returncode, "Traceback" in said), (130, False), out + said)
-        self.assertEqual(out, f"1 to encode: {self.s}/bin/encoder tsv - encode 'a preset'\nencoding\n")
+        self.assertEqual(out.splitlines(), [f"1 to encode: {self.s}/bin/encoder tsv - encode 'a preset'",
+                                            ">>> 1/1: disc 243, title 1, 0:45:00", "encoding"])
         self.assertIn("catalog: Ctrl-C went to the command; this ends when it has ended", said)
         self.assertFalse(outlives(self.s), "the encoder")
 
