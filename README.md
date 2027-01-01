@@ -1211,7 +1211,7 @@ part of the installed copy; ERROR 279 when it is missing):
 
 - **`w`, write:** a note, pictures too; Ctrl+S saves it, the question is asked again, and the note
   goes with your answer.
-- **`b`, back:** the question goes back with your reason, and the run ends there as the question
+- **`send [b]ack`** sends the question back with your reason and ends the run as the question
   says. Without a reason it is asked again.
 
 Nothing moves while you write. The words are kept in

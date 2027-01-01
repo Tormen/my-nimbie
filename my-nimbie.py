@@ -4628,7 +4628,7 @@ class Question:
         the terminal MORE alone."""
         if self._offered():
             rows = (*does, ("w", "write a note, pictures too: it goes with your answer, the question stays"),
-                    ("b", f"send back, with why: {back}"))
+                    ("b", f"send [b]ack with your reason: {back}"))
             wide = max(len(name) for name, _ in rows)
             for name, text in rows:
                 for line in wrap_kept(text, 96, f"       {name:<{wide}}   ", " " * (10 + wide)):
@@ -19351,6 +19351,7 @@ class TestHangingDisc(_LoadRun):
         rc, text = self._at_terminal(b"r", (b"press o,", b"o"))
         self.assertEqual(rc, 0, text)
         self.assertIn("The disc HANGS in the hopper", text)
+        self.assertIn("send [b]ack with your reason: the run stops here", text)
         self.assertIn("Disc loaded and mounted.", text)
         self.assertNotIn("Not loaded again", text)
         self.assertIn("drutil -drive 1 tray close", calls(scratch()))
@@ -19427,10 +19428,10 @@ class TestHangingDisc(_LoadRun):
         self._mounted()
         self._sender("printf '<%s>' \"$@\" > '{S}/sent'\n")
         rc, text = self._at_terminal(b"", (b"press o,", b"w"), (self.EDITOR_UP, b"the disc is bent\x13"),
-                                     (b"Note kept: it goes with your answer.", b""), (b"[w]rite [b]ack:", b"o"))
+                                     (b"Note kept: it goes with your answer.", b""), (b"[b]ack:", b"o"))
         said = "my-nimbie: a disc hangs in the hopper\nanswered o: the disc is bent"
         self.assertEqual(rc, 0, text)
-        self.assertIn("[r]etry the load [o]k [w]rite [b]ack:", text)
+        self.assertRegex(text, r"\[r\]etry the load \[o\]k \[w\]rite (?:send )?\[b\]ack:")
         self.assertIn("Disc loaded and mounted.", text)
         self.assertEqual(self._words(), [said + "\n"], text)
         self.assertEqual(Path(scratch(), "sent").read_text(), f"<--to><me><{said}>", text)
